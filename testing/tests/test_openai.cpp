@@ -721,6 +721,54 @@ TEST(openai_agent_executes_validated_tool_loop)
     ASSERT_TRUE(listener.events.back().type == openai::run_event_type::agent_end);
 }
 
+TEST(openai_agent_streams_tool_lifecycle_events)
+{
+    scripted_model model;
+    const openai::tool_call call{.id = "call-trace",
+        .type = "function",
+        .function = {.name = "lookup", .arguments = R"({"id":7})"}};
+    model.responses.push_back(response_with(
+        openai::message::tool_call_request({call})));
+    model.responses.push_back(response_with(openai::message::model_output("done")));
+
+    openai::tool_registry tools;
+    ASSERT_TRUE(tools.add({.definition = {.function_name = "lookup",
+                               .function_parameters = {{"type", "object"}}},
+                              .handler = [](const openai::json&)
+                                  -> cnetmod::task<std::expected<openai::json, std::string>>
+                              {
+                                  co_return openai::json{{"value", 14}};
+                              }})
+            .has_value());
+
+    std::vector<openai::agent_tool_event> events;
+    openai::agent_executor agent{model, tools, nullptr,
+        {.max_iterations = 4,
+            .on_tool_event = [&events](const openai::agent_tool_event& event,
+                                 const openai::run_config&)
+                -> cnetmod::task<bool>
+            {
+                events.push_back(event);
+                co_return true;
+            }}};
+    auto result = cnetmod::sync_wait(agent.invoke("lookup"));
+
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(events.size(), std::size_t{2});
+    ASSERT_TRUE(events[0].phase == openai::agent_tool_event_phase::started);
+    ASSERT_TRUE(events[1].phase == openai::agent_tool_event_phase::completed);
+    ASSERT_EQ(events[0].iteration, std::size_t{1});
+    ASSERT_EQ(events[1].iteration, std::size_t{1});
+    ASSERT_EQ(events[0].sequence, std::size_t{1});
+    ASSERT_EQ(events[1].sequence, std::size_t{1});
+    ASSERT_EQ(events[0].call.id, std::string("call-trace"));
+    ASSERT_EQ(events[0].call.function.name, std::string("lookup"));
+    ASSERT_EQ(events[0].call.function.arguments, std::string(R"({"id":7})"));
+    ASSERT_TRUE(events[1].successful);
+    ASSERT_EQ(events[1].observation,
+        std::string(R"({"value":14})"));
+}
+
 TEST(openai_agent_stops_repeated_action_observation_loop)
 {
     scripted_model model;

@@ -362,6 +362,8 @@ export struct tool { std::string type; std::string function_name; std::string fu
 
 `agent_options::loop_guard` 在模型、工具和观测之间增加有界推进检查。相同工具参数与返回值连续出现 4 次时停止；相同工具参数与错误连续出现 3 次时先向模型追加一次纠错提醒，再重复一次才停止；两种调用顺序稳定交替 6 次时停止。工具参数按 JSON 规范化后参与比较，调用编号、推理文本和消息编号不参与比较。计数按一次模型响应分组，同一轮并行返回的多个调用不会被误算成多轮循环。阈值可由应用按运行策略调整，默认值与 OpenHands SDK 的卡死检测一致；达到 `max_iterations` 仍作为最后的硬边界。
 
+`agent_options::on_tool_event` 在每次工具调用前发送 `started`，工具结束后发送 `completed`。事件包含 Run 内从 1 开始的 `sequence`、模型轮次 `iteration`、完整调用、观测结果和成功标记。回调返回 `false` 时执行器在下一项工具副作用或下一轮模型请求前停止。管理端可把它映射为实时执行链；普通聊天或公开接口不安装该回调。供应商隐藏推理仍与工具事件分开，工具回调不能替代协议允许的 `reasoning_content`。
+
 模型返回空白正文且没有工具调用时，执行器按协议失败结束，不能保存空助手消息。只有推理内容、没有可见正文或工具调用时同样失败，避免供应商的推理状态被误当成成功结果。
 
 `memory_options::summary_keep_first_messages` 在滚动摘要前逐字保留预算历史最早的若干消息，防止原始任务和首次更正被摘要覆盖；工具调用与结果仍按完整交换保护。`summary_minimum_progress` 要求一次语义压缩至少移出预算历史的一个比例：`fallback_to_trim` 在进度不足时保留原检查点并采用确定性裁剪，`return_error` 则执行硬上下文重置，从系统消息后的第一条可摘要消息开始压缩。严格模式优先保证容量，因此硬重置可能摘要掉 `summary_keep_first_messages` 保护段；当最近消息偏好占满预算时，硬重置还会把逐字保留范围收缩到 `preserved_tail_messages` 下限，同时保持最近工具调用与结果完整。原始消息仍由应用存储负责回查。

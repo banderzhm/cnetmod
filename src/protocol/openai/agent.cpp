@@ -263,6 +263,28 @@ auto agent_executor::execute(std::vector<message> input,
     std::set<std::string, std::less<>> discovered_tools;
     std::vector<tool_trace_group> tool_trace;
     std::set<std::size_t> nudged_actions;
+    auto emit_tool_event = [&](agent_tool_event event)
+        -> task<std::expected<void, std::string>>
+    {
+        if (!options_.on_tool_event)
+            co_return std::expected<void, std::string>{};
+        try
+        {
+            if (!co_await options_.on_tool_event(event, operation_config))
+                co_return std::unexpected("agent tool event consumer disconnected");
+        }
+        catch (const std::exception& error)
+        {
+            co_return std::unexpected(
+                std::string{"agent tool event handler failed: "} + error.what());
+        }
+        catch (...)
+        {
+            co_return std::unexpected(
+                "agent tool event handler failed with an unknown exception");
+        }
+        co_return std::expected<void, std::string>{};
+    };
 
     const auto max_iterations = std::max<std::size_t>(1, options_.max_iterations);
     for (std::size_t iteration = 1; iteration <= max_iterations; ++iteration)
@@ -431,6 +453,18 @@ auto agent_executor::execute(std::vector<message> input,
             assistant.tool_calls.size());
         std::vector<tool_trace_entry> response_trace;
         response_trace.reserve(assistant.tool_calls.size());
+        const auto tool_sequence_base = result.intermediate_steps.size();
+        for (std::size_t call_index = 0;
+            call_index < assistant.tool_calls.size(); ++call_index)
+        {
+            auto emitted = co_await emit_tool_event(
+                agent_tool_event{.phase = agent_tool_event_phase::started,
+                    .iteration = iteration,
+                    .sequence = tool_sequence_base + call_index + 1,
+                    .call = assistant.tool_calls[call_index]});
+            if (!emitted)
+                co_return std::unexpected(std::move(emitted.error()));
+        }
         if (parallel_context_ && assistant.tool_calls.size() > 1)
         {
             task_group group{*parallel_context_};
@@ -516,6 +550,15 @@ auto agent_executor::execute(std::vector<message> input,
             context.push_back(tool_message);
             new_messages.push_back(std::move(tool_message));
             result.intermediate_steps.push_back(std::move(step));
+            auto emitted = co_await emit_tool_event(
+                agent_tool_event{.phase = agent_tool_event_phase::completed,
+                    .iteration = iteration,
+                    .sequence = tool_sequence_base + call_index + 1,
+                    .call = call,
+                    .observation = tool_content,
+                    .successful = observation.has_value()});
+            if (!emitted)
+                co_return std::unexpected(std::move(emitted.error()));
 
             const auto behavior = active_tools.behavior(call.function.name)
                                       .value_or(tool_return_behavior::to_model);
