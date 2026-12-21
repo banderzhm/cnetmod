@@ -1,5 +1,7 @@
 # cnetmod
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 Production-oriented C++23 asynchronous networking infrastructure built on native coroutines and platform-native I/O backends.
 
 > In the age of AI-assisted programming, architectural maturity has leveled the differences in development difficulty; performance and efficiency are the only decisive benchmarks.
