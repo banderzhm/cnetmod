@@ -3,7 +3,7 @@ name = "cnetmod"
 version = "2.2.4"
 edition = "2024"
 description = "Safe Rust bindings for cnetmod's caller-driven C ABI"
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://github.com/banderzhm/cnetmod"
 links = "cnetmod_c"
 
