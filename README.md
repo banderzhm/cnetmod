@@ -457,4 +457,4 @@ The library demonstrates that C++23 modules are ready for real-world use, with f
 
 ## License
 
-MIT License. See LICENSE file for details.
+MITNC-1.0. See LICENSE file for details.
