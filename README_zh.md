@@ -1,5 +1,7 @@
 # cnetmod
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 面向生产场景的 C++23 异步网络基础设施，基于原生协程与平台原生 I/O 后端构建。
 
 > 在 AI 编程时代，架构的成熟度已抹平开发难度的差异，性能与效率才是唯一的决胜标尺。
