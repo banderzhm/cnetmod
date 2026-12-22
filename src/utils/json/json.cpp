@@ -425,7 +425,10 @@ auto write_document(const document& value, bool prettify)
     simdjson::dom::element root;
     if (parser.parse(compact).get(root))
         return std::unexpected(make_error_code(errc::serialization_failed));
-    return simdjson::prettify(root);
+    auto pretty = simdjson::prettify(root);
+    while (!pretty.empty() && pretty.back() == '\n')
+        pretty.pop_back();
+    return pretty;
 }
 
 auto document::parse(std::string_view input, std::nullptr_t,

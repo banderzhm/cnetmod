@@ -1477,11 +1477,15 @@ auto server::make_h2_sync_handler(io_context& io, socket& client)
         if (!middlewares_.empty() || request.body_stream)
             return std::nullopt;
 
+        if (h2_sync_adapter_ && h2_sync_filter_ &&
+            h2_sync_filter_(request.headers))
+            if (auto response = h2_sync_adapter_(request, cancellation))
+                return response;
+
         std::string_view method = "GET";
         std::string_view uri = "/";
         std::array<request_header_view, 32> headers{};
         std::size_t header_count{};
-        bool has_grpc_content_type = false;
         for (const auto& field : request.headers)
         {
             if (field.name == ":method")
@@ -1490,18 +1494,11 @@ auto server::make_h2_sync_handler(io_context& io, socket& client)
                 uri = field.value;
             else if (!field.name.starts_with(':'))
             {
-                if (h2_sync_adapter_ && !has_grpc_content_type &&
-                    field.name == "content-type" &&
-                    field.value.starts_with("application/grpc"))
-                    has_grpc_content_type = true;
                 if (header_count == headers.size())
                     return std::nullopt;
                 headers[header_count++] = {field.name, field.value};
             }
         }
-        if (h2_sync_adapter_ && has_grpc_content_type && method == "POST")
-            if (auto response = h2_sync_adapter_(request, cancellation))
-                return response;
         const auto query = uri.find('?');
         const auto path = query == std::string_view::npos
             ? uri

@@ -49,10 +49,21 @@ auto embedding_response::from_json(std::string_view text) -> embedding_response
         {
             embedding_data embedding{.index = cnetmod::json::value_or(
                                          item, "index", 0)};
+            bool valid = true;
             if (item.contains("embedding") && item["embedding"].is_array())
+            {
                 for (const auto& component : item["embedding"].get_array())
+                {
+                    if (!component.is_number())
+                    {
+                        valid = false;
+                        break;
+                    }
                     embedding.embedding.push_back(component.as<float>());
-            result.data.push_back(std::move(embedding));
+                }
+            }
+            if (valid)
+                result.data.push_back(std::move(embedding));
         }
     }
     if (value.contains("usage") && value["usage"].is_object())
