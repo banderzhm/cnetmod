@@ -15,15 +15,48 @@ import std;
 import cnetmod.core.log;
 
 namespace cnetmod {
+namespace {
+    // Keep SQPOLL pressure handling out of the common acquisition path.
+    [[gnu::cold, gnu::noinline]] auto acquire_sqpoll_capacity(
+        io_uring_context& context, ::io_uring& ring, std::error_code& error)
+        -> ::io_uring_sqe*
+    {
+        if (auto published = context.submit(); !published)
+        {
+            const auto value = published.error().value();
+            if (value != EINTR && value != EAGAIN && value != EBUSY)
+                return nullptr;
+        }
+        int result;
+        do
+            result = ::io_uring_sqring_wait(&ring);
+        while (result == -EINTR);
+        if (result < 0)
+        {
+            error = std::error_code(-result, std::generic_category());
+            return nullptr;
+        }
+        error.clear();
+        return ::io_uring_get_sqe(&ring);
+    }
+} // namespace
 
 io_uring_context::io_uring_context(unsigned queue_depth)
     : instance_id_(next_instance_id_.fetch_add(1, std::memory_order_relaxed))
 {
     queue_depth_ = queue_depth;
+    sqpoll_ = env_enabled("CNETMOD_IOURING_SQPOLL", false);
     submit_batch_size_ = submit_batch_size_from_env();
     cqe_tick_limit_ = cqe_tick_limit_from_env();
     if (::pipe2(pipe_fds_, O_NONBLOCK | O_CLOEXEC) < 0)
         throw std::system_error(errno, std::generic_category(), "pipe2 failed");
+}
+
+io_uring_context::io_uring_context(io_context_options options)
+    : io_uring_context(options.queue_depth)
+{
+    sqpoll_ = options.sqpoll;
+    sqpoll_idle_ms_ = options.sqpoll_idle_ms;
 }
 
 void io_uring_context::ensure_ring()
@@ -43,6 +76,18 @@ void io_uring_context::ensure_ring()
     };
 
     bool attempted = false;
+    if (sqpoll_)
+    {
+        ::io_uring_params params{};
+        params.flags = IORING_SETUP_CQSIZE | IORING_SETUP_SQPOLL;
+        params.cq_entries = queue_depth_ * 2;
+        params.sq_thread_idle = sqpoll_idle_ms_;
+        ret = ::io_uring_queue_init_params(queue_depth_, &ring_, &params);
+        if (ret < 0)
+            throw std::system_error(-ret, std::generic_category(),
+                "io_uring SQPOLL initialization failed");
+        attempted = true;
+    }
     #ifdef IORING_SETUP_COOP_TASKRUN
     const auto coop_taskrun =
         env_enabled("CNETMOD_IOURING_COOP_TASKRUN", true);
@@ -54,7 +99,7 @@ void io_uring_context::ensure_ring()
     // the creating task, so only enable it after this thread is established as
     // the context owner. Server worker loops enter through run_one_impl() and
     // retain the fast DEFER_TASKRUN path; pre-run submissions use COOP/basic.
-    if (running_in_this_thread() &&
+    if (!attempted && running_in_this_thread() &&
         env_enabled("CNETMOD_IOURING_DEFER_TASKRUN", true))
     {
         unsigned flags = IORING_SETUP_SINGLE_ISSUER |
@@ -204,6 +249,8 @@ auto io_uring_context::prepare_sqe() -> ::io_uring_sqe*
 {
     ensure_ring();
     auto* sqe = ::io_uring_get_sqe(&ring_);
+    if (!sqe && (ring_.flags & IORING_SETUP_SQPOLL)) [[unlikely]]
+        sqe = acquire_sqpoll_capacity(*this, ring_, submission_error_);
     if (sqe)
         ++pending_sqes_;
     return sqe;
@@ -326,8 +373,17 @@ void io_uring_context::drain_cancellations()
 
 void io_uring_context::wake()
 {
+    // SQPOLL publishes completions independently of owner-thread enters.
+    // Owner posts are dispatched after CQ work without a pipe round trip.
+    if (sqpoll_ && running_in_this_thread())
+    {
+        owner_wake_pending_ = true;
+        return;
+    }
     const char c = 1;
-    (void)::write(pipe_fds_[1], &c, 1);
+    auto written = ::write(pipe_fds_[1], &c, 1);
+    while (written < 0 && errno == EINTR)
+        written = ::write(pipe_fds_[1], &c, 1);
 }
 
 auto io_uring_context::submit_batch_size_from_env() noexcept -> unsigned
@@ -369,7 +425,11 @@ auto io_uring_context::submit_pending() -> std::expected<int, std::error_code>
     // This explicit submission includes raw get_sqe() entries. Raw acquisition
     // alone does not register them for automatic submission. Retain partially
     // submitted entries and failures once submission has been requested.
-    pending_sqes_ = ::io_uring_sq_ready(&ring_);
+    // SQPOLL owns published entries. Only unpublished userspace SQEs need
+    // another submit; counting the kernel backlog here prevents CQ waits.
+    pending_sqes_ = (ring_.flags & IORING_SETUP_SQPOLL)
+        ? ring_.sq.sqe_tail - ring_.sq.sqe_head
+        : ::io_uring_sq_ready(&ring_);
     if (ret < 0)
     {
         const auto error = std::error_code(-ret, std::generic_category());
@@ -403,7 +463,7 @@ auto io_uring_context::run_one_impl(bool blocking) -> std::size_t
             submission_error_.message(), submission_error_.value()};
     // Blocking here after an unsuccessful submission could strand the only
     // operation capable of cancelling a blocked send. Keep retrying on ticks.
-    if (blocking && !fatal_submission_error && !cancel_head_ &&
+    if (blocking && !owner_wake_pending_ && !fatal_submission_error && !cancel_head_ &&
         pending_sqes_ == 0)
     {
         ::io_uring_cqe* cqe = nullptr;
@@ -467,7 +527,8 @@ auto io_uring_context::run_one_impl(bool blocking) -> std::size_t
                 {
                 }
                 submit_wake_read();
-                handled += drain_post_queue();
+                if (!sqpoll_)
+                    handled += drain_post_queue();
                 continue;
             }
             if (ov->completion)
@@ -483,6 +544,11 @@ auto io_uring_context::run_one_impl(bool blocking) -> std::size_t
     }
     if (deferred_completion_head_)
         handled += drain_deferred_completions();
+    if (sqpoll_)
+    {
+        owner_wake_pending_ = false;
+        handled += drain_post_queue();
+    }
     return handled;
 }
 

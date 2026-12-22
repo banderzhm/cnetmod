@@ -155,6 +155,17 @@ export struct post_awaitable
     void await_resume() noexcept;
 };
 
+export struct io_context_options
+{
+    unsigned queue_depth = 256;
+    bool sqpoll = false;
+    unsigned sqpoll_idle_ms = 20;
+    auto operator==(const io_context_options&) const -> bool = default;
+};
+
+export [[nodiscard]] auto make_io_context(io_context_options options)
+    -> std::unique_ptr<io_context>;
+
 /// Create platform default io_context
 export [[nodiscard]] auto make_io_context() -> std::unique_ptr<io_context>;
 

@@ -36,6 +36,7 @@ export class io_uring_context : public io_context
 {
 public:
     explicit io_uring_context(unsigned queue_depth = 256);
+    explicit io_uring_context(io_context_options options);
     ~io_uring_context() override;
 
     void run() override;
@@ -109,8 +110,12 @@ private:
     unsigned queue_depth_ = 256;
     int pipe_fds_[2] = {-1, -1};
     char pipe_buf_ = 0;
+    // Startup settings fit before the aligned completion state.
+    bool sqpoll_ = false;
+    unsigned sqpoll_idle_ms_ = 20;
     uring_overlapped wake_ov_{};
     bool wake_read_pending_ = false;
+    bool owner_wake_pending_ = false;
     unsigned pending_sqes_ = 0;
     std::error_code submission_error_{};
     uring_cancel_request* cancel_head_{};

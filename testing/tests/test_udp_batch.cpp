@@ -1327,14 +1327,29 @@ auto run_udp_gro_probe(cnetmod::io_context& context)
         co_return std::unexpected(cnetmod::make_error_code(cnetmod::from_native_error(errno)));
 
     cnetmod::cancel_token token;
-    const auto received = co_await cnetmod::with_timeout(context, std::chrono::seconds{2},
-        cnetmod::async_recvfrom_batch(context, receiver.native_socket(), 8U, segment_size, token),
-        token);
-    if (!received)
-        co_return std::unexpected(received.error());
-    if (received->size() != 1U || received->front().segment_size != segment_size ||
-        !std::ranges::equal(received->front().bytes, payload))
-        co_return std::unexpected(std::make_error_code(std::errc::protocol_error));
+    std::size_t offset{};
+    while (offset < payload.size())
+    {
+        const auto received = co_await cnetmod::with_timeout(context, std::chrono::seconds{2},
+            cnetmod::async_recvfrom_batch(context, receiver.native_socket(), 8U, segment_size, token),
+            token);
+        if (!received)
+            co_return std::unexpected(received.error());
+        if (received->empty())
+            co_return std::unexpected(std::make_error_code(std::errc::protocol_error));
+        // GRO may deliver ordinary datagrams or several groups. Every actual
+        // coalesced buffer must retain its segment metadata and exact payload.
+        for (const auto& packet : *received)
+        {
+            const auto size = packet.bytes.size();
+            if (size == 0U || size > payload.size() - offset || size % segment_size != 0U ||
+                (packet.segment_size != 0U && packet.segment_size != segment_size) ||
+                (size > segment_size && packet.segment_size != segment_size) ||
+                !std::ranges::equal(packet.bytes, std::span{payload}.subspan(offset, size)))
+                co_return std::unexpected(std::make_error_code(std::errc::protocol_error));
+            offset += size;
+        }
+    }
     co_return true;
 }
 

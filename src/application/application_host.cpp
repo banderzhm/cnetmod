@@ -44,16 +44,16 @@ namespace {
     class application_event_loops
     {
     public:
-        application_event_loops(unsigned workers, thread_pool& cpu_pool)
+        application_event_loops(unsigned workers, thread_pool& cpu_pool, io_context_options options)
         {
             if (workers <= 1)
             {
-                single_ = make_io_context();
+                single_ = make_io_context(options);
                 worker_views_.push_back(single_.get());
             }
             else
             {
-                multi_ = std::make_unique<server_context>(workers, cpu_pool);
+                multi_ = std::make_unique<server_context>(workers, cpu_pool, thread_affinity_options{}, options);
                 worker_views_ = multi_->worker_ios();
                 all_views_.push_back(&multi_->accept_io());
             }
@@ -136,7 +136,7 @@ public:
         std::optional<std::filesystem::path> configuration_file,
         std::string builder_name,
         std::vector<configuration_customizer> customizers)
-        : configuration(std::move(configuration)), network(), cpu_pool(this->configuration.execution.cpu_threads), loops(this->configuration.execution.io_threads, cpu_pool), telemetry(loops.control(), exporter_options(this->configuration.observability)), business_server(loops.make_business_server()), management_server(loops.control()), services(std::move(services)), health(this->configuration.health), supervisor(loops.control()), runtime_facade(loops.control(), loops.all_span(), cpu_pool, supervisor, telemetry, runtime_stop_source.get_token(), this->configuration), lifecycle(loops.control(), telemetry, this->services, supervisor, health, this->configuration.lifecycle), configuration_file(std::move(configuration_file)), builder_name(std::move(builder_name)), customizers(std::move(customizers)), modules(std::move(modules)), auto_configuration(auto_configuration)
+        : configuration(std::move(configuration)), network(), cpu_pool(this->configuration.execution.cpu_threads), loops(this->configuration.execution.io_threads, cpu_pool, this->configuration.execution.io), telemetry(loops.control(), exporter_options(this->configuration.observability)), business_server(loops.make_business_server()), management_server(loops.control()), services(std::move(services)), health(this->configuration.health), supervisor(loops.control()), runtime_facade(loops.control(), loops.all_span(), cpu_pool, supervisor, telemetry, runtime_stop_source.get_token(), this->configuration), lifecycle(loops.control(), telemetry, this->services, supervisor, health, this->configuration.lifecycle), configuration_file(std::move(configuration_file)), builder_name(std::move(builder_name)), customizers(std::move(customizers)), modules(std::move(modules)), auto_configuration(auto_configuration)
     {
         telemetry.set_sampling_ratio(this->configuration.observability.sampling_ratio);
         business_routes.sse_defaults({

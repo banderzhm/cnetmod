@@ -232,6 +232,52 @@ auto run(cnetmod::io_context& io) -> cnetmod::task<void>
         cnetmod::const_buffer{byte.data(), byte.size()});
     require(!broken, "closed peer reports an error without SIGPIPE");
 #if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && defined(IORING_RECV_MULTISHOT)
+    // A full SQ must delay cancellation without releasing a live receiver.
+    {
+        auto pressure = pair();
+        auto& uring = static_cast<cnetmod::io_uring_context&>(io);
+        cnetmod::io_uring_recv_service pressure_service(uring, 62001, 4096, 2);
+        for (int round = 0; round < 8; ++round)
+        {
+            auto pending_receiver = pressure_service.make_receiver(pressure[0]);
+            // Construct while inactive, await after starting: stop remains lazy.
+            auto stop = pending_receiver->async_stop();
+            require(::send(pressure[1].native_handle(), "x", 1, MSG_NOSIGNAL) == 1,
+                "seed active receiver before SQ saturation");
+            {
+                auto message = co_await pending_receiver->async_next();
+                require(message && message->size() == 1, "active receiver seed data");
+            }
+            unsigned filled{};
+            while (auto* sqe = uring.get_sqe())
+            {
+                ::io_uring_prep_nop(sqe);
+                ::io_uring_sqe_set_data(sqe, nullptr);
+                ++filled;
+            }
+            require(filled > 0 && ::io_uring_sq_space_left(uring.native_ring()) == 0,
+                "SQ deterministically full before cancellation");
+            if ((uring.native_ring()->flags & IORING_SETUP_SQPOLL) != 0)
+            {
+                auto* queued = uring.prepare_sqe();
+                require(queued != nullptr,
+                    "SQPOLL pressure waits for published SQ capacity");
+                ::io_uring_prep_nop(queued);
+                ::io_uring_sqe_set_data(queued, nullptr);
+            }
+            const auto stopped = co_await std::move(stop);
+            if (!stopped)
+            {
+                // Safely retire the old implementation before reporting failure.
+                require(static_cast<bool>(uring.submit()), "release saturated SQ");
+                require(static_cast<bool>(co_await pending_receiver->async_stop()),
+                    "cleanup receiver after failed saturated stop");
+            }
+            require(static_cast<bool>(stopped),
+                "receiver stop retains cancellation while SQ is full");
+            pending_receiver.reset();
+        }
+    }
     // EOF resumes the owner from inside the terminal completion callback.
     // Destroying the joined receiver here must not leave callback member reads.
     auto ending = pair();
@@ -254,6 +300,74 @@ auto run(cnetmod::io_context& io) -> cnetmod::task<void>
 #endif
 }
 
+#ifdef CNETMOD_HAS_IO_URING
+namespace {
+struct post_chain_state
+{
+    cnetmod::io_context& context;
+    unsigned completed{};
+    bool posting{};
+    bool timer_done{};
+};
+
+void continue_post_chain(void* argument)
+{
+    auto& state = *static_cast<post_chain_state*>(argument);
+    require(!state.posting, "owner post must remain deferred");
+    if (++state.completed == 2000)
+    {
+        state.context.stop();
+        return;
+    }
+    state.posting = true;
+    state.context.post(continue_post_chain, &state);
+    state.posting = false;
+}
+
+void keep_posting_until_timer(void* argument)
+{
+    auto& state = *static_cast<post_chain_state*>(argument);
+    ++state.completed;
+    if (state.timer_done)
+        state.context.stop();
+    else
+        state.context.post(keep_posting_until_timer, &state);
+}
+
+void check_owner_post_progress()
+{
+    auto context = cnetmod::make_io_context();
+    post_chain_state state{*context};
+    context->post(continue_post_chain, &state);
+    context->run();
+    require(state.completed == 2000, "owner post chain must make progress without socket activity");
+
+    context->restart();
+    state.completed = 0;
+    auto timer = [&]() -> cnetmod::task<void>
+    {
+        co_await cnetmod::async_sleep(*context, std::chrono::milliseconds{5});
+        state.timer_done = true;
+    };
+    logger::info{"checking timer progress while owner posts remain queued"};
+    cnetmod::spawn(*context, timer());
+    context->post(keep_posting_until_timer, &state);
+    context->run();
+    require(state.timer_done && state.completed > 0, "posted work must not starve deferred timer completions");
+
+    context->restart();
+    state.completed = 1999;
+    std::jthread producer{[&]
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+            context->post(continue_post_chain, &state);
+        }};
+    context->run();
+    require(state.completed == 2000, "foreign post must wake a blocked event loop");
+}
+} // namespace
+#endif
+
 auto main() -> int
 {
     cnetmod::net_init net;
@@ -262,6 +376,9 @@ auto main() -> int
     try
     {
         check_auto_affinity();
+#ifdef CNETMOD_HAS_IO_URING
+        check_owner_post_progress();
+#endif
     }
     catch (const std::exception& error)
     {

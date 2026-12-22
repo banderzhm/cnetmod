@@ -38,6 +38,15 @@ namespace {
         void await_resume() const noexcept {}
     };
 
+    // Keep the queued request out of the normal stop coroutine frame.
+    [[gnu::noinline]] auto cancel_receive_under_pressure(
+        io_uring_context& context, uring_overlapped& operation) -> task<void>
+    {
+        uring_cancel_request cancellation{.target = &operation};
+        context.enqueue_cancel(cancellation);
+        co_await recv_suspend{cancellation.operation};
+    }
+
     auto as_error(int result) -> std::error_code
     {
         return std::error_code(-result, std::generic_category());
@@ -234,15 +243,19 @@ auto io_uring_multishot_recv::async_stop()
         co_return std::expected<void, std::error_code>{};
 
     stopping_ = true;
-    uring_overlapped cancel;
-    auto* sqe = context_->prepare_sqe();
-    if (!sqe)
-        co_return std::unexpected(std::make_error_code(std::errc::no_buffer_space));
-    ::io_uring_prep_cancel(sqe, &operation_, 0);
-    ::io_uring_sqe_set_data(sqe, &cancel);
-    if (auto result = context_->flush(); !result)
-        co_return std::unexpected(result.error());
-    co_await recv_suspend{cancel};
+    if (auto* sqe = context_->prepare_sqe())
+    {
+        uring_overlapped cancellation;
+        ::io_uring_prep_cancel(sqe, &operation_, 0);
+        ::io_uring_sqe_set_data(sqe, &cancellation);
+        (void)context_->flush();
+        co_await recv_suspend{cancellation};
+    }
+    else
+    {
+        // SQ pressure must not let the caller destroy kernel-referenced state.
+        co_await cancel_receive_under_pressure(*context_, operation_);
+    }
 
     if (active_)
     {

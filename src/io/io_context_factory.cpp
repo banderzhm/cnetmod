@@ -33,4 +33,18 @@ auto make_io_context() -> std::unique_ptr<io_context>
 #endif
 }
 
+auto make_io_context(io_context_options options) -> std::unique_ptr<io_context>
+{
+    if (options.queue_depth < 2 || options.queue_depth > 32768 ||
+        options.sqpoll_idle_ms == 0 || options.sqpoll_idle_ms > 60000)
+        throw std::invalid_argument("invalid io_context queue depth or SQPOLL idle time");
+#ifdef CNETMOD_HAS_IO_URING
+    return std::make_unique<io_uring_context>(options);
+#else
+    if (options.sqpoll)
+        throw std::invalid_argument("SQPOLL requires the io_uring backend");
+    return make_io_context();
+#endif
+}
+
 } // namespace cnetmod

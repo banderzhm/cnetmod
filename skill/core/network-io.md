@@ -45,16 +45,73 @@ SQE，因此不会为了凑满批次而无限等待。可用
 `CNETMOD_IOURING_COOP_TASKRUN=0` 禁用 cooperative task running，或用
 `CNETMOD_IOURING_SUBMIT_BATCH=1..128` 覆盖批量大小；这些是诊断和平台调优开关，
 应用通常不应设置。旧内核不接受 cooperative task running 时会自动回退，不影响启动。
-事件循环还会尝试通过 `IORING_REGISTER_RING_FDS` 注册自身的 ring fd，减少每次
-`io_uring_enter` 对普通进程 fd 的查找。内核或 liburing 不支持该能力时，初始化会静默
-保留普通 fd 路径。`CNETMOD_IOURING_REGISTER_RING_FD=0` 只用于回归对照和平台诊断；
-应用不应依赖是否注册成功来改变业务逻辑。
+ring-fd 注册是否编译和生效必须按构建检查，不能当作默认性能收益。本地 liburing 2.15
+把 `IORING_REGISTER_RING_FDS` 声明为枚举，现有 `#ifdef` 因此未编译该路径；该构建下
+`CNETMOD_IOURING_REGISTER_RING_FD` 不会改变行为。需要启用的构建必须核对实际 setup
+flags、注册结果和线程归属，应用业务不应依赖这个诊断配置。
+
+显式设置 `CNETMOD_IOURING_SQPOLL=1` 可选择 SQPOLL；默认关闭。每个已初始化的
+事件循环使用自己的 poller（空闲 20 ms 后休眠），控制循环也可能初始化 ring，因此
+poller 数量不能简单等同于 HTTP worker 数量。初始化失败会报错，不静默切回其他模式。
+SQPOLL 不与 COOP_TASKRUN/DEFER_TASKRUN 混用；完成回调仍由原事件循环分发，不由
+内核 poller 恢复业务协程。不要把多循环全部挂到单个全局 poller 后声称吞吐可随核数增长。
+
+Application 可以按连接负载选用启动配置。HTTP/1.1 短连接及连接频繁建立和关闭的
+RPC 使用普通 io_uring，并沿用内核支持时的 COOP_TASKRUN、SINGLE_ISSUER 和
+DEFER_TASKRUN 路径及批量提交。
+
+```yaml
+application:
+  io_profile: short_connections
+  io_queue_depth: 256
+```
+
+需要评估低延迟长连接时，可以显式启用 SQPOLL。连接池、内部服务和长连接协议应按
+实际负载比较尾延迟及 CPU 开销。此配置只选择提交模式。HTTP 的 provided buffer ring
+用于 multishot recv，与 Fixed Buffers 是两套接口。当前通用 socket 路径未使用
+Fixed Files 或 Fixed Buffers。
+
+```yaml
+application:
+  io_profile: long_connections
+  sqpoll_idle_ms: 20
+  io_queue_depth: 256
+```
+
+也可以直接配置 `sqpoll: true` 或 `sqpoll: false`。同一配置文件只选
+`io_profile` 或 `sqpoll` 其中一个。省略两者时默认使用普通后端。
+
+这些配置改变 ring 的创建参数，变更会返回 `restart_required`。重载不会直接改动已有
+socket 所属的 ring。`make_io_context(io_context_options)` 和 `server_context` 的
+options 参数使用显式配置；无参或未传 options 的旧入口保留诊断环境变量的行为。
+参数范围为 queue_depth 2～32768、sqpoll_idle_ms 1～60000。非 io_uring 后端拒绝
+开启 SQPOLL。应用不得通过进程级 setenv 去切换各事件循环。
+
+该模式下 `io_uring_sq_ready()` 包含已发布但内核未消费的条目，不能用作“尚待发布”的
+计数。`prepare_sqe()` 遇到满 SQ 时先发布条目，再通过 liburing 的 SQ-space wait
+等待 poller 消费，不能将暂时的队列压力当成 socket 读取失败。这个等待发生在后端，
+会占住事件循环线程直至 SQ 腾出空间；它不是等待网络请求完成，也不保证更低尾延迟。
+`get_sqe()` 仍为不等待的底层接口，获取的条目必须显式提交。两种接口不可混淆。
+
+SQPOLL 的性能必须在相同 CPU 配额下单独验证。按线程统计时，先确认 poller 是否已经
+包含在服务端 task group 中；本地 WSL 内核会包含它们，不可漏算，也不可再加一次。
+报告需要同时包含默认模式与 SQPOLL 模式的 4/8/16 worker 对照、CPU/请求、尾延迟和
+错误计数；通过功能测试不等于通过性能门禁。开启它不构成性能收益承诺。
 
 支持 provided buffer ring 与 multishot recv 时，底层通过
 `shared_io_uring_recv_service(io_uring_context&)` 为每个事件循环持有一份共享接收服务。
 HTTP 与 WebSocket 等协议应从这里创建轻量 receiver，不得各自注册 buffer ring，也不得
 为每条连接创建接收服务。receiver 必须在销毁前 `co_await async_stop()`；完整的内核
 provided buffer 应直接解析，只有跨 buffer 的残帧可以复制到协议 carry 缓冲。
+`async_stop()` 是接收操作的完成边界：即使 SQ 已满，也必须保留取消请求，等待取消
+确认和接收操作的 terminal CQE 后才能销毁 receiver。实现应复用
+`io_uring_context::enqueue_cancel()`，禁止因暂时没有 SQE 就返回并释放内核仍引用的
+操作状态。`stop()`/关闭 socket 本身不能替代这个等待。
+`async_stop()` 保持 task 的延迟执行：创建任务时 receiver 可能尚未开始接收，必须在
+等待任务时判断状态。拆分停止协程或合并协议清理边界，不能只凭较小的帧就采用；必须
+通过 4/8/16 线程下短连接、持久连接和流水线的关联门禁。重置 receiver 或把 socket
+移交给升级协议之前，仍须等待接收结束，异常路径也不能绕过这个边界。
+
 
 ### `post_awaitable`
 **签名**: `export struct post_awaitable`
