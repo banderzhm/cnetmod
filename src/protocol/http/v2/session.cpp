@@ -235,21 +235,56 @@ auto session::validate_headers(std::span<const header_field> fields) const
         for (const auto ch : field.name)
             if (ch >= 'A' && ch <= 'Z')
                 return std::make_error_code(std::errc::protocol_error);
-        if (field.name.starts_with(':'))
+        if (field.name[0] == ':')
         {
             if (regular_seen)
                 return std::make_error_code(std::errc::protocol_error);
-            method |= field.name == ":method";
-            scheme |= field.name == ":scheme";
-            path |= field.name == ":path";
+            if (field.name.size() >= 2)
+            {
+                switch (field.name[1])
+                {
+                case 'm':
+                    method |= field.name == ":method";
+                    break;
+                case 's':
+                    scheme |= field.name == ":scheme";
+                    break;
+                case 'p':
+                    path |= field.name == ":path";
+                    break;
+                default:
+                    break;
+                }
+            }
         }
         else
         {
             regular_seen = true;
-            if (field.name == "connection" || field.name == "keep-alive" ||
-                field.name == "proxy-connection" ||
-                field.name == "transfer-encoding" || field.name == "upgrade")
-                return std::make_error_code(std::errc::protocol_error);
+            switch (field.name[0])
+            {
+            case 'c':
+                if (field.name == "connection")
+                    return std::make_error_code(std::errc::protocol_error);
+                break;
+            case 'k':
+                if (field.name == "keep-alive")
+                    return std::make_error_code(std::errc::protocol_error);
+                break;
+            case 'p':
+                if (field.name == "proxy-connection")
+                    return std::make_error_code(std::errc::protocol_error);
+                break;
+            case 't':
+                if (field.name == "transfer-encoding")
+                    return std::make_error_code(std::errc::protocol_error);
+                break;
+            case 'u':
+                if (field.name == "upgrade")
+                    return std::make_error_code(std::errc::protocol_error);
+                break;
+            default:
+                break;
+            }
         }
     }
     return method && scheme && path
@@ -283,6 +318,7 @@ void session::queue_response(std::uint32_t stream_id, server_response response, 
     std::span<const std::byte> header_block;
     const auto use_preencoded = response.preencoded_headers != nullptr &&
         static_cast<int>(response.status) == response.preencoded_headers->status &&
+        response.inline_header_count == 0 &&
         response.headers.empty() && response.static_headers.empty() &&
         response.body_source == nullptr;
     if (use_preencoded)
@@ -294,8 +330,26 @@ void session::queue_response(std::uint32_t stream_id, server_response response, 
     else
     {
         response_headers_.clear();
-        response_headers_.reserve(response.headers.size() + response.static_headers.fields().size() + 2);
-        response_headers_.push_back({":status", std::to_string(response.status)});
+        response_headers_.reserve(response.inline_header_count + response.headers.size() +
+            response.static_headers.fields().size() + 2);
+        switch (response.status)
+        {
+        case 200:
+            response_headers_.push_back({":status", "200"});
+            break;
+        case 204:
+            response_headers_.push_back({":status", "204"});
+            break;
+        case 400:
+            response_headers_.push_back({":status", "400"});
+            break;
+        case 404:
+            response_headers_.push_back({":status", "404"});
+            break;
+        default:
+            response_headers_.push_back({":status", std::to_string(response.status)});
+            break;
+        }
         bool has_length = false;
         const auto append = [&](auto&& header)
         {
@@ -305,6 +359,8 @@ void session::queue_response(std::uint32_t stream_id, server_response response, 
             has_length |= header.name == "content-length";
             response_headers_.push_back(std::forward<decltype(header)>(header));
         };
+        for (std::uint8_t idx = 0; idx < response.inline_header_count; ++idx)
+            append(std::move(response.inline_headers[idx]));
         for (auto& header : response.headers)
             append(std::move(header));
         for (const auto& header : response.static_headers.fields())
@@ -559,7 +615,8 @@ auto session::write_response(std::uint32_t stream_id,
             co_return std::unexpected(
                 std::make_error_code(std::errc::invalid_argument));
         std::vector<header_field> headers;
-        headers.reserve(response.headers.size() + response.static_headers.fields().size() + 2);
+        headers.reserve(response.inline_header_count + response.headers.size() +
+            response.static_headers.fields().size() + 2);
         headers.push_back({":status", std::to_string(response.status)});
         bool has_length = false;
         const auto append = [&](auto&& header)
@@ -570,6 +627,8 @@ auto session::write_response(std::uint32_t stream_id,
             has_length |= header.name == "content-length";
             headers.push_back(std::forward<decltype(header)>(header));
         };
+        for (std::uint8_t idx = 0; idx < response.inline_header_count; ++idx)
+            append(std::move(response.inline_headers[idx]));
         for (auto& header : response.headers)
             append(std::move(header));
         for (const auto& header : response.static_headers.fields())

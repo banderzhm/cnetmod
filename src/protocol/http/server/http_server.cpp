@@ -622,7 +622,9 @@ namespace detail {
             (void)output.take_trailers();
             return result;
         }
-        result.headers.reserve(output.header_count());
+        const auto count = output.header_count();
+        if (count > result.inline_headers.size())
+            result.headers.reserve(count - result.inline_headers.size());
         output.take_headers(
             [&result](std::string name, std::string value)
             {
@@ -630,8 +632,12 @@ namespace detail {
                     if (character >= 'A' && character <= 'Z')
                         character = static_cast<char>(
                             character + ('a' - 'A'));
-                result.headers.push_back(
-                    {std::move(name), std::move(value)});
+                if (result.inline_header_count < result.inline_headers.size())
+                    result.inline_headers[result.inline_header_count++] =
+                        {std::move(name), std::move(value)};
+                else
+                    result.headers.push_back(
+                        {std::move(name), std::move(value)});
             });
         auto trailers = output.take_trailers();
         result.trailers.reserve(trailers.size());
@@ -1471,14 +1477,11 @@ auto server::make_h2_sync_handler(io_context& io, socket& client)
         if (!middlewares_.empty() || request.body_stream)
             return std::nullopt;
 
-        if (h2_sync_adapter_)
-            if (auto response = h2_sync_adapter_(request, cancellation))
-                return response;
-
         std::string_view method = "GET";
         std::string_view uri = "/";
         std::array<request_header_view, 32> headers{};
         std::size_t header_count{};
+        bool has_grpc_content_type = false;
         for (const auto& field : request.headers)
         {
             if (field.name == ":method")
@@ -1487,11 +1490,18 @@ auto server::make_h2_sync_handler(io_context& io, socket& client)
                 uri = field.value;
             else if (!field.name.starts_with(':'))
             {
+                if (h2_sync_adapter_ && !has_grpc_content_type &&
+                    field.name == "content-type" &&
+                    field.value.starts_with("application/grpc"))
+                    has_grpc_content_type = true;
                 if (header_count == headers.size())
                     return std::nullopt;
                 headers[header_count++] = {field.name, field.value};
             }
         }
+        if (h2_sync_adapter_ && has_grpc_content_type && method == "POST")
+            if (auto response = h2_sync_adapter_(request, cancellation))
+                return response;
         const auto query = uri.find('?');
         const auto path = query == std::string_view::npos
             ? uri

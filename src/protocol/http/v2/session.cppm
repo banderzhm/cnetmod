@@ -59,6 +59,8 @@ private:
 struct server_response
 {
     std::uint32_t status = 200;
+    std::array<header_field, 2> inline_headers{};
+    std::uint8_t inline_header_count = 0;
     std::vector<header_field> headers;
     std::vector<header_field> trailers;
     std::vector<std::byte> body;

@@ -264,7 +264,6 @@ auto connection::async_process_messages(message_handler_fn handler,
         message_writer writer(send_buf_, !is_server_, max_message_size + 65536,
             borrow_input);
         send_buf_.clear();
-        send_buf_.reserve(256);
         std::error_code failure;
         std::uint16_t failure_close = close_code::protocol_error;
         bool received_close = false;
@@ -474,13 +473,42 @@ auto connection::async_process_messages(message_handler_fn handler,
                     written = co_await async_write_all(
                         static_cast<const char*>(buffers.front().data),
                         buffers.front().size, write_submission_mode);
+                    writer.clear_borrowed();
+                }
+                else if (writer.queued_size() <= 8192)
+                {
+                    // Coalesce small pipelined bursts into one contiguous SEND
+                    // instead of submitting a fragmented multi-iovec WRITEV,
+                    // and release the provided buffer before awaiting the send.
+                    send_buf_.clear();
+                    send_buf_.reserve(writer.queued_size());
+                    for (const auto& part : buffers)
+                    {
+                        const auto* bytes = static_cast<const std::byte*>(part.data);
+                        send_buf_.insert(send_buf_.end(), bytes, bytes + part.size);
+                    }
+                    writer.clear_borrowed();
+#if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) && defined(IORING_CQE_F_BUFFER) &&             \
+    defined(IORING_CQE_F_MORE)
+                    if (received_block &&
+                        received_offset == received_block->data().size)
+                    {
+                        received_block.reset();
+                        received_offset = 0;
+                    }
+#endif
+                    written = co_await async_write_all(
+                        reinterpret_cast<const char*>(send_buf_.data()),
+                        send_buf_.size(), write_submission_mode);
+                    send_buf_.clear();
                 }
                 else
                 {
                     written = co_await cnetmod::async_write_gather_all(
                         ctx_, sock_, buffers);
+                    writer.clear_borrowed();
                 }
-                writer.clear_borrowed();
                 if (!written)
                 {
                     connected_ = false;
