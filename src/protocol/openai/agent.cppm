@@ -37,6 +37,51 @@ export using tool_error_handler = std::function<task<tool_error_resolution>(
     const tool_call& call, const tool_error& error,
     const run_config& config)>;
 
+/// Limits for detecting a tool loop without treating legitimate retries as
+/// success. Thresholds follow OpenHands' stuck detector defaults.
+export struct agent_loop_guard_options
+{
+    /// Number of identical successful action/observation pairs that stop a run.
+    std::size_t repeated_action_observation = 4;
+    /// Number of identical failing actions that stop a run. One nudge is sent
+    /// when the streak first reaches this value.
+    std::size_t repeated_action_error = 3;
+    /// Number of alternating action/observation pairs that stop a run.
+    std::size_t alternating_action_observation = 6;
+};
+
+/**
+ * Observable lifecycle of one tool call. Applications use this signal for
+ * progress UI and audit streams without parsing model prose or retaining the
+ * hidden reasoning state.
+ */
+export enum class agent_tool_event_phase
+{
+    started,
+    completed
+};
+
+/**
+ * One tool lifecycle event. `sequence` is one-based across the whole agent run;
+ * `iteration` identifies the model turn that requested the tool.
+ */
+export struct agent_tool_event
+{
+    agent_tool_event_phase phase = agent_tool_event_phase::started;
+    std::size_t iteration = 0;
+    std::size_t sequence = 0;
+    tool_call call;
+    std::string observation;
+    bool successful = false;
+};
+
+/**
+ * Receives every tool start and completion in model order. Returning false
+ * stops the agent before the next tool side effect or model turn.
+ */
+export using agent_tool_event_handler = std::function<task<bool>(
+    const agent_tool_event&, const run_config&)>;
+
 export struct agent_options
 {
     std::size_t max_iterations = 8;
@@ -44,6 +89,8 @@ export struct agent_options
     bool return_intermediate_steps = true;
     std::string system_prompt;
     tool_error_handler handle_tool_error;
+    agent_loop_guard_options loop_guard;
+    agent_tool_event_handler on_tool_event;
 };
 
 export struct agent_step

@@ -712,6 +712,10 @@ foreach(protocol IN LISTS CNETMOD_PROTOCOLS)
     list(APPEND CNETMOD_COMPONENT_TARGETS ${_target})
 endforeach()
 
+if(TARGET cnetmod_openai AND TARGET cnetmod_socks5)
+    target_link_libraries(cnetmod_openai PUBLIC cnetmod_socks5)
+endif()
+
 # Third-party implementations belong to the component that uses them.  This
 # keeps a runtime-only consumer from inheriting every optional protocol SDK.
 if(TARGET cnetmod_http)
