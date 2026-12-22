@@ -1,6 +1,9 @@
 module;
 
 #include <cnetmod/config.hpp>
+#ifdef CNETMOD_HAS_LIBDEFLATE
+    #include <libdeflate.h>
+#endif
 #ifdef CNETMOD_HAS_ZLIB
     #include <zlib.h>
 #endif
@@ -202,7 +205,8 @@ namespace {
         {
             const auto brotli = selected_quality(
                 preferences.brotli_quality, preferences.wildcard_quality);
-            if (brotli > 0U && brotli >= gzip)
+            if (brotli > 0U &&
+                (options.prefer_gzip ? (brotli > gzip) : (brotli >= gzip)))
                 return content_coding::brotli;
         }
 #else
@@ -372,7 +376,70 @@ namespace {
             {{"content.encoding", coding_name(coding)}, {"outcome", std::move(outcome)}});
     }
 
-#ifdef CNETMOD_HAS_ZLIB
+#if defined(CNETMOD_HAS_LIBDEFLATE)
+    class gzip_encoder
+    {
+    public:
+        gzip_encoder() = default;
+
+        ~gzip_encoder()
+        {
+            if (compressor_)
+                ::libdeflate_free_compressor(compressor_);
+        }
+
+        gzip_encoder(const gzip_encoder&) = delete;
+        auto operator=(const gzip_encoder&) -> gzip_encoder& = delete;
+
+        auto compress(std::string_view input, int level, std::string& output)
+            -> std::expected<void, std::error_code>
+        {
+            const int clamped = std::clamp(level, 1, 12);
+            if (!compressor_ || level_ != clamped)
+            {
+                if (compressor_)
+                    ::libdeflate_free_compressor(compressor_);
+                compressor_ = ::libdeflate_alloc_compressor(clamped);
+                if (!compressor_)
+                    return std::unexpected(
+                        std::make_error_code(std::errc::not_enough_memory));
+                level_ = clamped;
+            }
+            const auto bound = ::libdeflate_gzip_compress_bound(
+                compressor_, input.size());
+            output.resize(bound);
+            const auto produced = ::libdeflate_gzip_compress(
+                compressor_, input.data(), input.size(),
+                output.data(), output.size());
+            if (produced == 0U)
+                return std::unexpected(
+                    std::make_error_code(std::errc::io_error));
+            output.resize(produced);
+            return {};
+        }
+
+    private:
+        ::libdeflate_compressor* compressor_{};
+        int level_{};
+    };
+
+    auto gzip_compress_into(std::string_view input, int level,
+        std::string& output) -> std::expected<void, std::error_code>
+    {
+        thread_local gzip_encoder encoder;
+        return encoder.compress(input, level, output);
+    }
+
+    auto gzip_compress(std::string_view input, int level)
+        -> std::expected<std::string, std::error_code>
+    {
+        std::string output;
+        auto compressed = gzip_compress_into(input, level, output);
+        if (!compressed)
+            return std::unexpected(compressed.error());
+        return output;
+    }
+#elif defined(CNETMOD_HAS_ZLIB)
     class gzip_encoder
     {
     public:
@@ -501,7 +568,7 @@ namespace {
         http::request_context& context, http::next_fn next) -> task<void>
     {
         co_await next();
-#ifdef CNETMOD_HAS_ZLIB
+#if defined(CNETMOD_HAS_LIBDEFLATE) || defined(CNETMOD_HAS_ZLIB)
         const auto coding = negotiate(context.get_header("Accept-Encoding"), options);
         if (coding == content_coding::none ||
             !context.resp().get_header("Content-Encoding").empty() ||
@@ -717,6 +784,61 @@ namespace {
 #endif
     }
 } // namespace
+
+auto compress_response_sync(http::request_context& context,
+    const compress_options& options) -> bool
+{
+#if defined(CNETMOD_HAS_LIBDEFLATE) || defined(CNETMOD_HAS_ZLIB)
+    const auto coding = negotiate(context.get_header("Accept-Encoding"), options);
+    if (coding == content_coding::none ||
+        !context.resp().get_header("Content-Encoding").empty() ||
+        context.resp().get_header("X-Streamed") == "1")
+        return false;
+    const auto content_type = context.resp().get_header("Content-Type");
+    if (!is_compressible(content_type))
+        return false;
+    if (context.resp().body().size() < options.min_size)
+        return false;
+    try
+    {
+        auto transformed = context.resp().transform_body(
+            [level = options.level, coding,
+                quality = options.brotli_quality,
+                window = options.brotli_window](
+                std::string_view input, std::string& output)
+                -> std::expected<bool, std::error_code>
+            {
+                std::expected<void, std::error_code> compressed;
+    #ifdef CNETMOD_HAS_BROTLI
+                if (coding == content_coding::brotli)
+                    compressed = brotli_compress_into(
+                        input, quality, window, output);
+                else
+    #else
+                (void)quality;
+                (void)window;
+    #endif
+                    compressed = gzip_compress_into(input, level, output);
+                if (!compressed)
+                    return std::unexpected(compressed.error());
+                return output.size() < input.size();
+            });
+        if (!transformed || !*transformed)
+            return false;
+    }
+    catch (...)
+    {
+        return false;
+    }
+    context.resp().set_header("Content-Encoding", coding_name(coding));
+    merge_vary(context.resp(), "Accept-Encoding");
+    return true;
+#else
+    (void)context;
+    (void)options;
+    return false;
+#endif
+}
 
 auto compress(compress_options options) -> http::middleware_fn
 {

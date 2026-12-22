@@ -12,6 +12,16 @@ void add_separator(std::string& payload)
 
 void add_header(std::string& payload, resp3_type type, std::size_t size)
 {
+    char buf[32];
+    buf[0] = to_code(type);
+    const auto [end, ec] = std::to_chars(buf + 1, buf + sizeof(buf) - 2, size);
+    if (ec == std::errc{})
+    {
+        end[0] = '\r';
+        end[1] = '\n';
+        payload.append(buf, static_cast<std::size_t>((end + 2) - buf));
+        return;
+    }
     payload += to_code(type);
     std::format_to(std::back_inserter(payload), "{}", size);
     add_separator(payload);
@@ -19,6 +29,20 @@ void add_header(std::string& payload, resp3_type type, std::size_t size)
 
 void add_bulk(std::string& payload, std::string_view data)
 {
+    char buf[32];
+    buf[0] = '$';
+    const auto [end, ec] = std::to_chars(buf + 1, buf + sizeof(buf) - 2, data.size());
+    if (ec == std::errc{})
+    {
+        end[0] = '\r';
+        end[1] = '\n';
+        const auto header_len = static_cast<std::size_t>((end + 2) - buf);
+        payload.reserve(payload.size() + header_len + data.size() + 2U);
+        payload.append(buf, header_len);
+        payload.append(data);
+        payload.append("\r\n", 2U);
+        return;
+    }
     payload += '$';
     std::format_to(std::back_inserter(payload), "{}", data.size());
     add_separator(payload);
@@ -49,6 +73,10 @@ auto request::push(std::span<const std::string> arguments) -> bool
 {
     if (arguments.empty())
         return false;
+    std::size_t estimated = 16U;
+    for (const auto& argument : arguments)
+        estimated += argument.size() + 16U;
+    payload_.reserve(payload_.size() + estimated);
     detail::add_header(payload_, resp3_type::array, arguments.size());
     for (const auto& argument : arguments)
         detail::add_bulk(payload_, argument);
