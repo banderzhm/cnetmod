@@ -12,7 +12,6 @@ import cnetmod.io.io_context;
 import cnetmod.protocol.http.semantics;
 import cnetmod.protocol.http.v3.session;
 import cnetmod.protocol.http.v3.qpack;
-import cnetmod.utils.concurrent_containers.striped_hash_map;
 
 namespace cnetmod::http::v3 {
 namespace {
@@ -31,16 +30,59 @@ namespace {
         std::shared_ptr<const qpack_static_response_headers> encoded_headers;
     };
 
+    struct sv_hash
+    {
+        using is_transparent = void;
+        auto operator()(std::string_view value) const noexcept -> std::size_t
+        {
+            return std::hash<std::string_view>{}(value);
+        }
+    };
+
+    struct sv_equal
+    {
+        using is_transparent = void;
+        auto operator()(std::string_view lhs, std::string_view rhs) const noexcept -> bool
+        {
+            return lhs == rhs;
+        }
+    };
+
+    inline std::atomic<std::uint64_t> g_next_static_state_id{1U};
+
     struct static_file_state
     {
         explicit static_file_state(static_file_options value)
-            : options(std::move(value)), entries(64U, 16U) {}
+            : id(g_next_static_state_id.fetch_add(1U, std::memory_order_relaxed)),
+              options(std::move(value)) {}
 
+        std::uint64_t id;
         static_file_options options;
-        concurrent_containers::striped_hash_map<std::string,
-            std::shared_ptr<const cached_static_file>>
-            entries;
     };
+
+    using worker_entry_map =
+        std::unordered_map<std::string, cached_static_file, sv_hash, sv_equal>;
+
+    auto worker_cache_for(std::uint64_t id) -> worker_entry_map&
+    {
+        thread_local std::unordered_map<std::uint64_t, worker_entry_map> caches;
+        return caches[id];
+    }
+
+    auto is_simple_relative_path(std::string_view value) noexcept -> bool
+    {
+        if (value.empty() || value.front() == '/' || value.front() == '\\')
+            return false;
+        for (std::size_t i = 0; i < value.size(); ++i)
+        {
+            const char ch = value[i];
+            if (ch == '%' || ch == '\\' || ch == '\0')
+                return false;
+            if (ch == '.' && i + 1 < value.size() && value[i + 1] == '.')
+                return false;
+        }
+        return true;
+    }
 
     auto hex_value(char value) noexcept -> int
     {
@@ -181,28 +223,43 @@ auto serve_dir(static_file_options options) -> static_file_handler
             return true;
         }
 
-        auto decoded = decode_path(path.substr(shared->options.url_prefix.size()));
-        if (!decoded)
+        const auto raw_subpath = path.substr(shared->options.url_prefix.size());
+        std::string decoded_storage;
+        std::string_view relative_sv;
+        if (raw_subpath.empty())
         {
-            response.status = status::bad_request;
-            return true;
+            relative_sv = shared->options.index_file;
         }
-        if (decoded->empty())
-            *decoded = shared->options.index_file;
-
-        const std::filesystem::path relative{*decoded};
-        if (relative.is_absolute() || relative.has_root_name())
+        else if (is_simple_relative_path(raw_subpath))
         {
-            response.status = status::forbidden;
-            return true;
+            relative_sv = raw_subpath;
         }
-        for (const auto& component : relative)
+        else
         {
-            if (component == "..")
+            auto decoded = decode_path(raw_subpath);
+            if (!decoded)
+            {
+                response.status = status::bad_request;
+                return true;
+            }
+            if (decoded->empty())
+                *decoded = shared->options.index_file;
+            const std::filesystem::path relative_check{*decoded};
+            if (relative_check.is_absolute() || relative_check.has_root_name())
             {
                 response.status = status::forbidden;
                 return true;
             }
+            for (const auto& component : relative_check)
+            {
+                if (component == "..")
+                {
+                    response.status = status::forbidden;
+                    return true;
+                }
+            }
+            decoded_storage = std::move(*decoded);
+            relative_sv = decoded_storage;
         }
 
         const auto encoding = request.headers.find("accept-encoding");
@@ -217,20 +274,28 @@ auto serve_dir(static_file_options options) -> static_file_handler
             else if (accepts_content_encoding(accepted, "gzip"))
                 requested_encoding = "gzip";
         }
-        auto key = decoded.value();
-        key.push_back('\n');
-        key.append(requested_encoding);
+        thread_local std::string key_buf;
+        key_buf.clear();
+        key_buf.reserve(relative_sv.size() + 1U + requested_encoding.size());
+        key_buf.append(relative_sv);
+        key_buf.push_back('\n');
+        key_buf.append(requested_encoding);
+
+        auto& local_entries = worker_cache_for(shared->id);
         const auto now = std::chrono::steady_clock::now();
-        auto cached = shared->entries.find(key).value_or(nullptr);
-        if (cached &&
-            now - cached->validated_at < shared->options.revalidate_interval)
+        auto cached_it = local_entries.find(std::string_view{key_buf});
+        if (cached_it != local_entries.end() &&
+            now - cached_it->second.validated_at < shared->options.revalidate_interval)
         {
-            auto populated = populate_response(*cached, request.method, response);
+            auto populated = populate_response(cached_it->second, request.method, response);
             if (!populated)
                 return std::unexpected(populated.error());
             return true;
         }
+        const cached_static_file* cached =
+            cached_it != local_entries.end() ? &cached_it->second : nullptr;
 
+        const std::filesystem::path relative{relative_sv};
         std::error_code path_error;
         auto original = std::filesystem::weakly_canonical(
             shared->options.root / relative, path_error);
@@ -300,7 +365,7 @@ auto serve_dir(static_file_options options) -> static_file_handler
             content = std::move(loaded);
         }
 
-        auto refreshed = std::make_shared<cached_static_file>(cached_static_file{
+        cached_static_file refreshed{
             .selected_path = std::move(selected),
             .modified_at = modified,
             .size = size,
@@ -309,25 +374,26 @@ auto serve_dir(static_file_options options) -> static_file_handler
             .content_encoding = std::move(content_encoding),
             .content = std::move(content),
             .validated_at = now,
-        });
-        if (refreshed->content)
+        };
+        if (refreshed.content)
         {
             std::vector<header_field> fields{
-                {"content-type", refreshed->mime_type},
-                {"content-length", std::to_string(refreshed->size)},
+                {"content-type", refreshed.mime_type},
+                {"content-length", std::to_string(refreshed.size)},
                 {"vary", "Accept-Encoding"}};
-            if (!refreshed->content_encoding.empty())
-                fields.push_back({"content-encoding", refreshed->content_encoding});
+            if (!refreshed.content_encoding.empty())
+                fields.push_back({"content-encoding", refreshed.content_encoding});
             if (auto encoded = qpack_static_response_headers::encode(
                     status::ok, fields))
             {
-                refreshed->encoded_headers =
+                refreshed.encoded_headers =
                     std::make_shared<const qpack_static_response_headers>(
                         std::move(*encoded));
             }
         }
-        shared->entries.insert_or_assign(std::move(key), refreshed);
-        auto populated = populate_response(*refreshed, request.method, response);
+        auto [inserted_it, _] = local_entries.insert_or_assign(
+            std::string{key_buf}, std::move(refreshed));
+        auto populated = populate_response(inserted_it->second, request.method, response);
         if (!populated)
             return std::unexpected(populated.error());
         return true;

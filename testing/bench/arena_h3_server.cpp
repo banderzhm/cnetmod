@@ -160,13 +160,16 @@ auto main(int argc, char** argv) -> int
         std::move(*encoded_baseline_headers));
     auto prepared_digits_storage =
         std::make_shared<std::vector<cnetmod::http::v3::http3_prepared_response>>();
-    prepared_digits_storage->reserve(10U);
-    for (char digit = '0'; digit <= '9'; ++digit)
+    prepared_digits_storage->reserve(257U);
+    for (unsigned number = 0U; number <= 256U; ++number)
     {
-        const std::array<char, 1> body{{digit}};
+        char digits_buf[16];
+        const auto [end, ec] = std::to_chars(digits_buf, digits_buf + sizeof(digits_buf), number);
+        if (ec != std::errc{})
+            return 1;
         auto prepared = cnetmod::http::v3::http3_prepared_response::encode(
             cnetmod::http::status::ok, baseline_fields,
-            std::string_view{body.data(), body.size()});
+            std::string_view{digits_buf, static_cast<std::size_t>(end - digits_buf)});
         if (!prepared)
         {
             logger::error{"failed to prepare baseline response: {}",
@@ -206,7 +209,11 @@ auto main(int argc, char** argv) -> int
     if (const auto* pin = std::getenv("CNETMOD_H3_AFFINITY");
         pin && std::string_view{pin} == "0")
         affinity.enabled = false;
-    cnetmod::server_context context{workers, workers, std::move(affinity)};
+    cnetmod::server_context context{
+        workers,
+        workers,
+        std::move(affinity),
+        cnetmod::io_context_options{.queue_depth = 4096U}};
     const cnetmod::endpoint endpoint{cnetmod::ipv4_address::any(), static_cast<std::uint16_t>(port)};
     auto server = cnetmod::http::v3::make_http3_server(
         context, *tls, endpoint, std::move(handler));

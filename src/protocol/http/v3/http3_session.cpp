@@ -2797,8 +2797,11 @@ void http3_server_session::serve_peer_stream(stream_id id)
             spawn_local(conn_.context(), cancel_owned(id, 0U));
             return;
         }
-        auto encoded = copy_prepared_response(*response.prepared, suppress_body);
-        auto sent = conn_.try_send_now(id, encoded, {}, true);
+        const auto payload = response.prepared->payload(suppress_body);
+        const auto payload_bytes = std::as_bytes(std::span{payload});
+        thread_local std::vector<std::byte> prepared_scratch;
+        prepared_scratch.assign(payload_bytes.begin(), payload_bytes.end());
+        auto sent = conn_.try_send_now(id, prepared_scratch, {}, true);
         if (!sent)
         {
             spawn_local(conn_.context(), respond_owned(
