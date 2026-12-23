@@ -50,7 +50,7 @@
 | **动态 JSON + Gzip（`libdeflate`）** | Linux（`io_uring`、8+8 锁核） | **40.2 万 req/s** |
 | **HTTP/2（`h2c` / HTTPS/2）** | Linux（`oha 1.16`、8+8 核、3 轮均值） | **71.9 万 / 64.4 万 req/s**（P99 **0.65 / 0.67 ms**，为同机 Go `net/http` 的 **3.86× / 3.71×**） |
 | **Raft 分布式共识** | Release，单节点与 5 节点集群 | 单节点 **517 万 – 550 万 ops/s** · 5 节点多数派 **80 万 – 83 万 ops/s** |
-| **Windows 原生 IOCP 全协议栈** | Windows（VS 2026 MSVC、16 workers） | WS **45.7 万 msg/s** · H1 **33.9 万 req/s** · gRPC **22.1 万 req/s** · H3 **7.76 万 req/s** · MQTT **13.4 万 msg/s** |
+| **Windows 原生 IOCP 全协议栈** | Windows（VS 2026 MSVC 19.51、`mimalloc`、16 workers） | WS **58.1 万均值 / 62.8 万峰值 msg/s** · H1 **27.7 万 req/s** · H2 `h2c` **24.5 万 req/s** · MQTT **19.1 万均值 / 20.5 万峰值 msg/s**（0 错误） |
 
 ---
 
@@ -202,15 +202,13 @@ Arch Linux / WSL2，服务器与 `oha 1.15.0` 客户端分别绑定互不重叠�
 
 <br>
 
-| 测试项（Windows VS 2026 / IOCP，16 workers） | 命令 | 吞吐 |
+| 测试项（Windows VS 2026 MSVC 19.51 / IOCP，16 workers） | 命令 | 吞吐 |
 |---|---|---:|
-| HTTP/1.1 明文 | `bench_http.exe 1000 16 multicore` | **338.66K req/s** |
-| HTTPS/1.1 | `bench_http.exe 1000 16 multicore` | **306.28K req/s** |
-| HTTP/2 `h2c` / HTTPS/2 | `bench_http.exe 1000 16 multicore` | **255.04K / 235.49K req/s** |
-| WebSocket / WSS 回显 | `bench_ws.exe 1000 16` | **456.59K / 400.70K msg/s** |
-| gRPC Unary (`h2c`) | `bench_grpc.exe 5000 16 multicore` | **220.84K req/s** |
-| HTTP/3（`256` 连接 × `2` 并发流） | `h3_benchmark --connections 256 --client-workers 16 --concurrency 2` | **77.59K req/s**（100% 成功） |
-| MQTT QoS0 Broker 突发 | `bench_mqtt.exe 20000 8 clientburst multi` | **128.18K 均值 / 133.78K 峰值 msg/s** |
+| WebSocket 回显 | `bench_ws.exe 1000 16` | **580.85K 均值 / 627.74K 峰值 msg/s** |
+| HTTP/1.1 明文 | `bench_http.exe 1000 16 multicore` | **276.84K 均值 / 297.49K 峰值 req/s** |
+| HTTP/2 `h2c` | `bench_http.exe 1000 16 multicore` | **245.27K 均值 / 255.53K 峰值 req/s** |
+| MQTT QoS0 Broker 突发（`pub:8`，零丢包） | `bench_mqtt.exe 20000 8 clientburst multi` | **190.61K 均值 / 205.33K 峰值 msg/s** |
+| HTTPS/1.1 / HTTPS/2 / gRPC / HTTP/3（历史完整矩阵） | [`windows-http-grpc-2026-08-05.md`](testing/bench/results/windows-http-grpc-2026-08-05.md) | **306.3K / 235.5K / 220.8K / 77.6K req/s** |
 
 - Raft 指南：[docs/zh/protocols/raft.md](docs/zh/protocols/raft.md)
 - 第三方依赖集成指南：[docs/zh/advanced/thirdparty-dependency-integration.md](docs/zh/advanced/thirdparty-dependency-integration.md)

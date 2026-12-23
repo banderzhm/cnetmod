@@ -50,7 +50,7 @@ Reproducible local measurements on **Intel Core i9-14900K** (Linux WSL2 with **C
 | **Dynamic JSON + Gzip (`libdeflate`)** | Linux (`io_uring`, 8+8 locked cores) | **402K req/s** |
 | **HTTP/2 (`h2c` / HTTPS/2)** | Linux (`oha 1.16`, 8+8 cores, 3-run mean) | **719K / 644K req/s** (P99 **0.65 / 0.67 ms**, **3.86× / 3.71×** vs Go `net/http`) |
 | **Raft Consensus** | Release, single-node & 5-node cluster | **5.17M – 5.50M ops/s** single-node · **0.80M – 0.83M ops/s** 5-node majority |
-| **Windows Native IOCP Stack** | Windows (VS 2026 MSVC, 16 workers) | **456.6K msg/s** WS · **338.7K req/s** H1 · **220.8K req/s** gRPC · **77.6K req/s** H3 · **133.8K msg/s** MQTT |
+| **Windows Native IOCP Stack** | Windows (VS 2026 MSVC 19.51, `mimalloc`, 16 workers) | **580.9K avg / 627.7K peak msg/s** WS · **276.8K req/s** H1 · **245.3K req/s** H2 `h2c` · **190.6K avg / 205.3K peak msg/s** MQTT (0 errors) |
 
 ---
 
@@ -202,15 +202,13 @@ Pinned 16-server-CPU / 16-client-CPU loopback comparison on Arch Linux/WSL2 (`oh
 
 <br>
 
-| Benchmark (Windows VS 2026 / IOCP, 16 workers) | Command | Throughput |
+| Benchmark (Windows VS 2026 MSVC 19.51 / IOCP, 16 workers) | Command | Throughput |
 |---|---|---:|
-| HTTP/1.1 cleartext | `bench_http.exe 1000 16 multicore` | **338.66K req/s** |
-| HTTPS/1.1 | `bench_http.exe 1000 16 multicore` | **306.28K req/s** |
-| HTTP/2 `h2c` / HTTPS/2 | `bench_http.exe 1000 16 multicore` | **255.04K / 235.49K req/s** |
-| WebSocket / WSS echo | `bench_ws.exe 1000 16` | **456.59K / 400.70K msg/s** |
-| gRPC unary (`h2c`) | `bench_grpc.exe 5000 16 multicore` | **220.84K req/s** |
-| HTTP/3 (`256` conns × `2` streams) | `h3_benchmark --connections 256 --client-workers 16 --concurrency 2` | **77.59K req/s** (100% ok) |
-| MQTT QoS0 broker burst | `bench_mqtt.exe 20000 8 clientburst multi` | **128.18K avg / 133.78K peak msg/s** |
+| WebSocket echo | `bench_ws.exe 1000 16` | **580.85K avg / 627.74K peak msg/s** |
+| HTTP/1.1 cleartext | `bench_http.exe 1000 16 multicore` | **276.84K avg / 297.49K peak req/s** |
+| HTTP/2 `h2c` | `bench_http.exe 1000 16 multicore` | **245.27K avg / 255.53K peak req/s** |
+| MQTT QoS0 broker burst (`pub:8`, 0 dropped) | `bench_mqtt.exe 20000 8 clientburst multi` | **190.61K avg / 205.33K peak msg/s** |
+| HTTPS/1.1 / HTTPS/2 / gRPC / HTTP/3 (prior full matrix) | [`windows-http-grpc-2026-08-05.md`](testing/bench/results/windows-http-grpc-2026-08-05.md) | **306.3K / 235.5K / 220.8K / 77.6K req/s** |
 
 - Raft guide: [docs/en/protocols/raft.md](docs/en/protocols/raft.md)
 - Third-party dependency embedding guide: [docs/en/advanced/thirdparty-dependency-integration.md](docs/en/advanced/thirdparty-dependency-integration.md)
