@@ -213,7 +213,7 @@ auto main(int argc, char** argv) -> int
         workers,
         workers,
         std::move(affinity),
-        cnetmod::io_context_options{.queue_depth = 4096U}};
+        cnetmod::io_context_options::high_throughput()};
     const cnetmod::endpoint endpoint{cnetmod::ipv4_address::any(), static_cast<std::uint16_t>(port)};
     auto server = cnetmod::http::v3::make_http3_server(
         context, *tls, endpoint, std::move(handler));

@@ -57,6 +57,10 @@ io_uring_context::io_uring_context(io_context_options options)
 {
     sqpoll_ = options.sqpoll;
     sqpoll_idle_ms_ = options.sqpoll_idle_ms;
+    if (options.submit_batch_size > 0U)
+        submit_batch_size_ = std::min(options.submit_batch_size, max_submit_batch_size_);
+    if (options.cqe_tick_limit > 0U)
+        cqe_tick_limit_ = std::min(options.cqe_tick_limit, max_cqe_tick_limit_);
 }
 
 void io_uring_context::ensure_ring()

@@ -360,9 +360,13 @@ namespace {
                 result.execution.io.sqpoll = false;
             else if (value == "long_connections")
                 result.execution.io.sqpoll = true;
+            else if (value == "high_throughput")
+                result.execution.io = io_context_options::high_throughput();
+            else if (value == "low_latency")
+                result.execution.io = io_context_options::low_latency();
             else
                 fail(std::string{profile_path},
-                    "expected short_connections or long_connections");
+                    "expected short_connections, long_connections, high_throughput, or low_latency");
         }
         else
             assign(item, path, "sqpoll", result.execution.io.sqpoll);
