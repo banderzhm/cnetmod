@@ -15,12 +15,48 @@ option(BORINGSSL_FIPS "Build with FIPS mode" OFF)
 # toolchain must retain BoringSSL's portable C++ implementation.
 option(CNETMOD_ALLOW_WINDOWS_BORINGSSL_NASM
     "Allow BoringSSL NASM assembly on Windows (requires validated toolchain)" OFF)
+set(CNETMOD_BORINGSSL_PREBUILT_DIR "" CACHE PATH
+    "Optional directory containing prebuilt BoringSSL ssl/crypto libraries to skip submodule rebuild")
 
 macro(cnetmod_configure_boringssl_submodule)
     if(CNETMOD_ENABLE_SSL AND CNETMOD_USE_BORINGSSL_SUBMODULE)
         set(CNETMOD_BORINGSSL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/boringssl")
 
-        if(EXISTS "${CNETMOD_BORINGSSL_DIR}/CMakeLists.txt")
+        set(_cnetmod_used_prebuilt_boringssl FALSE)
+        if(CNETMOD_BORINGSSL_PREBUILT_DIR)
+            find_library(_cnetmod_prebuilt_bssl_ssl NAMES ssl libssl
+                PATHS "${CNETMOD_BORINGSSL_PREBUILT_DIR}" "${CNETMOD_BORINGSSL_PREBUILT_DIR}/lib"
+                NO_DEFAULT_PATH)
+            find_library(_cnetmod_prebuilt_bssl_crypto NAMES crypto libcrypto
+                PATHS "${CNETMOD_BORINGSSL_PREBUILT_DIR}" "${CNETMOD_BORINGSSL_PREBUILT_DIR}/lib"
+                NO_DEFAULT_PATH)
+            if(_cnetmod_prebuilt_bssl_ssl AND _cnetmod_prebuilt_bssl_crypto AND EXISTS "${CNETMOD_BORINGSSL_DIR}/include/openssl/ssl.h")
+                message(STATUS "Using prebuilt BoringSSL from: ${CNETMOD_BORINGSSL_PREBUILT_DIR}")
+                if(NOT TARGET crypto)
+                    add_library(crypto STATIC IMPORTED GLOBAL)
+                    set_target_properties(crypto PROPERTIES
+                        IMPORTED_LOCATION "${_cnetmod_prebuilt_bssl_crypto}"
+                        INTERFACE_INCLUDE_DIRECTORIES "${CNETMOD_BORINGSSL_DIR}/include")
+                endif()
+                if(NOT TARGET ssl)
+                    add_library(ssl STATIC IMPORTED GLOBAL)
+                    set_target_properties(ssl PROPERTIES
+                        IMPORTED_LOCATION "${_cnetmod_prebuilt_bssl_ssl}"
+                        INTERFACE_INCLUDE_DIRECTORIES "${CNETMOD_BORINGSSL_DIR}/include"
+                        INTERFACE_LINK_LIBRARIES crypto)
+                endif()
+                set(BoringSSL_FOUND TRUE)
+                set(BoringSSL_INCLUDE_DIRS "${CNETMOD_BORINGSSL_DIR}/include")
+                set(BoringSSL_LIBRARIES ssl crypto)
+                set(CNETMOD_HAS_SSL ON)
+                if(CNETMOD_ENABLE_BORINGSSL_QUIC)
+                    set(CNETMOD_HAS_QUIC ON)
+                endif()
+                set(_cnetmod_used_prebuilt_boringssl TRUE)
+            endif()
+        endif()
+
+        if(NOT _cnetmod_used_prebuilt_boringssl AND EXISTS "${CNETMOD_BORINGSSL_DIR}/CMakeLists.txt")
             message(STATUS "Using BoringSSL from submodule: ${CNETMOD_BORINGSSL_DIR}")
 
             # Configure BoringSSL build options
@@ -100,15 +136,19 @@ macro(cnetmod_configure_boringssl_submodule)
             # keeps compatibility no-op parameters, so do not promote its
             # third-party warnings to build failures.
             if(TARGET fipsmodule)
+                set_target_properties(fipsmodule PROPERTIES CXX_SCAN_FOR_MODULES OFF)
                 if(NOT MSVC)
                     target_compile_options(fipsmodule PRIVATE -Wno-error)
                 endif()
             endif()
             foreach(_boringssl_target IN ITEMS crypto ssl)
-                if(TARGET ${_boringssl_target} AND NOT MSVC)
-                    target_compile_options(${_boringssl_target} PRIVATE
-                        -Wno-error
-                        -Wno-unused-parameter)
+                if(TARGET ${_boringssl_target})
+                    set_target_properties(${_boringssl_target} PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+                    if(NOT MSVC)
+                        target_compile_options(${_boringssl_target} PRIVATE
+                            -Wno-error
+                            -Wno-unused-parameter)
+                    endif()
                 endif()
             endforeach()
 
@@ -166,7 +206,7 @@ macro(cnetmod_configure_boringssl_submodule)
                     endforeach()
                 endif()
             endif()
-        else()
+        elseif(NOT _cnetmod_used_prebuilt_boringssl)
             message(FATAL_ERROR "cnetmod requires the initialized BoringSSL submodule at ${CNETMOD_BORINGSSL_DIR}")
         endif()
     endif()

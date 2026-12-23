@@ -86,6 +86,8 @@ endif()
 
 option(CNETMOD_USE_CCACHE
     "Automatically use sccache/ccache for C third-party compilation when available" ON)
+option(CNETMOD_UNITY_THIRD_PARTY
+    "Enable CMake UNITY_BUILD for eligible bundled third-party C/C++ libraries" ON)
 if(CNETMOD_USE_CCACHE AND NOT CMAKE_C_COMPILER_LAUNCHER)
     find_program(_cnetmod_c_cache NAMES sccache ccache)
     if(_cnetmod_c_cache)
@@ -600,7 +602,8 @@ endif()
 target_sources(cnetmod_runtime PRIVATE "${_cnetmod_simdjson_dir}/simdjson.cpp")
 set_source_files_properties("${_cnetmod_simdjson_dir}/simdjson.cpp"
     PROPERTIES CXX_SCAN_FOR_MODULES OFF)
-target_include_directories(cnetmod_runtime SYSTEM PRIVATE "${_cnetmod_simdjson_dir}")
+target_include_directories(cnetmod_runtime SYSTEM PUBLIC
+    $<BUILD_INTERFACE:${_cnetmod_simdjson_dir}>)
 
 target_include_directories(cnetmod_runtime PUBLIC
     $<BUILD_INTERFACE:${CNETMOD_GENERATED_INCLUDE_DIR}>
@@ -696,7 +699,6 @@ if(CNETMOD_ENABLE_ORM)
     add_library(cnetmod::orm ALIAS cnetmod_orm)
     cnetmod_link_pugixml(cnetmod_orm)
     target_link_libraries(cnetmod_orm PUBLIC cnetmod_reflection)
-    target_include_directories(cnetmod_orm SYSTEM PRIVATE "${_cnetmod_simdjson_dir}")
     list(APPEND CNETMOD_COMPONENT_TARGETS cnetmod_orm)
 endif()
 
@@ -710,9 +712,6 @@ foreach(protocol IN LISTS CNETMOD_PROTOCOLS)
         CNETMOD_PROTOCOL_${protocol}_MODULE_INTERFACE_FILES
         CNETMOD_PROTOCOL_${protocol}_MODULE_IMPLEMENTATION_CPP_FILES
         CNETMOD_PROTOCOL_${protocol}_REGULAR_CPP_SOURCES)
-    if(_protocol_lower STREQUAL "mqtt" OR _protocol_lower STREQUAL "openai")
-        target_include_directories(${_target} SYSTEM PRIVATE "${_cnetmod_simdjson_dir}")
-    endif()
     add_library(cnetmod::${_protocol_lower} ALIAS ${_target})
     list(APPEND CNETMOD_COMPONENT_TARGETS ${_target})
 endforeach()
@@ -825,7 +824,6 @@ if(CNETMOD_APPLICATION_MODULE_INTERFACE_FILES OR
         CNETMOD_APPLICATION_MODULE_INTERFACE_FILES
         CNETMOD_APPLICATION_MODULE_IMPLEMENTATION_CPP_FILES
         CNETMOD_APPLICATION_REGULAR_CPP_SOURCES)
-    target_include_directories(cnetmod_application SYSTEM PRIVATE "${_cnetmod_simdjson_dir}")
     target_link_libraries(cnetmod_application PUBLIC cnetmod_reflection)
     add_library(cnetmod::application ALIAS cnetmod_application)
     if(TARGET cnetmod_orm)
@@ -959,7 +957,7 @@ if(CNETMOD_HAS_ZSTD AND CNETMOD_ZSTD_TARGET STREQUAL "libzstd_static")
     install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/zstd/LICENSE"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/cnetmod/zstd")
 endif()
-if(BoringSSL_FOUND AND TARGET ssl AND TARGET crypto)
+if(BoringSSL_FOUND AND TARGET ssl AND TARGET crypto AND NOT _cnetmod_used_prebuilt_boringssl)
     install(TARGETS ssl crypto
         ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}/cnetmod/boringssl"
         LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}/cnetmod/boringssl")
