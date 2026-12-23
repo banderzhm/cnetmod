@@ -49,8 +49,10 @@
 | **HTTPS/2（`16×16` 流）** | **126 万 req/s**（P99 **0.28 ms**，8w） | **64.4 万 req/s**（8+8w）· **111 万 req/s**（16+16w） |
 | **HTTP/1.1（`256` 连接）** | **68.6 万（8w）/ 86.1 万 req/s（16w）**（P99 **0.97 ms**） | **150 万 req/s**（`oha` 16+16w）· **314 万 req/s**（C++ 压测 8+8w） |
 | **HTTPS/1.1（`256` 连接）** | **48.5 万 req/s**（P99 **0.93 ms**，8w） | **119 万 req/s**（`oha` 16+16w） |
-| **静态文件（`12KB`）/ Gzip JSON** | — | **136 万 req/s（16.98 GB/s）** · **40.2 万 req/s**（`libdeflate`） |
-| **WebSocket / MQTT / Raft** | **58.1 万均值（62.8 万峰值）msg/s** WS · **19.1 万均值（20.5 万峰值）msg/s** MQTT | **517 万 – 550 万 ops/s** Raft 单节点 · **83 万 ops/s** 5 节点 |
+| **静态文件（`12KB`）/ Gzip JSON** | — *（Linux `io_uring` 专项）* | **136 万 req/s（16.98 GB/s）** · **40.2 万 req/s**（`libdeflate`） |
+| **WebSocket 回显（`bench_ws`）** | **58.1 万均值 / 62.8 万峰值 msg/s**（`16/16`） | **7.01 万均值 / 7.28 万峰值 msg/s**（WSL2 `8/8`） |
+| **MQTT QoS0 Broker（`bench_mqtt`，零丢包）** | **19.1 万均值 / 20.5 万峰值 msg/s** | **123 万均值 / 138 万峰值 msg/s** |
+| **Raft 分布式共识（`bench_raft`）** | — *（Linux Release 专项）* | 单节点 **517 万 – 550 万 ops/s** · 5 节点 **80 万 – 83 万 ops/s** |
 
 ---
 

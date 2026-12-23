@@ -49,8 +49,10 @@ Same-machine, same-config (`oha`, 256 connections / 16×16 H2 streams, 3-run mea
 | **HTTPS/2 (`16×16` streams)** | **1.26M req/s** (P99 **0.28 ms**, 8w) | **644K req/s** (8+8w) · **1.11M req/s** (16+16w) |
 | **HTTP/1.1 (`256` conns)** | **686K (8w) / 861K req/s (16w)** (P99 **0.97 ms**) | **1.50M req/s** (`oha` 16+16w) · **3.14M req/s** (C++ load gen 8+8w) |
 | **HTTPS/1.1 (`256` conns)** | **485K req/s** (P99 **0.93 ms**, 8w) | **1.19M req/s** (`oha` 16+16w) |
-| **Static Files (`12KB`) / Gzip JSON** | — | **1.36M req/s (16.98 GB/s)** · **402K req/s** (`libdeflate`) |
-| **WebSocket / MQTT / Raft** | **580.9K avg (627.7K peak) msg/s** WS · **190.6K avg (205.3K peak) msg/s** MQTT | **5.17M – 5.50M ops/s** Raft single-node · **0.83M ops/s** 5-node |
+| **Static Files (`12KB`) / Gzip JSON** | — *(Linux `io_uring` benchmark)* | **1.36M req/s (16.98 GB/s)** · **402K req/s** (`libdeflate`) |
+| **WebSocket Echo (`bench_ws`)** | **580.9K avg / 627.7K peak msg/s** (`16/16`) | **70.1K avg / 72.8K peak msg/s** (`8/8` WSL2) |
+| **MQTT QoS0 Broker (`bench_mqtt`, 0 dropped)** | **190.6K avg / 205.3K peak msg/s** | **1.23M avg / 1.38M peak msg/s** |
+| **Raft Consensus (`bench_raft`)** | — *(Linux Release benchmark)* | **5.17M – 5.50M ops/s** single-node · **0.80M – 0.83M ops/s** 5-node |
 
 ---
 
