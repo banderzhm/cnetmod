@@ -26,7 +26,9 @@ English | [简体中文](README_zh.md) | [llms.txt](llms.txt)
 
 ## Benchmarks
 
-Verified on [HttpArena](https://http-arena.com/compare/cpp/) (independent 128-thread bare-metal benchmark suite, AMD Ryzen Threadripper PRO 3995WX):
+### 1. Third-Party Independent Benchmark ([HttpArena](https://http-arena.com/compare/cpp/))
+
+Verified on the independent 128-thread bare-metal benchmark suite (**AMD Ryzen Threadripper PRO 3995WX**, Docker):
 
 | Benchmark | Standing | Throughput |
 |---|---|---|
@@ -36,6 +38,19 @@ Verified on [HttpArena](https://http-arena.com/compare/cpp/) (independent 128-th
 | **HTTP/3 (QUIC)** | **Full Native H3** | **7.17M req/s** |
 | **WebSocket Pipeline** | **Top Tier** | **62.9M msg/s** |
 | **HTTP/1.1 (`baseline-4096`)** | **Top Tier** | **3.94M+ req/s** |
+
+### 2. Local Workstation Benchmarks (Intel Core i9-14900K)
+
+Reproducible local measurements on **Intel Core i9-14900K** (Linux WSL2 with **Clang 23.1.7 + `io_uring` + `mimalloc`** and Windows with **VS 2026 MSVC + `IOCP`**, 0 errors):
+
+| Workload | Setup | Measured Result |
+|---|---|---|
+| **HTTP/1.1 Engine (`p=1`)** | Linux (`io_uring`, Clang 23.1.7, 8+8 locked cores) | **3.14M req/s** |
+| **Static File Serving (`12KB`)** | Linux (`io_uring`, lock-free per-worker cache, 8+8 cores) | **1.36M req/s** (**16.98 GB/s**) |
+| **Dynamic JSON + Gzip (`libdeflate`)** | Linux (`io_uring`, 8+8 locked cores) | **402K req/s** |
+| **HTTP/2 (`h2c` / HTTPS/2)** | Linux (`oha 1.16`, 8+8 cores, 3-run mean) | **719K / 644K req/s** (P99 **0.65 / 0.67 ms**, **3.86× / 3.71×** vs Go `net/http`) |
+| **Raft Consensus** | Release, single-node & 5-node cluster | **5.17M – 5.50M ops/s** single-node · **0.80M – 0.83M ops/s** 5-node majority |
+| **Windows Native IOCP Stack** | Windows (VS 2026 MSVC, 16 workers) | **456.6K msg/s** WS · **338.7K req/s** H1 · **220.8K req/s** gRPC · **77.6K req/s** H3 · **133.8K msg/s** MQTT |
 
 ---
 
@@ -161,19 +176,10 @@ orm:
 
 ---
 
-## Additional Benchmarks
-
-Beyond the independent [HttpArena](https://http-arena.com/compare/cpp/) suite above, reproducible local benchmarks (Intel Core i9-14900K, Release builds) cover cross-language HTTP/1–3, Raft consensus, Windows IOCP, and MQTT:
-
-| Workload | Environment | Highlights | Reproducer |
-|---|---|---|---|
-| **Cross-Language HTTP/1–3** | Linux (`io_uring`, Clang 22, 16+16 CPUs) | **1.50M req/s** HTTP/1.1 (**+41.7%** vs Rust Hyper), **1.35M req/s** h2c, **259K req/s** HTTP/3 (**+39.7%** vs Quinn) | [`testing/bench/crosslang`](testing/bench/crosslang) |
-| **Raft Consensus** | Release, single & 5-node cluster | **5.17M – 5.50M ops/s** single-node commit · **0.80M – 0.83M ops/s** 5-node majority | [`testing/bench/bench_raft.cpp`](testing/bench/bench_raft.cpp) |
-| **Windows IOCP Stack** | Windows (VS 2026 MSVC, 16 workers) | **456.6K msg/s** WS · **338.7K req/s** H1 · **220.8K req/s** gRPC · **77.6K req/s** H3 (100% success) | [`windows-http-grpc-2026-08-05.md`](testing/bench/results/windows-http-grpc-2026-08-05.md) |
-| **MQTT v5 Broker Burst** | Windows IOCP (4 workers, 8 publishers) | **128.2K msg/s** avg · **133.8K msg/s** peak (0 dropped) | `bench_mqtt` |
+## Reproducible Benchmark Details
 
 <details>
-<summary><strong>View Cross-Language HTTP/1–3 Breakdown (cnetmod vs Rust, Go, Java)</strong></summary>
+<summary><strong>View Cross-Language HTTP/1–3 Breakdown (i9-14900K, cnetmod vs Rust, Go, Java)</strong></summary>
 
 <br>
 

@@ -24,9 +24,11 @@
 
 ---
 
-## 权威基准测试
+## 性能基准测试
 
-数据来自第三方独立 128 线程裸金属基准测试平台 [HttpArena](https://http-arena.com/compare/cpp/)（AMD Ryzen Threadripper PRO 3995WX）：
+### 1. 第三方独立权威测试（[HttpArena](https://http-arena.com/compare/cpp/)）
+
+来自第三方独立 128 线程裸金属基准测试平台（**AMD Ryzen Threadripper PRO 3995WX**，Docker 容器化）的官方实测成绩：
 
 | 测试维度 | 排名表现 | 实测吞吐 |
 |---|---|---|
@@ -36,6 +38,19 @@
 | **HTTP/3（QUIC）** | **全原生 H3** | **717 万 req/s** |
 | **WebSocket 流水线** | **第一梯队** | **6,290 万 msg/s** |
 | **HTTP/1.1（`baseline-4096`）** | **第一梯队** | **394 万+ req/s** |
+
+### 2. 本机工作站实测（Intel Core i9-14900K）
+
+在 **Intel Core i9-14900K** 上的可复现本机实测（Linux WSL2 使用 **Clang 23.1.7 + `io_uring` + `mimalloc`**，Windows 使用 **VS 2026 MSVC + `IOCP`**，全量 0 错误）：
+
+| 测试场景 | 运行配置 | 实测表现 |
+|---|---|---|
+| **HTTP/1.1 核心引擎（`p=1`）** | Linux（`io_uring`、Clang 23.1.7、8+8 锁核） | **314 万 req/s** |
+| **静态文件服务（`12KB`）** | Linux（`io_uring`、无锁 per-worker 缓存、8+8 核） | **136 万 req/s**（**16.98 GB/s**） |
+| **动态 JSON + Gzip（`libdeflate`）** | Linux（`io_uring`、8+8 锁核） | **40.2 万 req/s** |
+| **HTTP/2（`h2c` / HTTPS/2）** | Linux（`oha 1.16`、8+8 核、3 轮均值） | **71.9 万 / 64.4 万 req/s**（P99 **0.65 / 0.67 ms**，为同机 Go `net/http` 的 **3.86× / 3.71×**） |
+| **Raft 分布式共识** | Release，单节点与 5 节点集群 | 单节点 **517 万 – 550 万 ops/s** · 5 节点多数派 **80 万 – 83 万 ops/s** |
+| **Windows 原生 IOCP 全协议栈** | Windows（VS 2026 MSVC、16 workers） | WS **45.7 万 msg/s** · H1 **33.9 万 req/s** · gRPC **22.1 万 req/s** · H3 **7.76 万 req/s** · MQTT **13.4 万 msg/s** |
 
 ---
 
@@ -161,19 +176,10 @@ orm:
 
 ---
 
-## 更多基准与复现证据
-
-除上方的第三方独立 [HttpArena](https://http-arena.com/compare/cpp/) 基准外，仓库内置可复现的本机基准测试（Intel Core i9-14900K，Release 构建），覆盖跨语言 HTTP/1–3、Raft 共识、Windows IOCP 与 MQTT：
-
-| 测试项 | 环境 | 核心实测表现 | 复现入口 |
-|---|---|---|---|
-| **跨语言 HTTP/1–3 对比** | Linux（`io_uring`、Clang 22、16+16 核隔离） | HTTP/1.1 **150.1 万 req/s**（领先 Rust Hyper **+41.7%**）、h2c **135.4 万 req/s**、HTTP/3 **25.9 万 req/s**（领先 Quinn **+39.7%**） | [`testing/bench/crosslang`](testing/bench/crosslang) |
-| **Raft 分布式共识** | Release，单节点与 5 节点集群 | 单节点 **517 万 – 550 万 ops/s** · 5 节点多数派复制 **80 万 – 83 万 ops/s** | [`testing/bench/bench_raft.cpp`](testing/bench/bench_raft.cpp) |
-| **Windows IOCP 全协议栈** | Windows（VS 2026 MSVC、16 workers） | WS **45.7 万 msg/s** · H1 **33.9 万 req/s** · gRPC **22.1 万 req/s** · H3 **7.76 万 req/s**（100% 成功） | [`windows-http-grpc-2026-08-05.md`](testing/bench/results/windows-http-grpc-2026-08-05.md) |
-| **MQTT v5 Broker 突发** | Windows IOCP（4 workers / 8 publishers） | 平均 **12.82 万 msg/s** · 峰值 **13.38 万 msg/s**（零丢包） | `bench_mqtt` |
+## 可复现基准明细与证据
 
 <details>
-<summary><strong>展开查看：跨语言 HTTP/1–3 完整对比（cnetmod vs Rust / Go / Java）</strong></summary>
+<summary><strong>展开查看：跨语言 HTTP/1–3 完整对比（i9-14900K，cnetmod vs Rust / Go / Java）</strong></summary>
 
 <br>
 
