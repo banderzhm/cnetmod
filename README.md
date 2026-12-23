@@ -238,193 +238,75 @@ export PATH="/usr/local/opt/llvm/bin:$PATH"      # Intel Mac
 
 ### Clone and Build
 
-The repository supports three common build paths:
-
-- **System CMake build** (`system`): native CMake using installed libraries and the pinned Git submodules under `3rdparty`.
-- **vcpkg manifest build**: lets vcpkg own the dependencies; on Windows + VS 2026 use the included `x64-windows-vs2026` overlay triplet.
-- **Conan build/package**: supports Conan-based distribution and reuse; `conan create` validates recipe export, isolated build, and packaging.
-
-On push and pull requests, GitHub Actions builds `cnetmod_core` on Windows,
-Linux, and macOS. Run a workflow manually for its full test and interoperability
-gates; this keeps the everyday core build separate from the heavier test suite.
+Protocols and auxiliary targets are opt-in—enable only what your application needs:
 
 ```bash
-# Clone the repository
-git clone https://github.com/banderzhm/cnetmod.git
+git clone --recursive https://github.com/banderzhm/cnetmod.git
 cd cnetmod
 
-# Initialize submodules (required for third-party dependencies)
-git submodule update --init --recursive
-
-# Build the lean SDK core (protocols and auxiliary targets are opt-in)
+# Lean SDK core
 cmake -B build -DCNETMOD_DEPENDENCY_MODE=system
 cmake --build build --target cnetmod_core
 
-# Configure the framework maintainer's complete validation build explicitly
+# Full validation build (all protocols, tests, examples, benchmarks)
 cmake -B build-full -DCNETMOD_DEPENDENCY_MODE=system \
   -DCNETMOD_ENABLE_ALL_PROTOCOLS=ON \
-  -DCNETMOD_BUILD_TESTS=ON \
-  -DCNETMOD_BUILD_EXAMPLES=ON \
-  -DCNETMOD_BUILD_BENCH=ON
+  -DCNETMOD_BUILD_TESTS=ON -DCNETMOD_BUILD_EXAMPLES=ON
 cmake --build build-full --target cnetmod_build_all
-
-# Visual Studio generators with C++ modules: use single-node MSBuild
-cmake --build build-full --target cnetmod_build_all --config Debug -- /m:1
 ```
 
-### Build with vcpkg
+<details>
+<summary><strong>Prebuilt SDKs, vcpkg &amp; Conan 2</strong></summary>
 
-The repository includes `vcpkg.json`, so a user with vcpkg can let manifest mode
-install the supported third-party dependencies:
+<br>
 
-```bash
-cmake -B build-vcpkg \
-  -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
-  -DCNETMOD_DEPENDENCY_MODE=vcpkg \
-  -DCNETMOD_BUILD_EXAMPLES=ON
-cmake --build build-vcpkg --target cnetmod_build_all
-```
+- **Prebuilt SDKs**: Download exact-target archives for Linux, Windows, and macOS from [GitHub Releases](https://github.com/banderzhm/cnetmod/releases) and consume via `find_package(cnetmod CONFIG REQUIRED COMPONENTS ...)`. See [`skill/infra/distribution.md`](skill/infra/distribution.md).
+- **vcpkg manifest (`vcpkg.json`)**:
+  ```bash
+  cmake -B build-vcpkg \
+    -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+    -DCNETMOD_DEPENDENCY_MODE=vcpkg -DCNETMOD_BUILD_EXAMPLES=ON
+  cmake --build build-vcpkg --target cnetmod_build_all
+  ```
+  On Windows with Visual Studio 2026, pass `-G"Visual Studio 18 2026" -DVCPKG_TARGET_TRIPLET=x64-windows-vs2026 -DVCPKG_OVERLAY_TRIPLETS=cmake/vcpkg-triplets`.
+- **Conan 2**:
+  ```bash
+  conan install . --output-folder=build-conan --build=missing -s build_type=Release -s compiler.cppstd=23
+  cmake --preset conan-default
+  cmake --build --preset conan-release --target cnetmod_core
+  ```
+- **Manual `libc++` module paths** (if auto-detection fails on Linux/macOS):
+  ```bash
+  cmake -B build \
+    -DLIBCXX_MODULE_DIRS=/usr/lib/llvm-22/share/libc++/v1 \
+    -DLIBCXX_INCLUDE_DIRS=/usr/lib/llvm-22/include/c++/v1
+  ```
 
-On Windows with multiple Visual Studio versions installed, force Visual Studio
-2026 with the included overlay triplet:
+</details>
 
-```bat
-set VCPKG_ROOT=<path-to-vcpkg>
-set VCPKG_VISUAL_STUDIO_PATH=<path-to-Visual-Studio-2026>
+---
 
-:: Optional: move vcpkg caches off the C drive when space is limited.
-set X_VCPKG_REGISTRIES_CACHE=%USERPROFILE%\.cache\vcpkg\registries
-set VCPKG_DOWNLOADS=%USERPROFILE%\.cache\vcpkg\downloads
+## Architecture & Module Map
 
-%VCPKG_ROOT%\vcpkg.exe install --triplet x64-windows-vs2026 ^
-  --overlay-triplets=cmake\vcpkg-triplets
+Pure C++23 module interfaces (`.cppm`) with platform-specific I/O implementations selected by CMake—no public header macro leakage and no third-party executor types crossing module boundaries:
 
-cmake -S . -B build-vcpkg-vs2026 -G"Visual Studio 18 2026" ^
-  -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake ^
-  -DCNETMOD_DEPENDENCY_MODE=vcpkg ^
-  -DVCPKG_TARGET_TRIPLET=x64-windows-vs2026 ^
-  -DVCPKG_OVERLAY_TRIPLETS=cmake/vcpkg-triplets
+| Layer | Modules |
+|---|---|
+| **Runtime & Coroutines** | `cnetmod.core` · `cnetmod.coro` · `cnetmod.io` · `cnetmod.executor` · `cnetmod.utils` |
+| **Application & ORM** | `cnetmod.application` (YAML config, DI, OpenTelemetry, `task_supervisor`) · `cnetmod.orm` (Entity ORM, XML mappers, Sharding) |
+| **Web & RPC** | `cnetmod.protocol.http` · `cnetmod.protocol.http.extractors` · `cnetmod.protocol.http.static_files` · `cnetmod.protocol.http.middleware.*` · `cnetmod.protocol.quic` · `cnetmod.protocol.websocket` · `cnetmod.protocol.grpc` |
+| **Databases** | `cnetmod.protocol.postgresql` · `cnetmod.protocol.mysql` · `cnetmod.protocol.redis` · `cnetmod.protocol.mongodb` · `cnetmod.protocol.clickhouse` |
+| **Messaging & Distributed** | `cnetmod.protocol.kafka` · `cnetmod.protocol.mqtt` · `cnetmod.protocol.amqp091` · `cnetmod.protocol.amqp10` · `cnetmod.protocol.raft` |
+| **Transport, IoT & AI** | `cnetmod.protocol.tcp` · `cnetmod.protocol.udp` · `cnetmod.protocol.modbus` · `cnetmod.protocol.coap` · `cnetmod.protocol.socks5` · `cnetmod.protocol.openai` |
 
-cmake --build build-vcpkg-vs2026 --config Release --target cnetmod_build_all
-```
+---
 
-Choose exactly one dependency mode per build directory. `system` checks locally
-installed libraries and falls back to pinned submodules where available; on
-Linux it prints Arch, Ubuntu, and CentOS installation commands for missing
-optional libraries. `vcpkg` and `conan` require their
-own toolchain and use package targets for managed dependencies. BoringSSL,
-simdjson, and the YAML C++23 module facade remain pinned source dependencies in
-all three modes. Use a fresh build directory when changing modes.
+## Documentation & Ecosystem
 
-### Build with Conan
-
-The repository also includes a Conan 2 recipe:
-
-```bash
-conan install . --output-folder=build-conan --build=missing \
-  -s build_type=Release -s compiler.cppstd=23
-cmake --preset conan-default
-cmake --build --preset conan-release --target cnetmod_core
-```
-
-For Visual Studio 2026, use Conan 2.30+ and CMake 4.2+ so MSVC 195 and the
-`Visual Studio 18 2026` generator are recognized:
-
-```bat
-:: Optional: move Conan cache and temp files off the C drive when space is limited.
-set CONAN_HOME=%USERPROFILE%\.conan2-vs2026
-set TEMP=%USERPROFILE%\.cache\build-tmp
-set TMP=%USERPROFILE%\.cache\build-tmp
-
-conan --version
-conan install . --output-folder=build-conan-vs2026 --build=missing ^
-  -s build_type=Release ^
-  -s compiler=msvc -s compiler.version=195 ^
-  -s compiler.runtime=dynamic -s compiler.runtime_type=Release ^
-  -s compiler.cppstd=23 ^
-  -c tools.cmake.cmaketoolchain:generator="Visual Studio 18 2026"
-
-cmake --preset conan-default
-cmake --build --preset conan-release --target cnetmod_core
-
-:: Optional: validate recipe export, isolated build, and packaging
-conan create . --build=missing -pr:h vs2026 -pr:b vs2026
-```
-
-The default Conan recipe installs the remaining ConanCenter packages such as
-`pugixml`, `leveldb`, `openssl`, and `zlib`. JSON is provided through the
-`cnetmod.json` compatibility interface. The runtime compiles the pinned
-simdjson implementation and uses it for parsing.
-`mimalloc` is enabled by default and can be disabled with
-`-o cnetmod/*:with_mimalloc=False`. `stdexec` is normally taken from
-`3rdparty/stdexec`; if your Conan remote provides the upstream `p2300` package,
-enable `-o cnetmod/*:with_stdexec_package=True`.
-
-The build system auto-detects standard library module paths for MSVC and libc++. On Windows, install the latest Visual Studio 2026 and use the default auto-detected MSVC module paths. If detection fails on Linux/macOS, manually specify:
-```bash
-# Linux/macOS with clang
-cmake -B build \
-  -DLIBCXX_MODULE_DIRS=/usr/lib/llvm-22/share/libc++/v1 \
-  -DLIBCXX_INCLUDE_DIRS=/usr/lib/llvm-22/include/c++/v1
-```
-
-## Architecture
-
-**Module structure**: Pure C++23 module interfaces (`.cppm`) with no headers. Platform-specific implementations in `.cpp` files selected via CMake.
-
-```
-cnetmod.core          — socket, buffer, address, error, log, dns, ssl, serial_port
-cnetmod.coro          — task, spawn, channel, mutex, semaphore, timer, cancel
-cnetmod.io            — io_context + platform backends (iocp, io_uring, epoll, kqueue)
-cnetmod.executor      — async_op, server_context, coroutine scheduler, CPU-pool bridge
-cnetmod.protocol.tcp  — TCP acceptor/connector
-cnetmod.protocol.udp  — UDP async I/O
-cnetmod.protocol.http — HTTP/1.1 + HTTP/2 + HTTP/3 client/server, router, middleware, and QPACK
-cnetmod.protocol.http.extractors — C++23 compile-time typed extractors (path, query, header, state, background)
-cnetmod.protocol.http.static_files — Lock-free per-worker static file server with precompression
-cnetmod.protocol.quic — QUIC transport, TLS 1.3, connection migration, multipath, and congestion control
-cnetmod.protocol.websocket — WebSocket server
-cnetmod.protocol.socks5 — SOCKS5 proxy client + server
-cnetmod.protocol.mqtt — MQTT broker + client (v3.1.1 / v5.0)
-cnetmod.protocol.kafka — Kafka producer, consumer groups, offsets, idempotence, transactions
-cnetmod.protocol.amqp091 — AMQP 0-9-1 / RabbitMQ client, channels, confirms, recovery
-cnetmod.protocol.amqp10 — AMQP 1.0 client, sessions, links, flow control, settlement
-cnetmod.protocol.mysql — MySQL async client + ORM
-cnetmod.protocol.redis — Redis async client
-cnetmod.protocol.raft — Raft replicated state machine, storage, transport, runtime, membership, snapshots
-cnetmod.protocol.modbus — Modbus TCP/UDP/RTU client + server
-cnetmod.protocol.coap — CoAP UDP client + server, datagram codec, resource router
-cnetmod.protocol.openai — OpenAI API client
-cnetmod.protocol.http.middleware.*  — HTTP middleware components
-cnetmod.utils         — Protocol conversion utilities (endian, CRC, hex, register conversion)
-```
-
-**Scheduler/executor**: `io_context` provides `post(coroutine_handle<>)` for thread-safe task submission. Platform-specific `wake()` implementations:
-- Windows: `PostQueuedCompletionStatus` with sentinel key
-- Linux io_uring: Non-blocking pipe + io_uring read
-- Linux epoll: eventfd drain trigger
-- macOS kqueue: pipe drain trigger
-
-**Coroutine primitives**: `task<T>` uses symmetric transfer for tail-call optimization. `spawn()` bridges eager coroutines to the scheduler via `detached_task`.
-
-**Async operations**: RAII-based async_op base class with platform-specific overlap/submission tracking. Completion callbacks resume awaiting coroutines via `post()`.
-
-## Design Rationale
-
-**Why modules?** Zero-cost header-free build model. Reduced compile times and cleaner API surface. Aligns with C++23 standard library direction.
-
-**Why coroutines?** Zero-overhead async/await without callback hell. Stackless coroutines compile to state machines with optimal performance.
-
-**Why io_uring/IOCP/kqueue?** Platform-native async I/O delivers best performance. io_uring avoids syscall overhead. IOCP is battle-tested for Windows servers. kqueue is the only option for macOS.
-
-**Why a private executor backend?** cnetmod exposes only its own coroutine APIs (`task`, `io_scheduler`, `task_group`, and `blocking_invoke`). The current CPU-pool implementation may use stdexec internally in ordinary `.cpp` files, but no sender/receiver or third-party executor type crosses a public module boundary.
-
-## Project Status
-
-cnetmod is a modern C++23 network library showcasing the power of modules and coroutines. It provides production-grade implementations of HTTP/1.1, HTTP/2, HTTP/3, MQTT, MySQL, WebSocket, Modbus, CoAP, and more, all built with zero-overhead async/await.
-
-The library demonstrates that C++23 modules are ready for real-world use, with full cross-platform support on Linux, macOS, and Windows.
+- **Guides**: [Getting Started](docs/en/getting-started.md) · [Architecture](docs/en/architecture.md) · [HTTP & Typed Extractors](docs/en/protocols/http.md) · [ORM & Sharding](docs/en/advanced/orm-guide.md) · [Raft](docs/en/protocols/raft.md)
+- **AI Coding Agents**: [`skill/SKILL.md`](skill/SKILL.md) · [`llms.txt`](llms.txt)
+- **App Starter Template**: [cnetBoot](https://github.com/banderzhm/cnetBoot)
 
 ## License
 
-MIT License. See LICENSE file for details.
+MIT License. See [LICENSE](LICENSE) for details.

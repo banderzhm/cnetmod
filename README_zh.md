@@ -236,187 +236,77 @@ export PATH="/opt/homebrew/opt/llvm/bin:$PATH"  # Apple Silicon
 export PATH="/usr/local/opt/llvm/bin:$PATH"      # Intel Mac
 ```
 
-### 克隆和构建
+### 克隆与构建
 
-支持三种常用构建方式：
-
-- **子模块/本地构建**：适合开发本仓库，使用 `3rdparty` 里的 Git submodule。
-- **vcpkg manifest 构建**：适合让 vcpkg 统一安装依赖，Windows + VS 2026 推荐使用仓库自带的 `x64-windows-vs2026` overlay triplet。
-- **Conan 构建/打包**：适合通过 Conan 分发和复用，`conan create` 可验证 recipe 的导出、隔离构建和打包流程。
-
-GitHub Actions 在推送和拉取请求时构建 Windows、Linux、macOS 的
-`cnetmod_core`；完整测试和互操作验证由手动触发工作流执行。
+协议与辅助目标均支持按需开启，仅编译业务实际使用的组件即可：
 
 ```bash
-# 克隆仓库
-git clone https://github.com/banderzhm/cnetmod.git
+git clone --recursive https://github.com/banderzhm/cnetmod.git
 cd cnetmod
 
-# 初始化子模块（第三方依赖所必需）
-git submodule update --init --recursive
+# 精简 SDK 核心构建
+cmake -B build -DCNETMOD_DEPENDENCY_MODE=system
+cmake --build build --target cnetmod_core
 
-# 构建
-cmake -B build -DCNETMOD_DEPENDENCY_MODE=system -DCNETMOD_BUILD_EXAMPLES=ON
-cmake --build build
-
-# 显式构建全部 cnetmod 目标
-cmake --build build --target cnetmod_build_all
-
-# Visual Studio 生成器构建 C++ modules 时建议使用单节点 MSBuild
-cmake --build build --target cnetmod_build_all --config Debug
+# 完整验证构建（全协议 + 单测 + 示例）
+cmake -B build-full -DCNETMOD_DEPENDENCY_MODE=system \
+  -DCNETMOD_ENABLE_ALL_PROTOCOLS=ON \
+  -DCNETMOD_BUILD_TESTS=ON -DCNETMOD_BUILD_EXAMPLES=ON
+cmake --build build-full --target cnetmod_build_all
 ```
 
-### 使用 vcpkg 构建
+<details>
+<summary><strong>展开查看：预编译 SDK、vcpkg 与 Conan 2 构建方式</strong></summary>
 
-仓库已包含 `vcpkg.json`，安装了 vcpkg 的用户可以直接使用 manifest
-mode 安装受支持的第三方依赖：
+<br>
 
-```bash
-cmake -B build-vcpkg \
-  -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
-  -DCNETMOD_DEPENDENCY_MODE=vcpkg \
-  -DCNETMOD_BUILD_EXAMPLES=ON
-cmake --build build-vcpkg --target cnetmod_build_all
-```
+- **预编译 SDK**：从 [GitHub Releases](https://github.com/banderzhm/cnetmod/releases) 下载对应平台（Linux / Windows / macOS）的预编译压缩包，通过 `find_package(cnetmod CONFIG REQUIRED COMPONENTS ...)` 直接引入。详见 [`skill/infra/distribution.md`](skill/infra/distribution.md)。
+- **vcpkg manifest（`vcpkg.json`）**：
+  ```bash
+  cmake -B build-vcpkg \
+    -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+    -DCNETMOD_DEPENDENCY_MODE=vcpkg -DCNETMOD_BUILD_EXAMPLES=ON
+  cmake --build build-vcpkg --target cnetmod_build_all
+  ```
+  Windows + Visual Studio 2026 请附加 `-G"Visual Studio 18 2026" -DVCPKG_TARGET_TRIPLET=x64-windows-vs2026 -DVCPKG_OVERLAY_TRIPLETS=cmake/vcpkg-triplets`。
+- **Conan 2**：
+  ```bash
+  conan install . --output-folder=build-conan --build=missing -s build_type=Release -s compiler.cppstd=23
+  cmake --preset conan-default
+  cmake --build --preset conan-release --target cnetmod_core
+  ```
+- **手动指定 `libc++` 模块路径**（仅当 Linux/macOS 自动检测失败时使用）：
+  ```bash
+  cmake -B build \
+    -DLIBCXX_MODULE_DIRS=/usr/lib/llvm-22/share/libc++/v1 \
+    -DLIBCXX_INCLUDE_DIRS=/usr/lib/llvm-22/include/c++/v1
+  ```
 
-Windows 上如果同时安装了多个 Visual Studio，可以用仓库自带的 overlay
-triplet 强制使用 Visual Studio 2026：
+</details>
 
-```bat
-set VCPKG_ROOT=<path-to-vcpkg>
-set VCPKG_VISUAL_STUDIO_PATH=<path-to-Visual-Studio-2026>
+---
 
-:: 可选：C 盘空间不足时，把 vcpkg 缓存放到其它盘
-set X_VCPKG_REGISTRIES_CACHE=%USERPROFILE%\.cache\vcpkg\registries
-set VCPKG_DOWNLOADS=%USERPROFILE%\.cache\vcpkg\downloads
+## 架构与模块全景
 
-%VCPKG_ROOT%\vcpkg.exe install --triplet x64-windows-vs2026 ^
-  --overlay-triplets=cmake\vcpkg-triplets
+纯 C++23 模块接口（`.cppm`），由 CMake 按目标平台自动选择原生异步 I/O 实现；无传统头文件宏污染，无第三方执行器类型泄漏到公开模块边界：
 
-cmake -S . -B build-vcpkg-vs2026 -G"Visual Studio 18 2026" ^
-  -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake ^
-  -DCNETMOD_DEPENDENCY_MODE=vcpkg ^
-  -DVCPKG_TARGET_TRIPLET=x64-windows-vs2026 ^
-  -DVCPKG_OVERLAY_TRIPLETS=cmake/vcpkg-triplets
+| 分层 | 模块列表 |
+|---|---|
+| **运行时与协程** | `cnetmod.core` · `cnetmod.coro` · `cnetmod.io` · `cnetmod.executor` · `cnetmod.utils` |
+| **应用框架与 ORM** | `cnetmod.application`（YAML 配置、DI、OpenTelemetry、`task_supervisor`）· `cnetmod.orm`（实体 ORM、XML Mapper、分库分表） |
+| **Web 与 RPC** | `cnetmod.protocol.http` · `cnetmod.protocol.http.extractors` · `cnetmod.protocol.http.static_files` · `cnetmod.protocol.http.middleware.*` · `cnetmod.protocol.quic` · `cnetmod.protocol.websocket` · `cnetmod.protocol.grpc` |
+| **数据库** | `cnetmod.protocol.postgresql` · `cnetmod.protocol.mysql` · `cnetmod.protocol.redis` · `cnetmod.protocol.mongodb` · `cnetmod.protocol.clickhouse` |
+| **消息与分布式** | `cnetmod.protocol.kafka` · `cnetmod.protocol.mqtt` · `cnetmod.protocol.amqp091` · `cnetmod.protocol.amqp10` · `cnetmod.protocol.raft` |
+| **传输、物联网与 AI** | `cnetmod.protocol.tcp` · `cnetmod.protocol.udp` · `cnetmod.protocol.modbus` · `cnetmod.protocol.coap` · `cnetmod.protocol.socks5` · `cnetmod.protocol.openai` |
 
-cmake --build build-vcpkg-vs2026 --config Release --target cnetmod_build_all
-```
+---
 
-每个构建目录只能选择一种依赖模式：`system` 优先读取已安装的系统依赖，
-缺失时使用已有的固定 `3rdparty` 子模块；Linux 上若仍缺少可选库，配置时
-会显示 Arch、Ubuntu、CentOS 的安装命令。`vcpkg`、`conan` 分别要求对应
-工具链，并从包目标取得托管依赖。
-BoringSSL、simdjson 和 YAML C++23 模块门面在三种模式下都仍使用固定版本的
-源码。切换模式时请新建构建目录。
+## 文档与生态
 
-### 使用 Conan 构建
-
-仓库也包含 Conan 2 recipe：
-
-```bash
-conan install . --output-folder=build-conan --build=missing \
-  -s build_type=Release -s compiler.cppstd=23
-cmake --preset conan-default
-cmake --build --preset conan-release --target cnetmod_core
-```
-
-Visual Studio 2026 需要 Conan 2.30+ 和 CMake 4.2+，这样才能识别 MSVC
-195 和 `Visual Studio 18 2026` 生成器：
-
-```bat
-:: 可选：C 盘空间不足时，把 Conan cache 和临时目录放到其它盘
-set CONAN_HOME=%USERPROFILE%\.conan2-vs2026
-set TEMP=%USERPROFILE%\.cache\build-tmp
-set TMP=%USERPROFILE%\.cache\build-tmp
-
-conan --version
-conan install . --output-folder=build-conan-vs2026 --build=missing ^
-  -s build_type=Release ^
-  -s compiler=msvc -s compiler.version=195 ^
-  -s compiler.runtime=dynamic -s compiler.runtime_type=Release ^
-  -s compiler.cppstd=23 ^
-  -c tools.cmake.cmaketoolchain:generator="Visual Studio 18 2026"
-
-cmake --preset conan-default
-cmake --build --preset conan-release --target cnetmod_core
-
-:: 可选：验证 recipe 的导出、隔离构建和打包流程
-conan create . --build=missing -pr:h vs2026 -pr:b vs2026
-```
-
-默认 Conan recipe 会从 ConanCenter 安装 `pugixml`、`leveldb` 等依赖；
-旧的 `cnetmod.json` 接口目前使用 simdjson 解析。
-运行时直接编译固定版本的 simdjson 源码。
-`mimalloc` 默认启用；如需关闭可传
-`-o cnetmod/*:with_mimalloc=False`。`stdexec`
-默认使用 `3rdparty/stdexec`；如果你的 Conan remote 提供上游 `p2300` 包，可以开启
-`-o cnetmod/*:with_stdexec_package=True`。
-
-构建系统会自动检测 MSVC 和 libc++ 的标准库模块路径。Windows 安装最新 Visual Studio 2026 后直接使用默认自动检测路径即可。Linux/macOS 如果检测失败，可手动指定：
-```bash
-# Linux/macOS with clang
-cmake -B build \
-  -DLIBCXX_MODULE_DIRS=/usr/lib/llvm-22/share/libc++/v1 \
-  -DLIBCXX_INCLUDE_DIRS=/usr/lib/llvm-22/include/c++/v1
-```
-
-## 架构
-
-**模块结构**: 纯 C++23 模块接口（`.cppm`），无头文件。平台特定实现在 `.cpp` 文件中通过 CMake 选择。
-
-```
-cnetmod.core          — socket、buffer、address、error、log、dns、ssl、serial_port
-cnetmod.coro          — task、spawn、channel、mutex、semaphore、timer、cancel
-cnetmod.io            — io_context + 平台后端（iocp、io_uring、epoll、kqueue）
-cnetmod.executor      — async_op、server_context、scheduler、stdexec 桥接
-cnetmod.protocol.tcp  — TCP acceptor/connector
-cnetmod.protocol.udp  — UDP 异步 I/O
-cnetmod.protocol.http — HTTP/1.1 + HTTP/2 + HTTP/3 客户端/服务器、路由器、中间件、QPACK
-cnetmod.protocol.http.extractors — C++23 编译期类型注入提取器（path、query、header、state、background）
-cnetmod.protocol.http.static_files — 每工作线程无锁静态文件服务（支持预压缩与热校验）
-cnetmod.protocol.quic — QUIC 传输、TLS 1.3、连接迁移、多路径与拥塞控制
-cnetmod.protocol.websocket — WebSocket 服务器
-cnetmod.protocol.socks5 — SOCKS5 代理客户端 + 服务端
-cnetmod.protocol.mqtt — MQTT broker + 客户端（v3.1.1 / v5.0）
-cnetmod.protocol.kafka — Kafka 生产者、消费组、offset、幂等与事务
-cnetmod.protocol.amqp091 — AMQP 0-9-1 / RabbitMQ 客户端、channel、confirm、恢复
-cnetmod.protocol.amqp10 — AMQP 1.0 客户端、session、link、流控与 settlement
-cnetmod.protocol.mysql — MySQL 异步客户端 + ORM
-cnetmod.protocol.redis — Redis 异步客户端
-cnetmod.protocol.raft — Raft 复制状态机、存储、传输、运行时、成员变更、快照
-cnetmod.protocol.modbus — Modbus TCP/UDP/RTU 客户端 + 服务端
-cnetmod.protocol.coap — CoAP UDP 客户端 + 服务端、数据报编解码、资源路由
-cnetmod.protocol.openai — OpenAI API 客户端
-cnetmod.protocol.http.middleware.*  — HTTP 中间件组件
-cnetmod.utils         — 协议转换工具（字节序、CRC、十六进制、寄存器转换）
-```
-
-**调度器/执行器**: `io_context` 提供 `post(coroutine_handle<>)` 用于线程安全的任务提交。平台特定的 `wake()` 实现：
-- Windows：`PostQueuedCompletionStatus` + 哨兵键
-- Linux io_uring：非阻塞管道 + io_uring 读取
-- Linux epoll：eventfd 排空触发
-- macOS kqueue：管道排空触发
-
-**协程原语**: `task<T>` 使用对称传输实现尾调用优化。`spawn()` 通过 `detached_task` 将急切协程桥接到调度器。
-
-**异步操作**: 基于 RAII 的 async_op 基类，带平台特定的 overlap/submission 跟踪。完成回调通过 `post()` 恢复等待的协程。
-
-## 设计理念
-
-**为什么使用模块？** 零成本的无头文件构建模型。减少编译时间，更清晰的 API 表面。与 C++23 标准库方向一致。
-
-**为什么使用协程？** 零开销的 async/await，无回调地狱。无栈协程编译为状态机，性能最优。
-
-**为什么使用 io_uring/IOCP/kqueue？** 平台原生异步 I/O 提供最佳性能。io_uring 避免系统调用开销。IOCP 是 Windows 服务器的久经考验的选择。kqueue 是 macOS 的唯一选项。
-
-**为什么使用 stdexec？** sender/receiver 的事实标准。支持与其他异步库组合。通过 `async_scope` 实现结构化并发。用于阻塞操作卸载（`blocking_invoke`）。
-
-## 项目状态
-
-cnetmod 是一个展示 C++23 模块和协程强大能力的现代网络库。它提供了 HTTP/1.1、HTTP/2、HTTP/3、MQTT、MySQL、WebSocket、Modbus、CoAP 等协议的生产级实现，全部基于零开销的 async/await 构建。
-
-该库证明了 C++23 模块已经可以用于实际项目，并在 Linux、macOS 和 Windows 上提供完整的跨平台支持。
+- **核心文档**：[快速入门](docs/zh/getting-started.md) · [系统架构](docs/zh/architecture.md) · [HTTP 与类型提取器](docs/zh/protocols/http.md) · [ORM 与分库分表](docs/zh/advanced/orm-guide.md) · [Raft 指南](docs/zh/protocols/raft.md)
+- **AI 编码助手**：[`skill/SKILL.md`](skill/SKILL.md) · [`llms.txt`](llms.txt)
+- **项目脚手架**：[cnetBoot](https://github.com/banderzhm/cnetBoot)
 
 ## 许可证
 
-MIT 许可证。详见 LICENSE 文件。
+MIT 许可证。详见 [LICENSE](LICENSE)。
