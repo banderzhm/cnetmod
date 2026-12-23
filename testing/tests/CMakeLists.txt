@@ -47,7 +47,6 @@ set(TEST_SOURCES
     test_http_extractors.cpp
     test_http_static_files_rcu.cpp
     test_http_skew_migration.cpp
-    test_postgresql_pipeline.cpp
     test_http_reverse_proxy.cpp
     test_http_sse.cpp
     test_http_swagger.cpp
@@ -114,6 +113,10 @@ endif()
 
 if(CNETMOD_ENABLE_WEBSOCKET)
     list(APPEND TEST_SOURCES test_websocket_frame.cpp)
+endif()
+
+if(CNETMOD_ENABLE_POSTGRESQL)
+    list(APPEND TEST_SOURCES test_postgresql_pipeline.cpp)
 endif()
 
 # Filter out QUIC/HTTP3 tests if QUIC not available
