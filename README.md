@@ -4,10 +4,7 @@
 
 Designed for production services that demand both extreme throughput and modern C++ ergonomics, **cnetmod** unifies **HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSocket, and gRPC** alongside native async drivers for **PostgreSQL, MySQL, Redis, MongoDB, ClickHouse, Kafka, MQTT, AMQP, and Raft** on a single shared-nothing runtime.
 
-[![Linux Build](https://github.com/banderzhm/cnetmod/actions/workflows/linux-clang.yml/badge.svg)](https://github.com/banderzhm/cnetmod/actions/workflows/linux-clang.yml)
-[![macOS Build](https://github.com/banderzhm/cnetmod/actions/workflows/macos-clang.yml/badge.svg)](https://github.com/banderzhm/cnetmod/actions/workflows/macos-clang.yml)
-[![Windows Build](https://github.com/banderzhm/cnetmod/actions/workflows/windows-msvc.yml/badge.svg)](https://github.com/banderzhm/cnetmod/actions/workflows/windows-msvc.yml)
-[![Develop Completeness](https://github.com/banderzhm/cnetmod/actions/workflows/develop.yml/badge.svg)](https://github.com/banderzhm/cnetmod/actions/workflows/develop.yml)
+[![Linux](https://img.shields.io/github/actions/workflow/status/banderzhm/cnetmod/linux-clang.yml?label=Linux)](https://github.com/banderzhm/cnetmod/actions/workflows/linux-clang.yml) [![macOS](https://img.shields.io/github/actions/workflow/status/banderzhm/cnetmod/macos-clang.yml?label=macOS)](https://github.com/banderzhm/cnetmod/actions/workflows/macos-clang.yml) [![Windows](https://img.shields.io/github/actions/workflow/status/banderzhm/cnetmod/windows-msvc.yml?label=Windows)](https://github.com/banderzhm/cnetmod/actions/workflows/windows-msvc.yml) [![Develop CI](https://img.shields.io/github/actions/workflow/status/banderzhm/cnetmod/develop.yml?branch=develop&label=Develop%20CI)](https://github.com/banderzhm/cnetmod/actions/workflows/develop.yml)
 
 English | [简体中文](README_zh.md) | [llms.txt](llms.txt)
 
