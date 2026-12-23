@@ -717,6 +717,132 @@ auto connection_pool::size() const noexcept -> std::size_t
     return size_snapshot_.load(std::memory_order_acquire);
 }
 
+auto connection_pool::execute(std::string_view sql) -> task<result_set>
+{
+    return execute(with_params(sql, {}));
+}
+
+auto connection_pool::execute(parameterized_query query) -> task<result_set>
+{
+    const auto max_batch = std::max<std::size_t>(1U, options_.max_pipeline_batch);
+
+    // If all connections are already busy running pipelines on this io_context,
+    // enqueue directly onto the coalescing queue instead of contending on acquire().
+    if (max_batch > 1U && idle_count() == 0U && active_pipeline_runners_ > 0U)
+    {
+        result_set result;
+        pipeline_request req{std::move(query), &result, {}};
+        struct enqueue_awaiter
+        {
+            connection_pool& pool;
+            pipeline_request& req;
+            auto await_ready() const noexcept -> bool { return false; }
+            void await_suspend(std::coroutine_handle<> h) noexcept
+            {
+                req.handle = h;
+                pool.pipeline_queue_.push_back(&req);
+            }
+            void await_resume() const noexcept {}
+        };
+        co_await enqueue_awaiter{*this, req};
+        co_return result;
+    }
+
+    auto lease = co_await acquire();
+    if (!lease)
+    {
+        result_set err;
+        err.error_msg = "PostgreSQL pool acquire failed: " + lease.error().message();
+        co_return err;
+    }
+
+    struct runner_guard
+    {
+        std::size_t& count;
+        ~runner_guard() noexcept { --count; }
+    };
+    ++active_pipeline_runners_;
+    runner_guard guard{active_pipeline_runners_};
+
+    // Execute our own query (coalescing any pending peers into one pipelined batch).
+    result_set my_result;
+    std::vector<pipeline_request*> peers;
+    std::vector<parameterized_query> batch;
+
+    auto drain_peers = [&](std::size_t limit)
+    {
+        peers.clear();
+        while (!pipeline_queue_.empty() && peers.size() < limit)
+        {
+            peers.push_back(pipeline_queue_.front());
+            pipeline_queue_.pop_front();
+        }
+    };
+
+    drain_peers(max_batch > 1U ? max_batch - 1U : 0U);
+    if (peers.empty())
+    {
+        my_result = co_await lease->get().execute(std::move(query));
+        if (my_result.is_err() && !lease->get().is_open())
+            lease->discard();
+    }
+    else
+    {
+        batch.clear();
+        batch.reserve(1U + peers.size());
+        batch.push_back(std::move(query));
+        for (auto* p : peers)
+            batch.push_back(std::move(p->query));
+        auto results = co_await lease->get().execute_batch(batch);
+        if (!lease->get().is_open())
+            lease->discard();
+        my_result = !results.empty() ? std::move(results[0]) : result_set{};
+        for (std::size_t i = 0; i < peers.size(); ++i)
+        {
+            if (i + 1U < results.size())
+                *peers[i]->result = std::move(results[i + 1U]);
+            else
+                peers[i]->result->error_msg = "PostgreSQL pipeline result missing";
+            context_.post(peers[i]->handle);
+        }
+    }
+
+    // Before releasing the connection, drain any additional queued pipeline batches
+    // while the connection is still warm and healthy.
+    while (lease->valid() && lease->get().is_open() && !pipeline_queue_.empty())
+    {
+        drain_peers(max_batch);
+        if (peers.empty())
+            break;
+        batch.clear();
+        batch.reserve(peers.size());
+        for (auto* p : peers)
+            batch.push_back(std::move(p->query));
+        auto results = co_await lease->get().execute_batch(batch);
+        if (!lease->get().is_open())
+            lease->discard();
+        for (std::size_t i = 0; i < peers.size(); ++i)
+        {
+            if (i < results.size())
+                *peers[i]->result = std::move(results[i]);
+            else
+                peers[i]->result->error_msg = "PostgreSQL pipeline result missing";
+            context_.post(peers[i]->handle);
+        }
+    }
+
+    // If connection died with waiters remaining, wake them so they retry on another slot.
+    while (!pipeline_queue_.empty() && active_pipeline_runners_ == 1U)
+    {
+        auto* p = pipeline_queue_.front();
+        pipeline_queue_.pop_front();
+        p->result->error_msg = "PostgreSQL connection closed";
+        context_.post(p->handle);
+    }
+
+    co_return my_result;
+}
+
 auto connection_pool::idle_count() const noexcept -> std::size_t
 {
     return idle_snapshot_.load(std::memory_order_acquire);

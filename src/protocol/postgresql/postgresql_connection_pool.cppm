@@ -17,6 +17,8 @@ struct connection_pool_options
     std::size_t minimum_connections = 1;
     std::size_t maximum_connections = 16;
     std::chrono::milliseconds acquire_timeout{5000};
+    /// Maximum queries coalesced into a single pipelined TCP write per connection.
+    std::size_t max_pipeline_batch = 16;
 };
 
 class connection_pool;
@@ -60,6 +62,11 @@ public:
     auto acquire() -> task<std::expected<pooled_connection, std::error_code>>;
     auto acquire(cancel_token& cancellation)
         -> task<std::expected<pooled_connection, std::error_code>>;
+    /// Execute a query through the pool with automatic Extended-Query pipelining:
+    /// concurrent queries on the same io_context coalesce into a single TCP write
+    /// per pooled connection instead of serializing 1-by-1 on acquire().
+    auto execute(parameterized_query query) -> task<result_set>;
+    auto execute(std::string_view sql) -> task<result_set>;
     /**
      * @brief Serializes shutdown callers until transport cleanup completes.
      * All close tasks must remain alive and be awaited to completion.
@@ -112,8 +119,17 @@ private:
         post_node cancellation_notification{};
     };
 
+    struct pipeline_request
+    {
+        parameterized_query query;
+        result_set* result{};
+        std::coroutine_handle<> handle{};
+    };
+
     io_context& context_;
     connection_pool_options options_;
+    std::deque<pipeline_request*> pipeline_queue_;
+    std::size_t active_pipeline_runners_{};
     // The pool state is a coroutine-only critical section.  A lease never
     // holds this lock while the caller performs database I/O: it protects only
     // slot assignment, FIFO waiter ownership, and shutdown transitions.

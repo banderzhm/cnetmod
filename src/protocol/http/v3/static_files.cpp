@@ -66,7 +66,14 @@ namespace {
     auto worker_cache_for(std::uint64_t id) -> worker_entry_map&
     {
         thread_local std::unordered_map<std::uint64_t, worker_entry_map> caches;
-        return caches[id];
+        thread_local std::uint64_t last_id = 0;
+        thread_local worker_entry_map* last_map = nullptr;
+        if (last_map != nullptr && last_id == id)
+            return *last_map;
+        auto& entry = caches[id];
+        last_id = id;
+        last_map = &entry;
+        return entry;
     }
 
     auto is_simple_relative_path(std::string_view value) noexcept -> bool

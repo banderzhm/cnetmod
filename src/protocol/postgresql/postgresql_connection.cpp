@@ -579,6 +579,130 @@ auto client::execute(parameterized_query parameters) -> task<result_set>
     co_return result;
 }
 
+auto client::execute_batch(std::span<const parameterized_query> queries)
+    -> task<std::vector<result_set>>
+{
+    std::vector<result_set> results;
+    if (queries.empty())
+        co_return results;
+    results.resize(queries.size());
+
+    if (!connected_)
+    {
+        for (auto& r : results)
+            r = make_error("not connected");
+        co_return results;
+    }
+    if (operation_in_progress_.test_and_set(std::memory_order_acquire))
+    {
+        for (auto& r : results)
+            r = make_error("another PostgreSQL operation is already in progress");
+        co_return results;
+    }
+    operation_guard guard{operation_in_progress_};
+
+    struct batch_item
+    {
+        std::string_view raw_sql;
+        std::string stmt_name;
+        std::size_t param_count{};
+        bool parsed_now{};
+        bool cached_before{};
+    };
+
+    std::vector<batch_item> items;
+    items.reserve(queries.size());
+    std::unordered_map<std::string_view, cached_statement> pending_in_batch;
+    std::vector<std::uint8_t> combined;
+    combined.reserve(queries.size() * 128U);
+
+    for (std::size_t i = 0; i < queries.size(); ++i)
+    {
+        const auto& q = queries[i];
+        std::string sql;
+        std::string name;
+        std::size_t expected_params{};
+        bool parse_now = false;
+        bool cached_before = false;
+
+        if (auto it = statement_cache_.find(q.query); it != statement_cache_.end())
+        {
+            name = it->second.name;
+            expected_params = it->second.param_count;
+            cached_before = true;
+        }
+        else if (auto pit = pending_in_batch.find(q.query); pit != pending_in_batch.end())
+        {
+            name = pit->second.name;
+            expected_params = pit->second.param_count;
+        }
+        else
+        {
+            sql = normalized_sql(q.query);
+            expected_params = detail::count_postgresql_parameters(sql);
+            parse_now = true;
+            if (statement_cache_.size() + pending_in_batch.size() < options_.statement_cache_capacity)
+            {
+                name = std::format("cnetmod_q{}", ++statement_counter_);
+                pending_in_batch.emplace(q.query, cached_statement{name, expected_params});
+            }
+        }
+
+        if (expected_params != q.args.size())
+        {
+            for (auto& r : results)
+                r = make_error("PostgreSQL parameter count mismatch");
+            co_return results;
+        }
+
+        auto msg = detail::extended_query_messages(name, sql, q.args, parse_now);
+        if (msg.size() > options_.maximum_message_size)
+        {
+            for (auto& r : results)
+                r = make_error("parameterized query exceeds maximum_message_size");
+            co_return results;
+        }
+        combined.insert(combined.end(), msg.begin(), msg.end());
+        items.push_back({q.query, std::move(name), expected_params, parse_now, cached_before});
+    }
+
+    if (!co_await write_all(combined))
+    {
+        for (auto& r : results)
+            r = make_error("failed to send pipelined PostgreSQL batch");
+        co_return results;
+    }
+
+    for (std::size_t i = 0; i < queries.size(); ++i)
+    {
+        parse_completed_ = false;
+        results[i] = co_await collect_results();
+        const auto& item = items[i];
+        if (!item.stmt_name.empty())
+        {
+            if (item.cached_before &&
+                (results[i].sql_state == "26000" || results[i].sql_state == "0A000"))
+            {
+                if (auto it = statement_cache_.find(item.raw_sql); it != statement_cache_.end())
+                    statement_cache_.erase(it);
+            }
+            else if (item.parsed_now && parse_completed_)
+            {
+                statement_cache_.emplace(std::string{item.raw_sql},
+                    cached_statement{item.stmt_name, item.param_count});
+            }
+        }
+        if (!connected_)
+        {
+            for (std::size_t j = i + 1; j < queries.size(); ++j)
+                results[j] = make_error("PostgreSQL connection lost during pipeline");
+            break;
+        }
+    }
+
+    co_return results;
+}
+
 auto client::prepare(std::string_view sql, std::string name)
     -> task<std::expected<prepared_statement, std::string>>
 {

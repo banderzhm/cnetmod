@@ -54,6 +54,11 @@ public:
     auto query(std::string_view sql, cancel_token& cancellation) -> task<result_set>;
     auto execute(std::string_view sql) -> task<result_set>;
     auto execute(parameterized_query parameters) -> task<result_set>;
+    /// Execute a batch of parameterized queries in a single pipelined TCP write
+    /// (PostgreSQL v3 Extended Query Protocol). Each query is isolated by its
+    /// own Sync message so an error in query i never aborts query i+1.
+    auto execute_batch(std::span<const parameterized_query> queries)
+        -> task<std::vector<result_set>>;
     auto prepare(std::string_view sql, std::string name = {})
         -> task<std::expected<prepared_statement, std::string>>;
     auto execute(const prepared_statement&, std::span<const param_value> = {})
