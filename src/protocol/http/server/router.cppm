@@ -231,6 +231,15 @@ export struct endpoint_name
 
 export struct route_params
 {
+    struct inline_param
+    {
+        std::string_view key;
+        std::string value;
+    };
+    static constexpr std::size_t inline_capacity = 4;
+
+    std::array<inline_param, inline_capacity> inline_named{};
+    std::uint8_t inline_count{0};
     cnetmod::flat_map<std::string, std::string, std::less<>> named;
     std::string wildcard;
     /// Endpoint selected by the router; null when no route matched. The
@@ -238,6 +247,32 @@ export struct route_params
     /// so requests borrow it instead of sharing ownership (a per-request
     /// shared_ptr copy contended one control block across all workers).
     const endpoint* matched = nullptr;
+
+    void set_inline(std::string_view key, std::string value)
+    {
+        for (std::uint8_t i = 0; i < inline_count; ++i)
+        {
+            if (inline_named[i].key == key)
+            {
+                inline_named[i].value = std::move(value);
+                return;
+            }
+        }
+        if (inline_count < inline_capacity)
+        {
+            inline_named[inline_count].key = key;
+            inline_named[inline_count].value = std::move(value);
+            ++inline_count;
+            return;
+        }
+        named[std::string(key)] = std::move(value);
+    }
+
+    [[nodiscard]] auto param_count() const noexcept -> std::size_t
+    {
+        return static_cast<std::size_t>(inline_count) + named.size();
+    }
+
     [[nodiscard]] auto get(std::string_view key) const noexcept
         -> std::string_view;
 };

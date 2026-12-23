@@ -719,19 +719,26 @@ auto connection_pool::size() const noexcept -> std::size_t
 
 auto connection_pool::execute(std::string_view sql) -> task<result_set>
 {
-    return execute(with_params(sql, {}));
+    return execute_raw(with_params(sql, {}), {});
 }
 
 auto connection_pool::execute(parameterized_query query) -> task<result_set>
 {
+    return execute_raw(std::move(query), {});
+}
+
+auto connection_pool::execute_raw(parameterized_query query, raw_row_sink sink) -> task<result_set>
+{
     const auto max_batch = std::max<std::size_t>(1U, options_.max_pipeline_batch);
 
-    // If all connections are already busy running pipelines on this io_context,
-    // enqueue directly onto the coalescing queue instead of contending on acquire().
-    if (max_batch > 1U && idle_count() == 0U && active_pipeline_runners_ > 0U)
+    // If all pool connections up to maximum_connections are already open and
+    // busy running pipelines on this io_context, enqueue directly onto the
+    // coalescing queue instead of contending on acquire().
+    if (max_batch > 1U && idle_count() == 0U &&
+        size() >= options_.maximum_connections && active_pipeline_runners_ > 0U)
     {
         result_set result;
-        pipeline_request req{std::move(query), &result, {}};
+        pipeline_request req{std::move(query), sink, &result, {}};
         struct enqueue_awaiter
         {
             connection_pool& pool;
@@ -768,6 +775,7 @@ auto connection_pool::execute(parameterized_query query) -> task<result_set>
     result_set my_result;
     std::vector<pipeline_request*> peers;
     std::vector<parameterized_query> batch;
+    std::vector<raw_row_sink> sinks;
 
     auto drain_peers = [&](std::size_t limit)
     {
@@ -782,18 +790,24 @@ auto connection_pool::execute(parameterized_query query) -> task<result_set>
     drain_peers(max_batch > 1U ? max_batch - 1U : 0U);
     if (peers.empty())
     {
-        my_result = co_await lease->get().execute(std::move(query));
+        my_result = co_await lease->get().execute_raw(std::move(query), sink);
         if (my_result.is_err() && !lease->get().is_open())
             lease->discard();
     }
     else
     {
         batch.clear();
+        sinks.clear();
         batch.reserve(1U + peers.size());
+        sinks.reserve(1U + peers.size());
         batch.push_back(std::move(query));
+        sinks.push_back(sink);
         for (auto* p : peers)
+        {
             batch.push_back(std::move(p->query));
-        auto results = co_await lease->get().execute_batch(batch);
+            sinks.push_back(p->sink);
+        }
+        auto results = co_await lease->get().execute_batch(batch, sinks);
         if (!lease->get().is_open())
             lease->discard();
         my_result = !results.empty() ? std::move(results[0]) : result_set{};
@@ -815,10 +829,15 @@ auto connection_pool::execute(parameterized_query query) -> task<result_set>
         if (peers.empty())
             break;
         batch.clear();
+        sinks.clear();
         batch.reserve(peers.size());
+        sinks.reserve(peers.size());
         for (auto* p : peers)
+        {
             batch.push_back(std::move(p->query));
-        auto results = co_await lease->get().execute_batch(batch);
+            sinks.push_back(p->sink);
+        }
+        auto results = co_await lease->get().execute_batch(batch, sinks);
         if (!lease->get().is_open())
             lease->discard();
         for (std::size_t i = 0; i < peers.size(); ++i)

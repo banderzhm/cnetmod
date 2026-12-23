@@ -134,11 +134,11 @@ namespace detail {
                     r.append(p[pi]);
                 }
                 o.wildcard = std::move(r);
-                o.named[x.value] = o.wildcard;
+                o.set_inline(x.value, o.wildcard);
                 return;
             }
             if (x.kind == segment_kind::param)
-                o.named[x.value] = std::string(p[pi]);
+                o.set_inline(x.value, std::string(p[pi]));
             ++pi;
         }
     }
@@ -290,7 +290,12 @@ auto router::literal_bucket_equal::operator()(literal_bucket_view left,
 auto route_params::get(std::string_view key) const noexcept
     -> std::string_view
 {
-    auto it = named.find(std::string(key));
+    for (std::uint8_t i = 0; i < inline_count; ++i)
+        if (inline_named[i].key == key)
+            return inline_named[i].value;
+    if (named.empty()) [[likely]]
+        return {};
+    auto it = named.find(key);
     return it == named.end() ? std::string_view{} : std::string_view{it->second};
 }
 
@@ -1182,7 +1187,7 @@ auto router::try_match(const std::vector<detail::segment>& s,
                 r += p[pi];
             }
             o.wildcard = std::move(r);
-            o.named[x.value] = o.wildcard;
+            o.set_inline(x.value, o.wildcard);
             return true;
         }
         if (pi >= p.size())
@@ -1193,7 +1198,7 @@ auto router::try_match(const std::vector<detail::segment>& s,
                 return false;
         }
         else
-            o.named[x.value] = std::string(p[pi]);
+            o.set_inline(x.value, std::string(p[pi]));
         ++pi;
     }
     return pi == p.size();

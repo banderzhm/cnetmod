@@ -482,45 +482,69 @@ auto scram_response(std::string_view data) -> std::vector<std::uint8_t>
     return out;
 }
 
+void append_extended_query_messages(std::vector<std::uint8_t>& all,
+    std::string_view statement_name, std::string_view sql,
+    std::span<const param_value> params, bool parse, bool describe)
+{
+    auto finish_at = [&](std::size_t start) noexcept
+    {
+        const auto length = static_cast<std::uint32_t>(all.size() - start - 1U);
+        all[start + 1U] = static_cast<std::uint8_t>(length >> 24U);
+        all[start + 2U] = static_cast<std::uint8_t>(length >> 16U);
+        all[start + 3U] = static_cast<std::uint8_t>(length >> 8U);
+        all[start + 4U] = static_cast<std::uint8_t>(length);
+    };
+
+    if (parse)
+    {
+        const auto start = all.size();
+        all.insert(all.end(), {'P', 0, 0, 0, 0});
+        put_cstring(all, statement_name);
+        put_cstring(all, sql);
+        put_i16(all, 0);
+        finish_at(start);
+    }
+    {
+        const auto start = all.size();
+        all.insert(all.end(), {'B', 0, 0, 0, 0});
+        put_cstring(all, "");
+        put_cstring(all, statement_name);
+        put_i16(all, 0);
+        put_i16(all, static_cast<std::uint16_t>(params.size()));
+        for (const auto& param : params)
+        {
+            auto text = parameter_text(param);
+            if (!text)
+                put_i32(all, 0xffffffffU);
+            else
+            {
+                put_i32(all, static_cast<std::uint32_t>(text->size()));
+                all.insert(all.end(), text->begin(), text->end());
+            }
+        }
+        put_i16(all, 0);
+        finish_at(start);
+    }
+    if (describe)
+    {
+        constexpr std::array<std::uint8_t, 7> desc{'D', 0, 0, 0, 6, 'P', 0};
+        all.insert(all.end(), desc.begin(), desc.end());
+    }
+    constexpr std::array<std::uint8_t, 15> exec_sync{
+        'E', 0, 0, 0, 9, 0, 0, 0, 0, 0,
+        'S', 0, 0, 0, 4};
+    all.insert(all.end(), exec_sync.begin(), exec_sync.end());
+}
+
 auto extended_query_messages(std::string_view statement_name,
-    std::string_view sql, std::span<const param_value> params, bool parse)
+    std::string_view sql, std::span<const param_value> params, bool parse,
+    bool describe)
     -> std::vector<std::uint8_t>
 {
     std::vector<std::uint8_t> all;
-    if (parse)
-    {
-        std::vector<std::uint8_t> msg{'P', 0, 0, 0, 0};
-        put_cstring(msg, statement_name);
-        put_cstring(msg, sql);
-        put_i16(msg, 0);
-        finish_message(msg);
-        all.insert(all.end(), msg.begin(), msg.end());
-    }
-    std::vector<std::uint8_t> bind{'B', 0, 0, 0, 0};
-    put_cstring(bind, "");
-    put_cstring(bind, statement_name);
-    put_i16(bind, 0);
-    put_i16(bind, static_cast<std::uint16_t>(params.size()));
-    for (const auto& param : params)
-    {
-        auto text = parameter_text(param);
-        if (!text)
-            put_i32(bind, 0xffffffffU);
-        else
-        {
-            put_i32(bind, static_cast<std::uint32_t>(text->size()));
-            bind.insert(bind.end(), text->begin(), text->end());
-        }
-    }
-    put_i16(bind, 0);
-    finish_message(bind);
-    all.insert(all.end(), bind.begin(), bind.end());
-    std::vector<std::uint8_t> describe{'D', 0, 0, 0, 6, 'P', 0};
-    all.insert(all.end(), describe.begin(), describe.end());
-    std::vector<std::uint8_t> execute{'E', 0, 0, 0, 9, 0, 0, 0, 0, 0};
-    all.insert(all.end(), execute.begin(), execute.end());
-    std::array<std::uint8_t, 5> sync{'S', 0, 0, 0, 4};
-    all.insert(all.end(), sync.begin(), sync.end());
+    all.reserve(64U + statement_name.size() + (parse ? sql.size() : 0U) +
+        params.size() * 16U);
+    append_extended_query_messages(all, statement_name, sql, params, parse, describe);
     return all;
 }
 

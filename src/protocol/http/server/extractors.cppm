@@ -414,15 +414,23 @@ struct from_request<path<T, Name>>
         }
         else
         {
-            const auto& named = req.params().named;
-            if (named.size() != 1)
+            const auto& p = req.params();
+            if (p.param_count() != 1)
             {
                 return std::unexpected(extraction_error{
                     status::bad_request,
                     "unnamed path<T> requires exactly one route parameter"});
             }
-            field = named.begin()->first;
-            raw = named.begin()->second;
+            if (p.inline_count == 1)
+            {
+                field = p.inline_named[0].key;
+                raw = p.inline_named[0].value;
+            }
+            else
+            {
+                field = p.named.begin()->first;
+                raw = p.named.begin()->second;
+            }
         }
 
         auto parsed = detail::parse_scalar<T>(raw, field);

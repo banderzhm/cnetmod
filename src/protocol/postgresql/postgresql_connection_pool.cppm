@@ -67,6 +67,38 @@ public:
     /// per pooled connection instead of serializing 1-by-1 on acquire().
     auto execute(parameterized_query query) -> task<result_set>;
     auto execute(std::string_view sql) -> task<result_set>;
+    /// Execute a query through the pool with automatic Extended-Query pipelining
+    /// and zero-copy streaming row delivery directly from the receive buffer.
+    auto execute_raw(parameterized_query query, raw_row_sink sink) -> task<result_set>;
+    template <typename Fn>
+    auto execute_each(parameterized_query query, Fn& on_row) -> task<result_set>
+    {
+        raw_row_sink sink{
+            [](void* p, raw_row_view row) { (*static_cast<Fn*>(p))(row); },
+            &on_row};
+        return execute_raw(std::move(query), sink);
+    }
+    template <typename Fn>
+    auto execute_each(std::string_view sql, Fn& on_row) -> task<result_set>
+    {
+        return execute_each(with_params(sql, {}), on_row);
+    }
+    template <typename Fn>
+    requires (!std::is_lvalue_reference_v<Fn>)
+    auto execute_each(parameterized_query query, Fn&& on_row) -> task<result_set>
+    {
+        auto fn = std::forward<Fn>(on_row);
+        raw_row_sink sink{
+            [](void* p, raw_row_view row) { (*static_cast<decltype(&fn)>(p))(row); },
+            &fn};
+        co_return co_await execute_raw(std::move(query), sink);
+    }
+    template <typename Fn>
+    requires (!std::is_lvalue_reference_v<Fn>)
+    auto execute_each(std::string_view sql, Fn&& on_row) -> task<result_set>
+    {
+        return execute_each(with_params(sql, {}), std::forward<Fn>(on_row));
+    }
     /**
      * @brief Serializes shutdown callers until transport cleanup completes.
      * All close tasks must remain alive and be awaited to completion.
@@ -122,6 +154,7 @@ private:
     struct pipeline_request
     {
         parameterized_query query;
+        raw_row_sink sink{};
         result_set* result{};
         std::coroutine_handle<> handle{};
     };

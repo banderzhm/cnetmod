@@ -1671,6 +1671,12 @@ auto server::handle_h2(socket& client, io_context& io,
     v2::session session(io, client, make_h2_streaming_handler(io, client), {},
         std::move(reader), std::move(writer),
         make_h2_sync_handler(io, client), buffer_complete, std::move(filter));
+    session.set_gather_writer(
+        [&io, &client](std::span<const const_buffer> parts)
+            -> task<std::expected<void, std::error_code>>
+        {
+            co_return co_await async_write_gather_all(io, client, parts);
+        });
     co_await session.run(initial);
 }
 

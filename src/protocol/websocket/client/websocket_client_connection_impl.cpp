@@ -158,7 +158,7 @@ auto message_writer::send(opcode op, std::span<const std::byte> payload)
     if (error_)
         return std::unexpected(error_);
     if (borrow_input_ && validated_input && trusted_borrowable_ && !mask_ &&
-        output_.empty())
+        output_.empty() && (!first_borrowed_ || payload.size() > 125))
     {
         std::size_t header_size;
         if (payload.size() <= 125)
@@ -203,7 +203,23 @@ auto message_writer::send(opcode op, std::span<const std::byte> payload)
         return {};
     }
     if (first_borrowed_)
+    {
+        if (output_.capacity() < 8192U)
+            output_.reserve(8192U);
         materialize_borrowed();
+    }
+    if (!mask_ && payload.size() <= 125U)
+    {
+        const auto old_size = output_.size();
+        output_.resize(old_size + 2U + payload.size());
+        output_[old_size] = static_cast<std::byte>(
+            static_cast<std::uint8_t>(op) | 0x80U);
+        output_[old_size + 1U] = static_cast<std::byte>(payload.size());
+        if (!payload.empty())
+            std::memcpy(output_.data() + old_size + 2U, payload.data(),
+                payload.size());
+        return {};
+    }
     append_frame_into(output_, op, payload, mask_);
     return {};
 }
@@ -609,9 +625,39 @@ auto connection::async_process_messages(message_handler_fn handler,
             }
             else if (!send_buf_.empty())
             {
-                const auto written = co_await async_write_all(
-                    reinterpret_cast<const char*>(send_buf_.data()), send_buf_.size(),
-                    write_submission_mode);
+#if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) && defined(IORING_CQE_F_BUFFER) &&             \
+    defined(IORING_CQE_F_MORE)
+                if (received_block &&
+                    received_offset == received_block->data().size)
+                {
+                    received_block.reset();
+                    received_offset = 0;
+                }
+#endif
+                std::expected<void, std::error_code> written;
+                const auto* ptr = reinterpret_cast<const char*>(send_buf_.data());
+                const auto total = send_buf_.size();
+                const bool direct_plain_write = !cancel_token_
+#ifdef CNETMOD_HAS_SSL
+                    && !secure_
+#endif
+                    ;
+                if (direct_plain_write)
+                {
+                    auto sent = co_await cnetmod::async_write(
+                        ctx_, sock_, const_buffer{ptr, total});
+                    if (!sent)
+                        written = std::unexpected(sent.error());
+                    else if (*sent < total)
+                        written = co_await async_write_all(
+                            ptr + *sent, total - *sent, write_submission_mode);
+                }
+                else
+                {
+                    written = co_await async_write_all(
+                        ptr, total, write_submission_mode);
+                }
                 send_buf_.clear();
                 if (!written)
                 {
