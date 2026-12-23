@@ -735,7 +735,7 @@ auto broker::read_frame(detail::conn_state& conn)
         if (frame)
             co_return std::move(*frame);
 
-        std::array<std::byte, 8192> tmp{};
+        std::vector<std::byte> tmp(65536);
         auto r = co_await conn.do_read(mutable_buffer{tmp.data(), tmp.size()});
         if (!r || *r == 0)
             co_return std::unexpected(std::string("connection closed"));

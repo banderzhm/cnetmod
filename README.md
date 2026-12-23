@@ -45,13 +45,13 @@ Same-machine, same-config (`oha`, 256 connections / 16×16 H2 streams, 3-run mea
 
 | Protocol / Workload | **Windows Native (`IOCP`, VS 2026)** | **WSL2 Linux (`io_uring`, Clang 23.1.7)** |
 |---|---|---|
-| **HTTP/2 (`h2c`, `16×16` streams)** | **1.49M req/s** (P99 **0.25 ms**, 8w/16w) | **719K req/s** (8+8w) · **1.35M req/s** (16+16w) |
-| **HTTPS/2 (`16×16` streams)** | **1.26M req/s** (P99 **0.28 ms**, 8w) | **644K req/s** (8+8w) · **1.11M req/s** (16+16w) |
-| **HTTP/1.1 (`256` conns)** | **686K (8w) / 861K req/s (16w)** (P99 **0.97 ms**) | **1.50M req/s** (`oha` 16+16w) · **3.14M req/s** (C++ load gen 8+8w) |
-| **HTTPS/1.1 (`256` conns)** | **485K req/s** (P99 **0.93 ms**, 8w) | **1.19M req/s** (`oha` 16+16w) |
+| **HTTP/2 (`h2c`, `16×16` streams)** | **1.77M req/s** (P99 **0.23 ms**, 16w) | **719K req/s** (8+8w) · **1.35M req/s** (16+16w) |
+| **HTTPS/2 (`16×16` streams)** | **1.40M req/s** (P99 **0.28 ms**, 8w) | **644K req/s** (8+8w) · **1.11M req/s** (16+16w) |
+| **HTTP/1.1 (`256` conns)** | **807K (8w) / 907K req/s (16w)** (P99 **0.70 ms**) | **1.50M req/s** (`oha` 16+16w) · **3.14M req/s** (C++ load gen 8+8w) |
+| **HTTPS/1.1 (`256` conns)** | **555K req/s** (P99 **0.73 ms**, 8w) | **1.19M req/s** (`oha` 16+16w) |
 | **Static Files (`12KB`) / Gzip JSON** | — *(Linux `io_uring` benchmark)* | **1.36M req/s (16.98 GB/s)** · **402K req/s** (`libdeflate`) |
 | **WebSocket Echo (`bench_ws`)** | **580.9K avg / 627.7K peak msg/s** (`16/16`) | **70.1K avg / 72.8K peak msg/s** (`8/8` WSL2) |
-| **MQTT QoS0 Broker (`bench_mqtt`, 0 dropped)** | **190.6K avg / 205.3K peak msg/s** | **1.23M avg / 1.38M peak msg/s** |
+| **MQTT QoS0 Broker (`bench_mqtt`, 0 dropped)** | **385.4K avg / 388.6K peak msg/s** | **1.23M avg / 1.38M peak msg/s** |
 | **Raft Consensus (`bench_raft`)** | — *(Linux Release benchmark)* | **5.17M – 5.50M ops/s** single-node · **0.80M – 0.83M ops/s** 5-node |
 
 ---
@@ -206,12 +206,12 @@ Pinned 16-server-CPU / 16-client-CPU loopback comparison on Arch Linux/WSL2 (`oh
 
 | Benchmark (Windows VS 2026 MSVC 19.51 / IOCP) | Setup | Throughput |
 |---|---|---:|
-| HTTP/2 `h2c` (`crosslang_cnetmod_server` + `oha`) | 8w / 16w, `16×16` streams, 3-run mean | **1.49M req/s** (P99 **0.25 ms**) |
-| HTTPS/2 (`crosslang_cnetmod_server` + `oha`) | 8w, `16×16` streams, 3-run mean | **1.26M req/s** (P99 **0.28 ms**) |
-| HTTP/1.1 (`crosslang_cnetmod_server` + `oha`) | 8w / 16w, `256` conns, 3-run mean | **686.1K / 860.6K req/s** (P99 **0.97 ms**) |
-| HTTPS/1.1 (`crosslang_cnetmod_server` + `oha`) | 8w, `256` conns, 3-run mean | **485.2K req/s** (P99 **0.93 ms**) |
+| HTTP/2 `h2c` (`crosslang_cnetmod_server` + `oha`) | 8w / 16w, `16×16` streams, 3-run mean | **1.76M / 1.77M req/s** (P99 **0.23 ms**) |
+| HTTPS/2 (`crosslang_cnetmod_server` + `oha`) | 8w, `16×16` streams, 3-run mean | **1.40M req/s** (P99 **0.28 ms**) |
+| HTTP/1.1 (`crosslang_cnetmod_server` + `oha`) | 8w / 16w, `256` conns, 3-run mean | **807.2K / 906.7K req/s** (P99 **0.70 ms**) |
+| HTTPS/1.1 (`crosslang_cnetmod_server` + `oha`) | 8w, `256` conns, 3-run mean | **555.5K req/s** (P99 **0.73 ms**) |
 | WebSocket echo (`bench_ws.exe 1000 16`) | 16w, 3-run mean / peak | **580.85K avg / 627.74K peak msg/s** |
-| MQTT QoS0 broker burst (`bench_mqtt.exe 20000 8`) | 4w broker / 8 pub, 0 dropped | **190.61K avg / 205.33K peak msg/s** |
+| MQTT QoS0 broker burst (`bench_mqtt.exe 20000 8`) | 4w broker / 8 pub, 0 dropped | **385.37K avg / 388.63K peak msg/s** |
 | gRPC / HTTP/3 (prior full matrix) | [`windows-http-grpc-2026-08-05.md`](testing/bench/results/windows-http-grpc-2026-08-05.md) | **220.8K / 77.6K req/s** |
 
 - Raft guide: [docs/en/protocols/raft.md](docs/en/protocols/raft.md)

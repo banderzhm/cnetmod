@@ -45,13 +45,13 @@
 
 | 协议 / 场景 | **Windows 原生（`IOCP`，VS 2026）** | **WSL2 Linux（`io_uring`，Clang 23.1.7）** |
 |---|---|---|
-| **HTTP/2（`h2c`，`16×16` 流）** | **149 万 req/s**（P99 **0.25 ms**，8w/16w） | **71.9 万 req/s**（8+8w）· **135 万 req/s**（16+16w） |
-| **HTTPS/2（`16×16` 流）** | **126 万 req/s**（P99 **0.28 ms**，8w） | **64.4 万 req/s**（8+8w）· **111 万 req/s**（16+16w） |
-| **HTTP/1.1（`256` 连接）** | **68.6 万（8w）/ 86.1 万 req/s（16w）**（P99 **0.97 ms**） | **150 万 req/s**（`oha` 16+16w）· **314 万 req/s**（C++ 压测 8+8w） |
-| **HTTPS/1.1（`256` 连接）** | **48.5 万 req/s**（P99 **0.93 ms**，8w） | **119 万 req/s**（`oha` 16+16w） |
+| **HTTP/2（`h2c`，`16×16` 流）** | **177 万 req/s**（P99 **0.23 ms**，16w） | **71.9 万 req/s**（8+8w）· **135 万 req/s**（16+16w） |
+| **HTTPS/2（`16×16` 流）** | **140 万 req/s**（P99 **0.28 ms**，8w） | **64.4 万 req/s**（8+8w）· **111 万 req/s**（16+16w） |
+| **HTTP/1.1（`256` 连接）** | **80.7 万（8w）/ 90.7 万 req/s（16w）**（P99 **0.70 ms**） | **150 万 req/s**（`oha` 16+16w）· **314 万 req/s**（C++ 压测 8+8w） |
+| **HTTPS/1.1（`256` 连接）** | **55.5 万 req/s**（P99 **0.73 ms**，8w） | **119 万 req/s**（`oha` 16+16w） |
 | **静态文件（`12KB`）/ Gzip JSON** | — *（Linux `io_uring` 专项）* | **136 万 req/s（16.98 GB/s）** · **40.2 万 req/s**（`libdeflate`） |
 | **WebSocket 回显（`bench_ws`）** | **58.1 万均值 / 62.8 万峰值 msg/s**（`16/16`） | **7.01 万均值 / 7.28 万峰值 msg/s**（WSL2 `8/8`） |
-| **MQTT QoS0 Broker（`bench_mqtt`，零丢包）** | **19.1 万均值 / 20.5 万峰值 msg/s** | **123 万均值 / 138 万峰值 msg/s** |
+| **MQTT QoS0 Broker（`bench_mqtt`，零丢包）** | **38.5 万均值 / 38.9 万峰值 msg/s** | **123 万均值 / 138 万峰值 msg/s** |
 | **Raft 分布式共识（`bench_raft`）** | — *（Linux Release 专项）* | 单节点 **517 万 – 550 万 ops/s** · 5 节点 **80 万 – 83 万 ops/s** |
 
 ---
@@ -206,12 +206,12 @@ Arch Linux / WSL2，服务器与 `oha 1.15.0` 客户端分别绑定互不重叠�
 
 | 测试项（Windows VS 2026 MSVC 19.51 / IOCP） | 配置 | 吞吐 |
 |---|---|---:|
-| HTTP/2 `h2c`（`crosslang_cnetmod_server` + `oha`） | 8w / 16w，`16×16` 流，3 轮均值 | **149 万 req/s**（P99 **0.25 ms**） |
-| HTTPS/2（`crosslang_cnetmod_server` + `oha`） | 8w，`16×16` 流，3 轮均值 | **126 万 req/s**（P99 **0.28 ms**） |
-| HTTP/1.1（`crosslang_cnetmod_server` + `oha`） | 8w / 16w，`256` 连接，3 轮均值 | **68.6 万 / 86.1 万 req/s**（P99 **0.97 ms**） |
-| HTTPS/1.1（`crosslang_cnetmod_server` + `oha`） | 8w，`256` 连接，3 轮均值 | **48.5 万 req/s**（P99 **0.93 ms**） |
+| HTTP/2 `h2c`（`crosslang_cnetmod_server` + `oha`） | 8w / 16w，`16×16` 流，3 轮均值 | **176 万 / 177 万 req/s**（P99 **0.23 ms**） |
+| HTTPS/2（`crosslang_cnetmod_server` + `oha`） | 8w，`16×16` 流，3 轮均值 | **140 万 req/s**（P99 **0.28 ms**） |
+| HTTP/1.1（`crosslang_cnetmod_server` + `oha`） | 8w / 16w，`256` 连接，3 轮均值 | **80.7 万 / 90.7 万 req/s**（P99 **0.70 ms**） |
+| HTTPS/1.1（`crosslang_cnetmod_server` + `oha`） | 8w，`256` 连接，3 轮均值 | **55.5 万 req/s**（P99 **0.73 ms**） |
 | WebSocket 回显（`bench_ws.exe 1000 16`） | 16w，3 轮均值 / 峰值 | **580.85K 均值 / 627.74K 峰值 msg/s** |
-| MQTT QoS0 Broker 突发（`bench_mqtt.exe 20000 8`） | 4w Broker / 8 pub，零丢包 | **190.61K 均值 / 205.33K 峰值 msg/s** |
+| MQTT QoS0 Broker 突发（`bench_mqtt.exe 20000 8`） | 4w Broker / 8 pub，零丢包 | **385.37K 均值 / 388.63K 峰值 msg/s** |
 | gRPC / HTTP/3（历史完整矩阵） | [`windows-http-grpc-2026-08-05.md`](testing/bench/results/windows-http-grpc-2026-08-05.md) | **220.8K / 77.6K req/s** |
 
 - Raft 指南：[docs/zh/protocols/raft.md](docs/zh/protocols/raft.md)

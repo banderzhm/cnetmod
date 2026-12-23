@@ -245,6 +245,15 @@ auto socket::create(address_family family, socket_type type, bool registered_io)
 #ifdef CNETMOD_PLATFORM_WINDOWS
     result.registered_io_requested_ = registered_io && type == socket_type::datagram;
     result.registered_io_enabled_ = registered_socket;
+    if (type == socket_type::stream)
+    {
+        if (::SetFileCompletionNotificationModes(
+                reinterpret_cast<HANDLE>(fd),
+                FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE))
+        {
+            result.skip_completion_on_success_ = true;
+        }
+    }
 #else
     (void)registered_io;
 #endif
@@ -259,6 +268,18 @@ auto socket::bind(const endpoint& ep) -> std::expected<void, std::error_code>
 {
     ::sockaddr_storage storage{};
     int len = fill_sockaddr(ep, storage);
+
+#ifdef CNETMOD_PLATFORM_WINDOWS
+    // Best-effort TCP loopback fast path (bypasses WFP overhead for 127.0.0.1 / ::1;
+    // ignored harmlessly on UDP sockets or remote NIC connections).
+    {
+        constexpr DWORD sio_loopback_fast_path = _WSAIOW(IOC_VENDOR, 16);
+        int enabled = 1;
+        DWORD bytes_returned{};
+        (void)::WSAIoctl(handle_, sio_loopback_fast_path,
+            &enabled, sizeof(enabled), nullptr, 0, &bytes_returned, nullptr, nullptr);
+    }
+#endif
 
     if (::bind(handle_, reinterpret_cast<const ::sockaddr*>(&storage), len) != 0)
         return std::unexpected(make_error_code(from_native_error(last_error())));
