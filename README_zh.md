@@ -161,136 +161,58 @@ orm:
 
 ---
 
-## 详细基准与工程证据
+## 更多基准与复现证据
 
-### AI 开发技能
+除上方的第三方独立 [HttpArena](https://http-arena.com/compare/cpp/) 基准外，仓库内置可复现的本机基准测试（Intel Core i9-14900K，Release 构建），覆盖跨语言 HTTP/1–3、Raft 共识、Windows IOCP 与 MQTT：
 
-[`skill/`](skill/) 目录包含 AI 辅助开发所需的项目专属指导。建议从 [`skill/SKILL.md`](skill/SKILL.md) 或 [`llms.txt`](llms.txt) 开始阅读。
+| 测试项 | 环境 | 核心实测表现 | 复现入口 |
+|---|---|---|---|
+| **跨语言 HTTP/1–3 对比** | Linux（`io_uring`、Clang 22、16+16 核隔离） | HTTP/1.1 **150.1 万 req/s**（领先 Rust Hyper **+41.7%**）、h2c **135.4 万 req/s**、HTTP/3 **25.9 万 req/s**（领先 Quinn **+39.7%**） | [`testing/bench/crosslang`](testing/bench/crosslang) |
+| **Raft 分布式共识** | Release，单节点与 5 节点集群 | 单节点 **517 万 – 550 万 ops/s** · 5 节点多数派复制 **80 万 – 83 万 ops/s** | [`testing/bench/bench_raft.cpp`](testing/bench/bench_raft.cpp) |
+| **Windows IOCP 全协议栈** | Windows（VS 2026 MSVC、16 workers） | WS **45.7 万 msg/s** · H1 **33.9 万 req/s** · gRPC **22.1 万 req/s** · H3 **7.76 万 req/s**（100% 成功） | [`windows-http-grpc-2026-08-05.md`](testing/bench/results/windows-http-grpc-2026-08-05.md) |
+| **MQTT v5 Broker 突发** | Windows IOCP（4 workers / 8 publishers） | 平均 **12.82 万 msg/s** · 峰值 **13.38 万 msg/s**（零丢包） | `bench_mqtt` |
 
-### Raft 性能
-Intel Core i9-14900K 上的 Release benchmark 结果：
+<details>
+<summary><strong>展开查看：跨语言 HTTP/1–3 完整对比（cnetmod vs Rust / Go / Java）</strong></summary>
 
-| 场景 | 吞吐 |
-|----------|------------|
-| 单节点 append + commit | ~5.17M - 5.50M ops/s |
-| 5 节点多数派复制 | ~0.80M - 0.83M ops/s |
+<br>
 
-可通过 `testing/bench/bench_raft.cpp` 在本地复测。实际结果会受编译器、allocator、存储后端、CPU 频率策略、网络 / loopback 环境影响。
-
-完整说明见：[Raft](docs/zh/protocols/raft.md)。宿主项目存在相同第三方库时的接入方式见：[第三方依赖集成](docs/zh/advanced/thirdparty-dependency-integration.md)。
-
-### HTTP 1–3 跨语言性能对比
-
-[`testing/bench/crosslang`](testing/bench/crosslang) 提供可复现的统一执行器：除 cnetmod 和 Rust 外，还覆盖 Go 1.26（`net/http`、`fasthttp`、`quic-go`）与 Java 26（JDK 虚拟线程、Jetty）。已在 Arch Linux/WSL2（Go 1.26.5、OpenJDK 26.0.2）完成构建和冒烟验证：Go 的 HTTP/1.1、h2c、HTTPS/2、HTTP/3 均通过；Java 虚拟线程的 HTTP/1.1/TLS 及 Jetty 的 HTTP/1.1、h2c、HTTPS/2 均通过。Jetty 12.1.11 的 HTTP/3 虽可启动，但本机 curl HTTP/3 请求超时，因此默认不纳入正式计量，也没有发布其吞吐结论。运行命令、环境记录及该实验路径的诊断方式见执行器 README。
-
-下图是可直接横向比较的完整实测：cnetmod、Rust、Statico、Go 与 Java 使用同一组服务器 16 CPU / 客户端 16 CPU、`oha 1.15.0`、每场景 3 轮以及统一的 `/hello` 响应。红色行代表成功率不完整，不能作为吞吐排名；其中 JDK 虚拟线程在 HTTP/1.1 仅 99.34%，HTTPS/1.1 仅 90.29%。Jetty HTTP/3 可以启动但请求超时，因此没有作为有效 HTTP/3 测量行列出。
+Arch Linux / WSL2，服务器与 `oha 1.15.0` 客户端分别绑定互不重叠的 16 个 CPU（Clang 22.1.8、`io_uring`、`mimalloc`，每项 3 轮均值）。原始 JSON 与完整分位数据保存在 [`testing/bench/results/crosslang/2026-08-05-arch-go-java26`](testing/bench/results/crosslang/2026-08-05-arch-go-java26)。
 
 ![HTTP 跨语言吞吐性能柱状图](docs/assets/crosslang-http-throughput-arch-2026-08-05.png)
 
-原始 JSON、机器环境与生成的 CSV/Markdown 汇总保存在 `testing/bench/results/crosslang/2026-08-05-arch-go-java26`。
+| 协议 | **cnetmod** | Rust 对照 | Go | Java 26 (Jetty) |
+|---|---:|---:|---:|---:|
+| **HTTP/1.1** | **1.501M req/s** (P99 0.68ms) | 1.059M (`Hyper`) / 1.485M (`tokio-uring`) | 1.112M (`fasthttp`) / 510K (`net/http`) | 678K |
+| **HTTPS/1.1** | **1.192M req/s** (P99 0.80ms) | 889K (`Hyper`) | 1.021M (`fasthttp`) / 587K (`net/http`) | 455K |
+| **HTTP/2 (`h2c`)** | **1.354M req/s** (P99 0.39ms) | 1.142M (`monoio-h2`) / 104K (`Hyper`) | 240K (`net/http`) | 558K |
+| **HTTPS/2** | **1.106M req/s** (P99 0.40ms) | 95K (`Hyper`) | 247K (`net/http`) | 379K |
+| **HTTP/3 (QUIC)** | **259K req/s** (P99 1.59ms) | 185K (`Quinn/h3`) | 332 req/s (`quic-go`) | 请求超时 |
 
-测试环境为 Arch Linux / WSL2、Intel Core i9-14900K、Linux 6.18、Clang
-22.1.8、Release、io_uring、mimalloc 和本机 loopback。服务端与 Rust
-`oha` 客户端分别固定在两组互不重叠的 16 个 CPU 上。cnetmod 开启
-`IORING_SETUP_COOP_TASKRUN`；固定 worker 亲和性在该环境中会降低吞吐，
-因此保持关闭。HTTP/1.1 每轮 100 万请求，HTTP/2 每轮 25 万请求，HTTP/3
-每轮 1 万请求。表中均为 3 轮平均值，包含本批次实际测量的全部实现/协议
-端点；不可用端点会明确标注。
+</details>
 
-下表按协议分组显示。延迟列只保留最常用的 `P50 / P99`（毫秒）；完整
-`P0/P50/P95/P99/P100` 已保留在链接的原始 JSON 和 CSV 中，避免 README 过宽。
+<details>
+<summary><strong>展开查看：Windows IOCP 详细数据与文档导航</strong></summary>
 
-#### HTTP/1.1
+<br>
 
-| 实现 | 吞吐 | P50 / P99 ms | 成功率 | 相对 Rust | 结论 |
-|---|---:|---:|---:|---:|---|
-| **cnetmod** | **1.501M req/s** | 0.132 / 0.682 | 100.00% | **+41.7%** | 通过 |
-| Statico/tokio-uring | 1.485M req/s | 0.138 / 0.551 | 100.00% | +40.2% | 通过 |
-| Statico/monoio | 1.439M req/s | 0.144 / 0.489 | 100.00% | +35.8% | 通过 |
-| Go fasthttp | 1.112M req/s | 0.167 / 0.853 | 100.00% | +4.9% | 通过 |
-| Rust Hyper | 1.059M req/s | 0.215 / 0.561 | 100.00% | 基线 | 通过 |
-| Java 26 / Jetty | 678K req/s | 0.157 / 1.489 | 100.00% | -36.0% | 通过 |
-| Go net/http | 510K req/s | 0.117 / 5.277 | 100.00% | -51.8% | 通过 |
-| Java 26 / JDK 虚拟线程 | 482K req/s | 0.464 / 2.020 | **99.34%** | — | **部分失败，不参与排名** |
-
-#### HTTPS/1.1
-
-| 实现 | 吞吐 | P50 / P99 ms | 成功率 | 相对 Rust | 结论 |
-|---|---:|---:|---:|---:|---|
-| **cnetmod** | **1.192M req/s** | 0.165 / 0.804 | 100.00% | **+34.0%** | 通过 |
-| Go fasthttp | 1.021M req/s | 0.185 / 0.838 | 100.00% | +14.8% | 通过 |
-| Rust Hyper | 889K req/s | 0.246 / 0.640 | 100.00% | 基线 | 通过 |
-| Go net/http | 587K req/s | 0.161 / 3.529 | 100.00% | -33.9% | 通过 |
-| Java 26 / Jetty | 455K req/s | 0.247 / 2.791 | 100.00% | -48.9% | 通过 |
-| Java 26 / JDK 虚拟线程 | 56K req/s | 0.364 / 51.770 | **90.29%** | — | **部分失败，不参与排名** |
-
-#### HTTP/2 h2c
-
-| 实现 | 吞吐 | P50 / P99 ms | 成功率 | 相对 Rust | 结论 |
-|---|---:|---:|---:|---:|---|
-| **cnetmod** | **1.354M req/s** | 0.180 / 0.393 | 100.00% | **+18.6%** | 通过 |
-| Rust monoio-h2 | 1.142M req/s | 0.209 / 0.400 | 100.00% | 基线 | 通过 |
-| Java 26 / Jetty | 558K req/s | 0.318 / 2.889 | 100.00% | -51.2% | 通过 |
-| Go net/http | 240K req/s | 0.767 / 4.181 | 100.00% | -79.0% | 通过 |
-| Rust Hyper | 104K req/s | 0.163 / 44.086 | 100.00% | -90.9% | 通过 |
-
-#### HTTPS/2
-
-| 实现 | 吞吐 | P50 / P99 ms | 成功率 | 相对 Rust | 结论 |
-|---|---:|---:|---:|---:|---|
-| **cnetmod** | **1.106M req/s** | 0.194 / 0.404 | 100.00% | **+1067.5%** | 通过 |
-| Java 26 / Jetty | 379K req/s | 0.455 / 4.097 | 100.00% | +299.8% | 通过 |
-| Go net/http | 247K req/s | 0.740 / 3.961 | 100.00% | +160.3% | 通过 |
-| Rust Hyper | 95K req/s | 0.172 / 44.782 | 100.00% | 基线 | 通过 |
-
-#### HTTP/3
-
-| 实现 | 吞吐 | P50 / P99 ms | 成功率 | 相对 Rust | 结论 |
-|---|---:|---:|---:|---:|---|
-| **cnetmod** | **259K req/s** | 0.359 / 1.589 | 100.00% | **+39.7%** | 通过 |
-| Rust Quinn/h3 | 185K req/s | 0.601 / 4.012 | 100.00% | 基线 | 通过 |
-| Go quic-go | 332 req/s | 0.905 / 4.147 | 100.00% | -99.8% | 通过 |
-| Java 26 / Jetty | 不可用 | — | 0.00% | — | **请求超时** |
-
-HTTP/1.1 对比中，两端使用相同的 13 字节响应体，并且都只返回
-`Content-Length`。cnetmod 默认的 `Server`、`Date` 和 `Content-Type`
-行为没有改变；基准通过 `response_header_options` 显式关闭服务端自动响应头，
-以匹配 Statico 的响应语义。原始 JSON、延迟分位数、成功率、工具版本、内核、
-CPU 分配及运行开关保存在
-[`testing/bench/results/crosslang/2026-08-05-arch-go-java26`](testing/bench/results/crosslang/2026-08-05-arch-go-java26)。
-
-### HTTP / gRPC 性能
-Windows Release benchmark，硬件为 Intel Core i9-14900K，Visual Studio 2026，IOCP，本机 loopback，多核模式（`mc:16/16`）：
-
-| Benchmark | 命令 | 吞吐 |
-|----------|---------|------------|
-| HTTP/1.1 cleartext | `bench_http.exe 1000 16 multicore` | **338.66K req/s** |
-| HTTP/2 h2c | `bench_http.exe 1000 16 multicore` | **255.04K req/s** |
+| 测试项（Windows VS 2026 / IOCP，16 workers） | 命令 | 吞吐 |
+|---|---|---:|
+| HTTP/1.1 明文 | `bench_http.exe 1000 16 multicore` | **338.66K req/s** |
 | HTTPS/1.1 | `bench_http.exe 1000 16 multicore` | **306.28K req/s** |
-| HTTPS/2 | `bench_http.exe 1000 16 multicore` | **235.49K req/s** |
-| WebSocket echo | `bench_ws.exe 1000 16` | **456.59K msg/s** |
-| WebSocket Secure echo | `bench_ws.exe 1000 16` | **400.70K msg/s** |
-| gRPC unary over HTTP/2 h2c | `bench_grpc.exe 5000 16 multicore` | **220.84K req/s** |
-| HTTP/3 GET `/health` | `h3_benchmark --connections 256 --client-workers 16 --concurrency 2 --requests 1000 --warmup 25 --runs 5` | **77.59K req/s**，P50 6.404 ms，P99 9.276 ms，**100.00%** |
+| HTTP/2 `h2c` / HTTPS/2 | `bench_http.exe 1000 16 multicore` | **255.04K / 235.49K req/s** |
+| WebSocket / WSS 回显 | `bench_ws.exe 1000 16` | **456.59K / 400.70K msg/s** |
+| gRPC Unary (`h2c`) | `bench_grpc.exe 5000 16 multicore` | **220.84K req/s** |
+| HTTP/3（`256` 连接 × `2` 并发流） | `h3_benchmark --connections 256 --client-workers 16 --concurrency 2` | **77.59K req/s**（100% 成功） |
+| MQTT QoS0 Broker 突发 | `bench_mqtt.exe 20000 8 clientburst multi` | **128.18K 均值 / 133.78K 峰值 msg/s** |
 
-HTTP/1.1 至 gRPC 行均为连续 3 轮均值：每轮每个 HTTP/HTTPS 协议均为
-16,000/16,000 成功，每轮每个 WS/WSS 协议均为 16,000/16,000 完整回显，
-每轮 gRPC 均为 80,000/80,000 unary 成功。逐轮结果保存在
-[`testing/bench/results/windows-http-grpc-2026-08-05.md`](testing/bench/results/windows-http-grpc-2026-08-05.md)。
-HTTP/3 行为同一台 Windows 机器连续 5 轮的均值：共 1,280,000/1,280,000
-成功。它使用 256 条持久 QUIC 连接、每连接 2 条并发流；计时不包含 6,400
-次 warmup 请求。连接启动斜坡仅发生在 warmup 前，用于避免 IOCP 的 UDP
-握手突发；不会改变与 `oha` 对比所使用的连接数、流并发、请求数、响应或
-成功判定。gRPC 正确性测试包含 Python `grpcio` 跨进程双向互操作测试。以上为本机 loopback 结果，实际性能会受 CPU 电源策略、TLS 库、worker 数和系统并发负载影响。
+- Raft 指南：[docs/zh/protocols/raft.md](docs/zh/protocols/raft.md)
+- 第三方依赖集成指南：[docs/zh/advanced/thirdparty-dependency-integration.md](docs/zh/advanced/thirdparty-dependency-integration.md)
+- AI 编程助手 Skill 索引：[skill/SKILL.md](skill/SKILL.md) · [llms.txt](llms.txt)
 
-### MQTT 性能
-Windows Release benchmark，硬件为 Intel Core i9-14900K，Visual Studio 2026，IOCP，本机 loopback，4 个 broker worker，8 个 publisher，QoS 0，`write_batch=16`：
+</details>
 
-| Benchmark | 命令 | 结果 |
-|----------|---------|--------|
-| MQTT QoS0 broker/client burst | `bench_mqtt.exe 20000 8 clientburst multi` | 平均约 128.18K msg/s，最高约 133.78K msg/s |
-
-连续 5 轮均为 `160000 ok, 0 failed`。Broker 指标每轮均达到 `routed=160000`、`delivered=160000`。
+---
 
 ## 快速开始
 

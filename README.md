@@ -161,185 +161,58 @@ orm:
 
 ---
 
-## Detailed Benchmarks & Evidence
+## Additional Benchmarks
 
-### AI Development Skills
+Beyond the independent [HttpArena](https://http-arena.com/compare/cpp/) suite above, reproducible local benchmarks (Intel Core i9-14900K, Release builds) cover cross-language HTTP/1–3, Raft consensus, Windows IOCP, and MQTT:
 
-The [`skill/`](skill/) directory contains project-specific guidance for AI coding assistants. Start with [`skill/SKILL.md`](skill/SKILL.md) or [`llms.txt`](llms.txt).
+| Workload | Environment | Highlights | Reproducer |
+|---|---|---|---|
+| **Cross-Language HTTP/1–3** | Linux (`io_uring`, Clang 22, 16+16 CPUs) | **1.50M req/s** HTTP/1.1 (**+41.7%** vs Rust Hyper), **1.35M req/s** h2c, **259K req/s** HTTP/3 (**+39.7%** vs Quinn) | [`testing/bench/crosslang`](testing/bench/crosslang) |
+| **Raft Consensus** | Release, single & 5-node cluster | **5.17M – 5.50M ops/s** single-node commit · **0.80M – 0.83M ops/s** 5-node majority | [`testing/bench/bench_raft.cpp`](testing/bench/bench_raft.cpp) |
+| **Windows IOCP Stack** | Windows (VS 2026 MSVC, 16 workers) | **456.6K msg/s** WS · **338.7K req/s** H1 · **220.8K req/s** gRPC · **77.6K req/s** H3 (100% success) | [`windows-http-grpc-2026-08-05.md`](testing/bench/results/windows-http-grpc-2026-08-05.md) |
+| **MQTT v5 Broker Burst** | Windows IOCP (4 workers, 8 publishers) | **128.2K msg/s** avg · **133.8K msg/s** peak (0 dropped) | `bench_mqtt` |
 
-### Raft Performance
-Release benchmark on Intel Core i9-14900K:
+<details>
+<summary><strong>View Cross-Language HTTP/1–3 Breakdown (cnetmod vs Rust, Go, Java)</strong></summary>
 
-| Scenario | Throughput |
-|----------|------------|
-| Single-node append + commit | ~5.17M - 5.50M ops/s |
-| 5-node majority replication | ~0.80M - 0.83M ops/s |
+<br>
 
-Use `testing/bench/bench_raft.cpp` for reproducible local measurements. Actual results depend on compiler, allocator, storage backend, CPU frequency policy, and network / loopback environment.
-
-Full guide: [Raft](docs/en/protocols/raft.md). Embedding guide for host projects
-with overlapping dependencies: [Third-party Dependency Integration](docs/en/advanced/thirdparty-dependency-integration.md).
-
-### Cross-language HTTP Performance
-
-The reproducible runner in [testing/bench/crosslang](testing/bench/crosslang)
-covers cnetmod and Rust together with Go 1.26 (`net/http`, `fasthttp`,
-`quic-go`) and Java 26 (JDK virtual threads and Jetty). On Arch Linux/WSL2 with
-Go 1.26.5 and OpenJDK 26.0.2, the Go HTTP/1.1, h2c, HTTPS/2, and HTTP/3 smoke
-paths passed; Java virtual-thread HTTP/1.1/TLS and Jetty HTTP/1.1, h2c, and
-HTTPS/2 passed. Jetty 12.1.11 HTTP/3 starts but times out with the local curl
-HTTP/3 client, so it is intentionally excluded from the default measured set
-and has no published throughput claim. See the runner README for commands,
-environment capture, and the experimental diagnosis command.
-
-This is the directly comparable full run: cnetmod, Rust, Statico, Go, and Java
-share the pinned 16-server-CPU / 16-client-CPU layout, `oha 1.15.0`, three runs,
-and the `/hello` response. Red rows are incomplete results and must not be used
-as throughput rankings. In particular, JDK virtual threads reached only 99.34%
-for HTTP/1.1 and 90.29% for HTTPS/1.1; Jetty HTTP/3 starts but times out, so it
-does not appear as a measured HTTP/3 row.
+Pinned 16-server-CPU / 16-client-CPU loopback comparison on Arch Linux/WSL2 (`oha 1.15.0`, 3-run mean, Clang 22.1.8, `io_uring`, `mimalloc`). Raw JSON and environment capture are archived under [`testing/bench/results/crosslang/2026-08-05-arch-go-java26`](testing/bench/results/crosslang/2026-08-05-arch-go-java26).
 
 ![Cross-language HTTP throughput comparison](docs/assets/crosslang-http-throughput-arch-2026-08-05.png)
 
-Raw JSON, the machine environment, and the generated CSV/Markdown summary are
-kept in `testing/bench/results/crosslang/2026-08-05-arch-go-java26`.
+| Protocol | **cnetmod** | Rust Baseline | Go | Java 26 (Jetty) |
+|---|---:|---:|---:|---:|
+| **HTTP/1.1** | **1.501M req/s** (P99 0.68ms) | 1.059M (`Hyper`) / 1.485M (`tokio-uring`) | 1.112M (`fasthttp`) / 510K (`net/http`) | 678K |
+| **HTTPS/1.1** | **1.192M req/s** (P99 0.80ms) | 889K (`Hyper`) | 1.021M (`fasthttp`) / 587K (`net/http`) | 455K |
+| **HTTP/2 (`h2c`)** | **1.354M req/s** (P99 0.39ms) | 1.142M (`monoio-h2`) / 104K (`Hyper`) | 240K (`net/http`) | 558K |
+| **HTTPS/2** | **1.106M req/s** (P99 0.40ms) | 95K (`Hyper`) | 247K (`net/http`) | 379K |
+| **HTTP/3 (QUIC)** | **259K req/s** (P99 1.59ms) | 185K (`Quinn/h3`) | 332 req/s (`quic-go`) | timeout |
 
-Arch Linux under WSL2, Release build, Intel Core i9-14900K, Clang 22.1.8,
-Linux 6.18, io_uring, mimalloc, and local loopback. Server and Rust `oha`
-client are isolated to separate 16-CPU sets. cnetmod enables
-`IORING_SETUP_COOP_TASKRUN`; fixed worker affinity is disabled because it
-reduced throughput in this environment. HTTP/1.1 uses 1,000,000 requests per
-run; HTTP/2 uses 250,000; HTTP/3 uses 10,000. Each value is the mean of three
-runs. The table includes every implementation/protocol endpoint measured in
-this campaign; unavailable endpoints are stated explicitly.
+</details>
 
-The compact tables below are organized by protocol. Latency is shown as
-`P50 / P99` in milliseconds; complete P0/P50/P95/P99/P100 data remains in the
-linked raw JSON and CSV so the README stays readable.
+<details>
+<summary><strong>View Windows IOCP &amp; Protocol Guides</strong></summary>
 
-#### HTTP/1.1
+<br>
 
-| Implementation | Throughput | P50 / P99 ms | Success | vs Rust | Result |
-|---|---:|---:|---:|---:|---|
-| **cnetmod** | **1.501M req/s** | 0.132 / 0.682 | 100.00% | **+41.7%** | passed |
-| Statico/tokio-uring | 1.485M req/s | 0.138 / 0.551 | 100.00% | +40.2% | passed |
-| Statico/monoio | 1.439M req/s | 0.144 / 0.489 | 100.00% | +35.8% | passed |
-| Go fasthttp | 1.112M req/s | 0.167 / 0.853 | 100.00% | +4.9% | passed |
-| Rust Hyper | 1.059M req/s | 0.215 / 0.561 | 100.00% | baseline | passed |
-| Java 26 / Jetty | 678K req/s | 0.157 / 1.489 | 100.00% | -36.0% | passed |
-| Go net/http | 510K req/s | 0.117 / 5.277 | 100.00% | -51.8% | passed |
-| Java 26 / JDK virtual threads | 482K req/s | 0.464 / 2.020 | **99.34%** | — | **partial; not ranked** |
-
-#### HTTPS/1.1
-
-| Implementation | Throughput | P50 / P99 ms | Success | vs Rust | Result |
-|---|---:|---:|---:|---:|---|
-| **cnetmod** | **1.192M req/s** | 0.165 / 0.804 | 100.00% | **+34.0%** | passed |
-| Go fasthttp | 1.021M req/s | 0.185 / 0.838 | 100.00% | +14.8% | passed |
-| Rust Hyper | 889K req/s | 0.246 / 0.640 | 100.00% | baseline | passed |
-| Go net/http | 587K req/s | 0.161 / 3.529 | 100.00% | -33.9% | passed |
-| Java 26 / Jetty | 455K req/s | 0.247 / 2.791 | 100.00% | -48.9% | passed |
-| Java 26 / JDK virtual threads | 56K req/s | 0.364 / 51.770 | **90.29%** | — | **partial; not ranked** |
-
-#### HTTP/2 h2c
-
-| Implementation | Throughput | P50 / P99 ms | Success | vs Rust | Result |
-|---|---:|---:|---:|---:|---|
-| **cnetmod** | **1.354M req/s** | 0.180 / 0.393 | 100.00% | **+18.6%** | passed |
-| Rust monoio-h2 | 1.142M req/s | 0.209 / 0.400 | 100.00% | baseline | passed |
-| Java 26 / Jetty | 558K req/s | 0.318 / 2.889 | 100.00% | -51.2% | passed |
-| Go net/http | 240K req/s | 0.767 / 4.181 | 100.00% | -79.0% | passed |
-| Rust Hyper | 104K req/s | 0.163 / 44.086 | 100.00% | -90.9% | passed |
-
-#### HTTPS/2
-
-| Implementation | Throughput | P50 / P99 ms | Success | vs Rust | Result |
-|---|---:|---:|---:|---:|---|
-| **cnetmod** | **1.106M req/s** | 0.194 / 0.404 | 100.00% | **+1067.5%** | passed |
-| Java 26 / Jetty | 379K req/s | 0.455 / 4.097 | 100.00% | +299.8% | passed |
-| Go net/http | 247K req/s | 0.740 / 3.961 | 100.00% | +160.3% | passed |
-| Rust Hyper | 95K req/s | 0.172 / 44.782 | 100.00% | baseline | passed |
-
-#### HTTP/3
-
-| Implementation | Throughput | P50 / P99 ms | Success | vs Rust | Result |
-|---|---:|---:|---:|---:|---|
-| **cnetmod** | **259K req/s** | 0.359 / 1.589 | 100.00% | **+39.7%** | passed |
-| Rust Quinn/h3 | 185K req/s | 0.601 / 4.012 | 100.00% | baseline | passed |
-| Go quic-go | 332 req/s | 0.905 / 4.147 | 100.00% | -99.8% | passed |
-| Java 26 / Jetty | unavailable | — | 0.00% | — | **request timeout** |
-
-The HTTP/1.1 comparison uses the same 13-byte body and only `Content-Length`
-on both servers. cnetmod's normal `Server`, `Date`, and `Content-Type` behavior
-remains the default; the benchmark explicitly disables server-generated
-headers with `response_header_options` to match Statico. Raw JSON, latency
-percentiles, success rates, tool versions, kernel, CPU allocation, and runtime
-switches are retained under
-[`testing/bench/results/crosslang/2026-08-05-arch-go-java26`](testing/bench/results/crosslang/2026-08-05-arch-go-java26).
-
-### HTTP / gRPC Performance
-Windows Release benchmark on Intel Core i9-14900K, Visual Studio 2026, IOCP, local loopback, multicore mode (`mc:16/16`):
-
-| Benchmark | Command | Throughput |
-|----------|---------|------------|
+| Benchmark (Windows VS 2026 / IOCP, 16 workers) | Command | Throughput |
+|---|---|---:|
 | HTTP/1.1 cleartext | `bench_http.exe 1000 16 multicore` | **338.66K req/s** |
-| HTTP/2 h2c | `bench_http.exe 1000 16 multicore` | **255.04K req/s** |
 | HTTPS/1.1 | `bench_http.exe 1000 16 multicore` | **306.28K req/s** |
-| HTTPS/2 | `bench_http.exe 1000 16 multicore` | **235.49K req/s** |
-| WebSocket echo | `bench_ws.exe 1000 16` | **456.59K msg/s** |
-| WebSocket Secure echo | `bench_ws.exe 1000 16` | **400.70K msg/s** |
-| gRPC unary over HTTP/2 h2c | `bench_grpc.exe 5000 16 multicore` | **220.84K req/s** |
-| HTTP/3 GET `/health` | `h3_benchmark --connections 256 --client-workers 16 --concurrency 2 --requests 1000 --warmup 25 --runs 5` | **77.59K req/s**, P50 6.404 ms, P99 9.276 ms, **100.00%** |
+| HTTP/2 `h2c` / HTTPS/2 | `bench_http.exe 1000 16 multicore` | **255.04K / 235.49K req/s** |
+| WebSocket / WSS echo | `bench_ws.exe 1000 16` | **456.59K / 400.70K msg/s** |
+| gRPC unary (`h2c`) | `bench_grpc.exe 5000 16 multicore` | **220.84K req/s** |
+| HTTP/3 (`256` conns × `2` streams) | `h3_benchmark --connections 256 --client-workers 16 --concurrency 2` | **77.59K req/s** (100% ok) |
+| MQTT QoS0 broker burst | `bench_mqtt.exe 20000 8 clientburst multi` | **128.18K avg / 133.78K peak msg/s** |
 
-The HTTP/1.1 through gRPC rows are three-run means; every HTTP/HTTPS run
-completed 16,000/16,000 requests per protocol, every WS/WSS run completed
-16,000/16,000 echo round-trips per protocol, and every gRPC run completed
-80,000/80,000 unary calls. Per-run figures are retained in
-[`testing/bench/results/windows-http-grpc-2026-08-05.md`](testing/bench/results/windows-http-grpc-2026-08-05.md).
-The HTTP/3 row is the five-run mean of 1,280,000/1,280,000 successful requests
-on the same Windows machine. It uses 256 persistent QUIC connections and two
-concurrent streams per connection; its 6,400 warm-up requests are excluded from
-timing. Connection startup is ramped only before warm-up to avoid an IOCP UDP
-handshake burst; it does not alter the connection count, stream concurrency,
-request count, response, or success criterion used by the `oha` comparison.
-The gRPC correctness suite includes Python `grpcio` cross-process interoperability tests in both directions. Results are local-loopback numbers and vary with CPU power policy, TLS library, worker count, and concurrent system load.
+- Raft guide: [docs/en/protocols/raft.md](docs/en/protocols/raft.md)
+- Third-party dependency embedding guide: [docs/en/advanced/thirdparty-dependency-integration.md](docs/en/advanced/thirdparty-dependency-integration.md)
+- AI coding-agent skill index: [skill/SKILL.md](skill/SKILL.md) · [llms.txt](llms.txt)
 
-### Native-client HTTP/3 Benchmark (Legacy Baseline)
+</details>
 
-The cross-language HTTP/3 result above is the current server-capacity result.
-The older native cnetmod client/server baseline below is retained only for
-historical reproducibility and must not be used as the current throughput
-figure.
-
-Arch Linux under WSL2, Release build, Intel Core i9-14900K, Clang 22.1.8,
-io_uring and local loopback. The server uses 16 I/O workers; the client uses
-16 I/O workers and 256 persistent QUIC connections with two concurrent request
-streams per connection. Each of five runs measures 256,000 requests after
-6,400 aggregate warm-up requests (25 per connection):
-
-| Benchmark | Command | Result |
-|-----------|---------|--------|
-| HTTP/3 GET `/health` | `h3_benchmark --connections 256 --client-workers 16 --concurrency 2 --requests 1000 --warmup 25 --runs 5` | avg ~123.22K req/s (117.96K–131.19K), avg P50 3.259 ms, avg P99 7.216 ms |
-
-All five measured runs completed with `256000/256000` successful requests and
-zero failures. This is aggregate multicore capacity measured through the public
-cnetmod HTTP/3 client/server API, including UDP, QUIC, TLS 1.3, QPACK and HTTP/3;
-it is not a frame-codec microbenchmark. A separate one-connection, one-worker
-diagnostic averages about 21.77K req/s and must not be compared with multicore
-server-capacity results. The three-byte response makes QPS and latency the
-relevant values; payload bandwidth is intentionally not presented as a network-
-throughput claim. The benchmark records its complete configuration, CPU time,
-RSS, latency distribution and failures in JSON. See
-[HTTP/3 benchmark](testing/bench/README.md) for reproduction steps.
-
-### MQTT Performance
-Windows Release benchmark on Intel Core i9-14900K, Visual Studio 2026, IOCP, local loopback, 4 broker workers, 8 publishers, QoS 0, `write_batch=16`:
-
-| Benchmark | Command | Result |
-|----------|---------|--------|
-| MQTT QoS0 broker/client burst | `bench_mqtt.exe 20000 8 clientburst multi` | avg ~128.18K msg/s, peak ~133.78K msg/s |
-
-Five consecutive runs completed with `160000 ok, 0 failed` each. Broker metrics reached `routed=160000` and `delivered=160000` on every run.
+---
 
 ## Quick Start
 
