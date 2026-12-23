@@ -1,66 +1,169 @@
 # cnetmod
 
-面向生产场景的 C++23 异步网络基础设施，基于原生协程与平台原生 I/O 后端构建。
+**cnetmod** 是一个面向生产环境的高性能跨平台 **C++23 模块（Modules）** 异步网络引擎与全栈协议库，基于 C++ 原生无栈协程与各平台原生异步 I/O 后端（`io_uring`、`IOCP`、`kqueue`、`epoll`）构建。
 
-> 在 AI 编程时代，架构的成熟度已抹平开发难度的差异，性能与效率才是唯一的决胜标尺。
+面向同时追求极致吞吐与现代 C++ 开发体验的服务端场景，**cnetmod** 在同一套 Shared-Nothing 协程运行时之上，原生统一了 **HTTP/1.1、HTTP/2、HTTP/3 (QUIC)、WebSocket、gRPC**，以及 **PostgreSQL、MySQL、Redis、MongoDB、ClickHouse、Kafka、MQTT、AMQP、Raft** 等全栈异步协议。
 
 [![Linux Build](https://github.com/banderzhm/cnetmod/actions/workflows/linux-clang.yml/badge.svg)](https://github.com/banderzhm/cnetmod/actions/workflows/linux-clang.yml)
 [![macOS Build](https://github.com/banderzhm/cnetmod/actions/workflows/macos-clang.yml/badge.svg)](https://github.com/banderzhm/cnetmod/actions/workflows/macos-clang.yml)
 [![Windows Build](https://github.com/banderzhm/cnetmod/actions/workflows/windows-msvc.yml/badge.svg)](https://github.com/banderzhm/cnetmod/actions/workflows/windows-msvc.yml)
+[![Develop Completeness](https://github.com/banderzhm/cnetmod/actions/workflows/develop.yml/badge.svg)](https://github.com/banderzhm/cnetmod/actions/workflows/develop.yml)
 
-[English](README.md) | 简体中文
+[English](README.md) | 简体中文 | [llms.txt](llms.txt)
 
-## 平台支持
+---
 
-| 平台 | I/O 引擎 | 编译器 | 状态 |
-|----------|-----------|----------|--------|
-| Windows | IOCP | 最新 Visual Studio 2026 (MSVC) | ✅ |
-| Linux | io_uring + epoll | clang-21 + libc++ | ✅ |
-| macOS | kqueue | clang-21 + libc++ | ✅ |
+## 核心优势
+
+- **原生 C++23 模块与协程**：从零基于 `import cnetmod.*;` 与 C++23 无栈协程设计，告别传统头文件宏泥潭与回调嵌套，提供清晰的结构化并发模型。
+- **Shared-Nothing 多核架构**：每个工作线程绑定独立 CPU 核心并运行各自的原生事件循环（`io_uring` / `IOCP` / `kqueue` / `epoll`），在热路径上彻底消除跨线程锁竞争。
+- **统一运行时，全栈协议内置**：一套依赖即可覆盖 Web 服务、API 网关、RPC 后端、物联网 Broker 与分布式服务，无需拼装多套互不兼容的网络库。
+- **开箱即用的生产级交付**：持续通过 Linux、Windows、macOS 三平台 Debug 与 Release CI 验证，提供版本化预编译 SDK（支持 CMake `find_package` 按组件引入）以及面向 AI 编码助手的 [`skill/`](skill/) 规范文档。
+
+---
+
+## 权威基准测试
+
+数据来自第三方独立 128 线程裸金属基准测试平台 [HttpArena](https://http-arena.com/compare/cpp/)（AMD Ryzen Threadripper PRO 3995WX）：
+
+| 测试维度 | 排名表现 | 实测吞吐 |
+|---|---|---|
+| **C++ HTTP 引擎组** | **C++ 引擎第 1** | C++ HTTP Engines 赛道榜首 |
+| **gRPC Unary TLS** | **全站总榜第 1** | **735 万 req/s** |
+| **HTTP/2（`h2c`）** | **第一梯队** | **1,404 万 req/s** |
+| **HTTP/3（QUIC）** | **全原生 H3** | **717 万 req/s** |
+| **WebSocket 流水线** | **第一梯队** | **6,290 万 msg/s** |
+| **HTTP/1.1（`baseline-4096`）** | **第一梯队** | **394 万+ req/s** |
+
+---
+
+## 协议生态矩阵
+
+| 领域 | 支持协议与版本 | 核心生产能力 |
+|---|---|---|
+| **Web 与 RPC** | `HTTP/1.1` · `HTTP/2` · `HTTP/3 (QUIC)` · `WebTransport` · `WebSocket` · `gRPC` | TLS 1.3（OpenSSL / BoringSSL）、类型注入提取器、路由与中间件、静态文件服务、Gzip / Brotli |
+| **数据库与 ORM** | `PostgreSQL` · `MySQL` · `Redis` · `MongoDB` · `ClickHouse` | 强类型实体 ORM、MyBatis 风格 XML Mapper、分库分表、XA 事务、RESP3 与集群 |
+| **消息与流处理** | `Kafka` · `MQTT v3.1.1 / v5.0` · `AMQP 0-9-1` · `AMQP 1.0` | Broker 与客户端、消费者组、事务消息、兼容 RabbitMQ 与 ActiveMQ Artemis |
+| **分布式共识** | `Raft` | 选主、日志复制、快照压缩、成员变更（Joint Consensus）、TLS / mTLS 传输 |
+| **物联网、代理与 AI** | `Modbus (TCP/UDP/RTU)` · `CoAP / CoAPS` · `SOCKS5` · `OpenAI` · `串口` | RFC 7252 Observe/分块传输、DTLS、代理鉴权（GSSAPI）、异步流式对话 |
+
+---
+
+## 平台与工具链支持
+
+三大主流平台均持续覆盖 Debug 与 Release 构建测试，并同步发布预编译 SDK（[分发与集成指南](skill/infra/distribution.md)）：
+
+| 平台 | 原生异步 I/O 引擎 | 工具链 | 支持状态 |
+|---|---|---|---|
+| **Linux** | `io_uring` / `epoll` | Clang 22 / 23 + `libc++` | 完整支持并持续验证 |
+| **Windows** | `IOCP`（可选 `RIO`） | Visual Studio 2026 (MSVC) | 完整支持并持续验证 |
+| **macOS** | `kqueue` | Clang 22 + `libc++` | 完整支持并持续验证 |
+
+---
+
+## 快速预览
+
+### 编译期类型注入 Handler：HTTP + Redis + MySQL XML + 异步后台任务
+
+零样板代码、零运行时反射——路径参数、查询参数、服务依赖注入与带异常隔离的后台协程调度器，全部由 C++23 编译器从 Handler 形参签名自动提取：
+
+```cpp
+import std;
+import cnetmod.coro;
+import cnetmod.protocol.http.extractors;
+
+namespace cn = cnetmod;
+using namespace cnetmod::http;
+
+// POST /posts/:id/like —— 先秒回 202，重活交由后台协程异步处理
+app.post("/posts/:id/like", [](
+    path<std::int64_t>     id,
+    state<post_repository> posts,
+    state<redis_board>     board,
+    background             bg
+) -> cn::task<json_response> {
+    co_await posts->increment_like(*id);                         // MySQL XML Mapper 持久化
+    auto score = co_await board->zincrby("leaderboard", 1, *id); // Redis ZSET 实时加分
+
+    bg.dispatch([posts, post_id = *id]() -> cn::task<void> {     // 后台异步发事件，异常自动隔离
+        co_await posts->publish_like_event(post_id);
+    });
+
+    co_return json_response::accepted(
+        std::format(R"({{"post_id":{},"likes":{}}})", *id, score));
+});
+
+// GET /leaderboard?top=10 —— 可选查询参数 + Redis Top-N + MySQL XML 批量回表
+app.get("/leaderboard", [](
+    query<std::optional<int>, "top"> top,
+    state<post_repository>           posts,
+    state<redis_board>               board
+) -> cn::task<json_response> {
+    auto ids  = co_await board->top_ids("leaderboard", top->value_or(10));
+    auto rows = co_await posts->find_by_ids(ids);                // XML <foreach> 批量回表
+    co_return json_response::ok(serialize_leaderboard(rows));
+});
+```
+
+### 强类型实体 ORM、动态 XML 与声明式分库分表
+
+同一套异步运行时原生内置编译期类型校验实体 ORM、MyBatis 风格 XML Mapper，以及通过 `application.yml` 声明、业务零侵入的分库分表：
+
+```cpp
+struct post_record {
+    std::int64_t id{}, tenant_id{}, likes{}, version{};
+    std::string  title;
+    std::optional<cnetmod::orm::calendar_datetime> deleted_at;
+};
+
+CNETMOD_MODEL(post_record, "posts",
+    CNETMOD_FIELD(id,         "id",         bigint,   PK | AUTO_INC),
+    CNETMOD_FIELD(tenant_id,  "tenant_id",  bigint,   TENANT_ID),
+    CNETMOD_FIELD(title,      "title",      varchar),
+    CNETMOD_FIELD(likes,      "likes",      bigint),
+    CNETMOD_FIELD(version,    "version",    bigint,   VERSION),
+    CNETMOD_FIELD(deleted_at, "deleted_at", datetime, NULLABLE | LOGIC_DELETE))
+
+// 成员指针编译期类型检查 + 异步分页
+cnetmod::orm::query_wrapper<post_record> q;
+q.ge(&post_record::likes, std::int64_t{100}).order_by_desc(&post_record::likes);
+auto page = co_await posts->page(q, /*page_no=*/1, /*page_size=*/20);
+```
+
+```xml
+<!-- mapper/PostMapper.xml -->
+<mapper namespace="PostMapper">
+  <update id="incrementLike">
+    UPDATE posts SET likes = likes + 1 WHERE id = #{post_id}
+  </update>
+  <select id="findByIds">
+    SELECT id, title, likes FROM posts WHERE id IN
+    <foreach collection="ids" item="id" open="(" close=")" separator=",">#{id}</foreach>
+  </select>
+</mapper>
+```
+
+```yaml
+# application.yml —— 业务代码零侵入的透明分库分表
+orm:
+  sharding:
+    enabled: true
+    topologies:
+      orders:
+        logical_table: orders
+        table_count: 64
+        databases: [orders-0, orders-1]
+        scatter_gather: false
+        distributed_transactions: true
+```
+
+---
+
+## 详细基准与工程证据
 
 ### AI 开发技能
 
-[`skill/`](skill/) 目录包含 AI 辅助开发所需的项目专属指导。AI 代理应先阅读 [`skill/SKILL.md`](skill/SKILL.md)，再根据需要查阅 `skill/core`、`skill/coro`、`skill/database`、`skill/http`、`skill/infra`、`skill/protocols` 和 `skill/security` 下的专题说明。
-
-### 工程化证据
-
-- **架构**：采用 C++23 模块接口，通过 CMake 选择平台特定实现；IOCP、io_uring、epoll 和 kqueue 后端共享协程接口。
-- **验证**：GitHub Actions 覆盖 Linux、macOS 和 Windows 构建配置；仓库包含单元测试、协议互操作测试、基准测试、混沌测试及重启恢复测试路径。
-- **可复现性**：性能章节明确记录硬件、编译器、后端、负载和并发参数，并提供本地基准测试目标供验证。
-- **运行特性**：协议客户端和 broker 在适用场景中提供重连、重试、流控、持久化、TLS/mTLS 和恢复机制；异步 API 使用结构化结果和错误码。
-
-## 功能特性
-
-### 核心运行时
-- **协程引擎**: `task<T>`、`spawn()` 即发即弃、对称传输实现尾调用优化
-- **I/O 上下文**: 平台原生事件循环（IOCP / io_uring / epoll / kqueue）+ 线程安全的 `post()`
-- **多核支持**: `server_context` 包含专用接受线程 + N 个工作 `io_context` 线程 + stdexec 线程池
-- **stdexec 集成**: `schedule()` sender、`async_scope`、`blocking_invoke()` 用于卸载阻塞调用
-
-### 网络功能
-- **TCP**: 异步 accept / connect / read / write，带 RAII socket 封装
-- **UDP**: 异步 sendto / recvfrom
-- **TLS/SSL**: 基于 OpenSSL 的 `ssl_context` / `ssl_stream`，支持异步握手、SNI、客户端证书
-- **异步 DNS**: `async_resolve()` — 通过 stdexec 线程池 + `getaddrinfo` 实现非阻塞 DNS
-- **串口**: 跨平台异步串口 I/O
-
-### 协议支持
-- **HTTP/1.1 & HTTP/2**: 完整服务器，包含路由器、中间件管道、分块传输、多部分上传；HTTP/2 通过 TLS + ALPN 协商，支持多路复用流
-- **HTTP/3 / QUIC**: 完整客户端与服务器，支持 TLS 1.3、ALPN、QPACK 动态表、多路复用流、连接迁移、多路径与路径 MTU 探测
-- **WebSocket**: 服务端从 HTTP 升级、帧编解码、ping/pong、per-message deflate
-- **SOCKS5**: 代理协议客户端和服务端 — CONNECT、BIND、UDP ASSOCIATE 命令；认证方法（无认证、用户名/密码、RFC 1961 GSSAPI provider 回调）；支持 IPv4、IPv6 和域名
-- **MQTT v3.1.1 / v5.0**: 完整 broker + 异步客户端 — QoS 0/1/2、保留消息、遗嘱、会话恢复、共享订阅、主题别名、自动重连；同步客户端封装
-- **Kafka**: 异步生产者与消费组 — 元数据发现、API 版本协商、record batch、gzip/LZ4 压缩、幂等与事务生产、cooperative-sticky rebalance、手动提交 offset、SASL/TLS、重试与重连
-- **AMQP 0-9-1**: RabbitMQ 兼容异步客户端 — channel、持久化 exchange/queue/binding、publisher confirm、QoS/prefetch、ACK/NACK、事务、心跳、自动重连与拓扑恢复、SASL/TLS
-- **AMQP 1.0**: Artemis 兼容异步客户端 — SASL/TLS 连接、session、sender/receiver link、credit 流控、unsettled delivery outcome、显式 settlement、事务、重连与 link 恢复
-- **MySQL**: 异步客户端，支持预处理语句、连接池、管道、事务管理、ORM（CRUD / 迁移 / 查询构建器 / MyBatis-Plus 风格 XML 映射器 / BaseMapper / 分页 / 软删除 / 乐观锁 / 多租户 / 缓存）
-- **PostgreSQL**：异步 TLS 客户端，支持 SCRAM-SHA-256/MD5、预处理查询、请求取消，并可无缝复用现有 MySQL ORM 的模型、查询和会话 API
-- **MongoDB**：异步 BSON/OP_MSG 客户端，支持 TLS、SCRAM-SHA-256、能力协商、严格协议边界与请求关联校验
-- **Redis**: 异步客户端，支持 RESP 协议、连接池
-- **Raft**: 复制状态机工具集，支持 leader 选举、日志复制、ReadIndex、leader lease / check-quorum、joint consensus 成员变更、snapshot install / compaction、LevelDB 持久化、TCP transport、TLS / mTLS 认证、传输指标、chaos / 重启恢复测试，以及分布式存储示例
-- **Modbus**: 完整协议实现 — TCP/UDP/RTU（串口）客户端和服务端、所有标准功能码、连接池、CRC-16 校验、帧时序控制、数据存储（基于互斥锁和无锁通道）
-- **CoAP**: 面向受限设备的 CoAP 协议栈 — RFC 7252 消息/选项编解码、confirmable 请求重传、Observe 订阅/通知、token/message-id 匹配、资源路由、Block1/Block2 辅助函数、CoAPS/DTLS context 支持
-- **OpenAI**: 异步 API 客户端（聊天补全等）
+[`skill/`](skill/) 目录包含 AI 辅助开发所需的项目专属指导。建议从 [`skill/SKILL.md`](skill/SKILL.md) 或 [`llms.txt`](llms.txt) 开始阅读。
 
 ### Raft 性能
 Intel Core i9-14900K 上的 Release benchmark 结果：
@@ -195,14 +298,14 @@ Windows Release benchmark，硬件为 Intel Core i9-14900K，Visual Studio 2026�
 
 **Windows**: 最新 Visual Studio 2026，并启用 C++23 模块。
 
-**Linux**: clang-21 + libc++ + liburing-dev。
+**Linux**: Clang 22 / 23 + `libc++` + `liburing-dev`。
 ```bash
 wget https://apt.llvm.org/llvm.sh && chmod +x llvm.sh
-sudo ./llvm.sh 21 all
-sudo apt install libc++-21-dev libc++abi-21-dev liburing-dev
+sudo ./llvm.sh 22 all
+sudo apt install libc++-22-dev libc++abi-22-dev liburing-dev
 ```
 
-**macOS**: Homebrew LLVM 21+（系统 clang 不支持 C++23 模块）。
+**macOS**: Homebrew LLVM 22+（系统 clang 不支持 C++23 模块）。
 ```bash
 brew install llvm ninja cmake
 export PATH="/opt/homebrew/opt/llvm/bin:$PATH"  # Apple Silicon
@@ -329,8 +432,8 @@ conan create . --build=missing -pr:h vs2026 -pr:b vs2026
 ```bash
 # Linux/macOS with clang
 cmake -B build \
-  -DLIBCXX_MODULE_DIRS=/usr/lib/llvm-21/share/libc++/v1 \
-  -DLIBCXX_INCLUDE_DIRS=/usr/lib/llvm-21/include/c++/v1
+  -DLIBCXX_MODULE_DIRS=/usr/lib/llvm-22/share/libc++/v1 \
+  -DLIBCXX_INCLUDE_DIRS=/usr/lib/llvm-22/include/c++/v1
 ```
 
 ## 架构
@@ -345,6 +448,8 @@ cnetmod.executor      — async_op、server_context、scheduler、stdexec 桥接
 cnetmod.protocol.tcp  — TCP acceptor/connector
 cnetmod.protocol.udp  — UDP 异步 I/O
 cnetmod.protocol.http — HTTP/1.1 + HTTP/2 + HTTP/3 客户端/服务器、路由器、中间件、QPACK
+cnetmod.protocol.http.extractors — C++23 编译期类型注入提取器（path、query、header、state、background）
+cnetmod.protocol.http.static_files — 每工作线程无锁静态文件服务（支持预压缩与热校验）
 cnetmod.protocol.quic — QUIC 传输、TLS 1.3、连接迁移、多路径与拥塞控制
 cnetmod.protocol.websocket — WebSocket 服务器
 cnetmod.protocol.socks5 — SOCKS5 代理客户端 + 服务端

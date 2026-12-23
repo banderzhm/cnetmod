@@ -58,6 +58,7 @@
 | 我想… | 看这个文件 |
 |-------|-----------|
 | HTTP 服务器（路由、SSE、Swagger） | [http-server.md](http/http-server.md) |
+| HTTP 编译期类型注入提取器（`path`/`query`/`state`/`background`） | [http-extractors.md](http/http-extractors.md) |
 | HTTP 客户端（请求、响应、流式） | [http-client.md](http/http-client.md) |
 | HTTP 中间件（认证、限流、CORS 等 17 个） | [http-middleware.md](http/http-middleware.md) |
 | HTTP/3 / QUIC（H3、QPACK、ALPN） | [http3-quic.md](http/http3-quic.md) |

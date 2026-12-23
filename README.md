@@ -1,76 +1,169 @@
 # cnetmod
 
-Production-oriented C++23 asynchronous networking infrastructure built on native coroutines and platform-native I/O backends.
+**cnetmod** is a high-performance, cross-platform **C++23 Modules** asynchronous networking engine and full-stack protocol library, built on native stackless coroutines and platform-native I/O backends (`io_uring`, `IOCP`, `kqueue`, `epoll`).
 
-> In the age of AI-assisted programming, architectural maturity has leveled the differences in development difficulty; performance and efficiency are the only decisive benchmarks.
+Designed for production services that demand both extreme throughput and modern C++ ergonomics, **cnetmod** unifies **HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSocket, and gRPC** alongside native async drivers for **PostgreSQL, MySQL, Redis, MongoDB, ClickHouse, Kafka, MQTT, AMQP, and Raft** on a single shared-nothing runtime.
 
 [![Linux Build](https://github.com/banderzhm/cnetmod/actions/workflows/linux-clang.yml/badge.svg)](https://github.com/banderzhm/cnetmod/actions/workflows/linux-clang.yml)
 [![macOS Build](https://github.com/banderzhm/cnetmod/actions/workflows/macos-clang.yml/badge.svg)](https://github.com/banderzhm/cnetmod/actions/workflows/macos-clang.yml)
 [![Windows Build](https://github.com/banderzhm/cnetmod/actions/workflows/windows-msvc.yml/badge.svg)](https://github.com/banderzhm/cnetmod/actions/workflows/windows-msvc.yml)
+[![Develop Completeness](https://github.com/banderzhm/cnetmod/actions/workflows/develop.yml/badge.svg)](https://github.com/banderzhm/cnetmod/actions/workflows/develop.yml)
 
-English | [简体中文](README_zh.md)
+English | [简体中文](README_zh.md) | [llms.txt](llms.txt)
 
-## Platform Support
+---
 
-| Platform | I/O Engine | Compiler | Status |
-|----------|-----------|----------|--------|
-| Windows | IOCP | Latest Visual Studio 2026 (MSVC) | ✅ |
-| Linux | io_uring + epoll | clang-21 + libc++ | ✅ |
-| macOS | kqueue | clang-21 + libc++ | ✅ |
+## Why cnetmod
+
+- **Native C++23 Modules & Coroutines**: Built from the ground up with `import cnetmod.*;` and C++23 stackless coroutines—no legacy macro boilerplate, no callback pyramids, and clean structured concurrency.
+- **Shared-Nothing Multi-Core Architecture**: Each worker runs an independent event loop bound to its CPU core over native `io_uring`, `IOCP`, `kqueue`, or `epoll`, eliminating cross-thread lock contention on the hot path.
+- **One Runtime, Full Protocol Stack**: Build web services, API gateways, RPC backends, IoT brokers, and distributed services with one cohesive dependency instead of stitching together incompatible networking libraries.
+- **Production-Ready Distribution**: Continuously verified in Debug and Release across Linux, Windows, and macOS, with versioned prebuilt SDKs (`find_package` + CMake components) and AI coding-agent documentation under [`skill/`](skill/).
+
+---
+
+## Benchmarks
+
+Verified on [HttpArena](https://http-arena.com/compare/cpp/) (independent 128-thread bare-metal benchmark suite, AMD Ryzen Threadripper PRO 3995WX):
+
+| Benchmark | Standing | Throughput |
+|---|---|---|
+| **C++ HTTP Engines** | **#1 C++ Engine** | Top-ranked in the C++ HTTP Engines league |
+| **gRPC Unary TLS** | **#1 Overall** | **7.35M req/s** |
+| **HTTP/2 (`h2c`)** | **Top Tier** | **14.0M req/s** |
+| **HTTP/3 (QUIC)** | **Full Native H3** | **7.17M req/s** |
+| **WebSocket Pipeline** | **Top Tier** | **62.9M msg/s** |
+| **HTTP/1.1 (`baseline-4096`)** | **Top Tier** | **3.94M+ req/s** |
+
+---
+
+## Protocol Suite
+
+| Domain | Protocols | Production Capabilities |
+|---|---|---|
+| **Web & RPC** | `HTTP/1.1` · `HTTP/2` · `HTTP/3 (QUIC)` · `WebTransport` · `WebSocket` · `gRPC` | TLS 1.3 (OpenSSL / BoringSSL), typed extractors, router & middleware, static files, Gzip / Brotli |
+| **Databases & ORM** | `PostgreSQL` · `MySQL` · `Redis` · `MongoDB` · `ClickHouse` | Type-safe Entity ORM, MyBatis-style XML mappers, sharding, XA, RESP3 & Cluster |
+| **Messaging & Streaming** | `Kafka` · `MQTT v3.1.1 / v5.0` · `AMQP 0-9-1` · `AMQP 1.0` | Broker & client, consumer groups, transactions, RabbitMQ & Artemis compatible |
+| **Distributed Systems** | `Raft` | Leader election, log replication, snapshots, joint consensus, TLS / mTLS transport |
+| **IoT, Proxy & AI** | `Modbus (TCP/UDP/RTU)` · `CoAP / CoAPS` · `SOCKS5` · `OpenAI` · `Serial` | RFC 7252 Observe/Blockwise, DTLS, proxy auth (GSSAPI), async streaming API |
+
+---
+
+## Supported Platforms & Toolchains
+
+Every platform is continuously built and tested in both Debug and Release configurations, with prebuilt SDK packages available on GitHub Releases ([distribution guide](skill/infra/distribution.md)):
+
+| Platform | Native I/O Backend | Toolchain | Status |
+|---|---|---|---|
+| **Linux** | `io_uring` / `epoll` | Clang 22 / 23 + `libc++` | Supported & Verified |
+| **Windows** | `IOCP` (optional `RIO`) | Visual Studio 2026 (MSVC) | Supported & Verified |
+| **macOS** | `kqueue` | Clang 22 + `libc++` | Supported & Verified |
+
+---
+
+## Quick Taste
+
+### Compile-Time Typed Handlers: HTTP + Redis + MySQL XML + Background Jobs
+
+Zero boilerplate, zero runtime reflection—path parameters, query options, injected services, and exception-isolated background coroutines are extracted directly from the C++23 handler signature:
+
+```cpp
+import std;
+import cnetmod.coro;
+import cnetmod.protocol.http.extractors;
+
+namespace cn = cnetmod;
+using namespace cnetmod::http;
+
+// POST /posts/:id/like — reply 202 immediately, offload async events in background
+app.post("/posts/:id/like", [](
+    path<std::int64_t>     id,
+    state<post_repository> posts,
+    state<redis_board>     board,
+    background             bg
+) -> cn::task<json_response> {
+    co_await posts->increment_like(*id);                         // MySQL XML mapper
+    auto score = co_await board->zincrby("leaderboard", 1, *id); // Redis ZSET
+
+    bg.dispatch([posts, post_id = *id]() -> cn::task<void> {     // Fire-and-forget, exception-isolated
+        co_await posts->publish_like_event(post_id);
+    });
+
+    co_return json_response::accepted(
+        std::format(R"({{"post_id":{},"likes":{}}})", *id, score));
+});
+
+// GET /leaderboard?top=10 — typed optional query + Redis top-N + MySQL batch hydration
+app.get("/leaderboard", [](
+    query<std::optional<int>, "top"> top,
+    state<post_repository>           posts,
+    state<redis_board>               board
+) -> cn::task<json_response> {
+    auto ids  = co_await board->top_ids("leaderboard", top->value_or(10));
+    auto rows = co_await posts->find_by_ids(ids);                // XML <foreach> batch query
+    co_return json_response::ok(serialize_leaderboard(rows));
+});
+```
+
+### Entity ORM, Dynamic XML & Declarative Sharding
+
+Pair the same async runtime with compile-time checked entity queries, MyBatis-style XML mappers, and zero-code-change sharding in `application.yml`:
+
+```cpp
+struct post_record {
+    std::int64_t id{}, tenant_id{}, likes{}, version{};
+    std::string  title;
+    std::optional<cnetmod::orm::calendar_datetime> deleted_at;
+};
+
+CNETMOD_MODEL(post_record, "posts",
+    CNETMOD_FIELD(id,         "id",         bigint,   PK | AUTO_INC),
+    CNETMOD_FIELD(tenant_id,  "tenant_id",  bigint,   TENANT_ID),
+    CNETMOD_FIELD(title,      "title",      varchar),
+    CNETMOD_FIELD(likes,      "likes",      bigint),
+    CNETMOD_FIELD(version,    "version",    bigint,   VERSION),
+    CNETMOD_FIELD(deleted_at, "deleted_at", datetime, NULLABLE | LOGIC_DELETE))
+
+// Compile-time type-checked query + pagination
+cnetmod::orm::query_wrapper<post_record> q;
+q.ge(&post_record::likes, std::int64_t{100}).order_by_desc(&post_record::likes);
+auto page = co_await posts->page(q, /*page_no=*/1, /*page_size=*/20);
+```
+
+```xml
+<!-- mapper/PostMapper.xml -->
+<mapper namespace="PostMapper">
+  <update id="incrementLike">
+    UPDATE posts SET likes = likes + 1 WHERE id = #{post_id}
+  </update>
+  <select id="findByIds">
+    SELECT id, title, likes FROM posts WHERE id IN
+    <foreach collection="ids" item="id" open="(" close=")" separator=",">#{id}</foreach>
+  </select>
+</mapper>
+```
+
+```yaml
+# application.yml — transparent database & table sharding
+orm:
+  sharding:
+    enabled: true
+    topologies:
+      orders:
+        logical_table: orders
+        table_count: 64
+        databases: [orders-0, orders-1]
+        scatter_gather: false
+        distributed_transactions: true
+```
+
+---
+
+## Detailed Benchmarks & Evidence
 
 ### AI Development Skills
 
-The [`skill/`](skill/) directory contains the project-specific instructions for AI-assisted development. AI agents should read [`skill/SKILL.md`](skill/SKILL.md) first, then consult the topic-specific guidance under `skill/core`, `skill/coro`, `skill/database`, `skill/http`, `skill/infra`, `skill/protocols`, and `skill/security` as needed.
-
-### Prebuilt SDK releases
-
-Versioned releases publish exact-target SDK archives for Windows, Linux, and
-macOS. Each archive contains installable CMake package metadata, module
-interfaces, libraries, a machine-readable ABI manifest, checksums, an SPDX
-SBOM, and build provenance. See
-[`skill/infra/distribution.md`](skill/infra/distribution.md) for target naming,
-download verification, branch policy, and `find_package(... COMPONENTS ...)`
-usage.
-
-### Engineering Evidence
-
-- **Architecture**: C++23 module interfaces with platform-specific implementations selected by CMake; native IOCP, io_uring, epoll, and kqueue backends share the same coroutine-facing APIs.
-- **Verification**: GitHub Actions builds target Linux, macOS, and Windows configurations. The repository includes unit, protocol interoperability, benchmark, chaos, and restart-recovery test paths.
-- **Reproducibility**: Performance sections identify hardware, compiler, backend, workload, and concurrency parameters, and point to local benchmark targets for verification.
-- **Operational behavior**: Protocol clients and brokers include reconnect, retry, flow-control, persistence, TLS/mTLS, and recovery mechanisms where applicable; asynchronous APIs use structured results and error codes.
-
-## Features
-
-### Core Runtime
-- **Coroutine engine**: `task<T>`, `spawn()` fire-and-forget, symmetric transfer for tail-call optimization
-- **I/O context**: Platform-native event loop (IOCP / io_uring / epoll / kqueue) with thread-safe `post()`
-- **Multi-core**: `server_context` with a dedicated accept thread, N worker `io_context` threads, and a cnetmod-owned CPU pool
-- **Coroutine scheduling**: `io_scheduler`, `task_group`, and `blocking_invoke()` keep scheduling and structured concurrency in cnetmod APIs
-
-### Networking
-- **TCP**: Async accept / connect / read / write with RAII socket wrappers
-- **UDP**: Async sendto / recvfrom
-- **TLS/SSL**: OpenSSL-backed `ssl_context` / `ssl_stream` with async handshake, SNI, client certificate support
-- **Async DNS**: `async_resolve()` — structured offload of `getaddrinfo` to the internal CPU pool, resumed on the caller's `io_context`
-- **Serial port**: Cross-platform async serial I/O
-
-### Protocols
-- **HTTP/1.1 & HTTP/2**: Full server with router, middleware pipeline, chunked transfer, multipart upload; HTTP/2 via TLS + ALPN negotiation with multiplexed streams
-- **HTTP/3 / QUIC**: Full client and server with TLS 1.3, ALPN, dynamic-table QPACK, multiplexed streams, connection migration, multipath, and path-MTU discovery
-- **WebSocket**: Server-side upgrade from HTTP, frame codec, ping/pong, per-message deflate
-- **SOCKS5**: Proxy protocol client and server — CONNECT, BIND, UDP ASSOCIATE commands; authentication methods (no auth, username/password, RFC 1961 GSSAPI provider callbacks); IPv4, IPv6, and domain name support
-- **MQTT v3.1.1 / v5.0**: Full broker + async client — QoS 0/1/2, retained messages, will, session resume, shared subscriptions, topic alias, auto-reconnect; sync client wrapper
-- **Kafka**: Async producer and consumer groups — metadata discovery, API-version negotiation, record batches, gzip/LZ4 compression, idempotent and transactional production, cooperative-sticky rebalancing, manual offset commits, SASL/TLS, retry and reconnect handling
-- **AMQP 0-9-1**: RabbitMQ-compatible async client — channels, durable exchanges/queues/bindings, publisher confirms, QoS/prefetch, ACK/NACK, transactions, heartbeats, automatic reconnection and topology recovery, SASL/TLS
-- **AMQP 1.0**: Artemis-compatible async client — SASL/TLS connections, sessions, sender/receiver links, credit-based flow control, unsettled delivery outcomes, explicit settlement, transactions, reconnect and link recovery
-- **MySQL**: Async client with prepared statements, connection pool, pipeline, transaction management, and ORM (CRUD / migration / query builder / MyBatis-Plus style XML mappers / BaseMapper / pagination / soft delete / optimistic lock / multi-tenant / cache / opt-in database-table sharding / explicit scatter-gather / XA two-phase commit)
-- **PostgreSQL**: Async TLS client with SCRAM-SHA-256/MD5 authentication, prepared queries, cancellation, and seamless reuse of the MySQL ORM model/query/session API
-- **MongoDB**: Async BSON/OP_MSG client with TLS, SCRAM-SHA-256, capability negotiation, strict protocol limits, and correlated command execution
-- **Redis**: Async client with RESP protocol, connection pool
-- **Raft**: Replicated state machine toolkit with leader election, log replication, ReadIndex, leader lease / check-quorum, joint consensus membership changes, snapshot install / compaction, LevelDB-backed persistence, TCP transport, TLS / mTLS authentication, transport metrics, chaos / restart tests, and distributed storage examples
-- **Modbus**: Complete protocol implementation — TCP/UDP/RTU (serial) client and server, all standard function codes, connection pool, CRC-16 validation, frame timing control, data stores (mutex-based and lock-free channel-based)
-- **CoAP**: CoAP for constrained devices — RFC 7252 message/option codec, confirmable request retransmission, Observe subscriptions/notifications, token/message-id matching, resource router, Block1/Block2 helpers, CoAPS/DTLS context support
-- **OpenAI**: Async API client (chat completions, etc.)
+The [`skill/`](skill/) directory contains project-specific guidance for AI coding assistants. Start with [`skill/SKILL.md`](skill/SKILL.md) or [`llms.txt`](llms.txt).
 
 ### Raft Performance
 Release benchmark on Intel Core i9-14900K:
@@ -254,14 +347,14 @@ Five consecutive runs completed with `160000 ok, 0 failed` each. Broker metrics 
 
 **Windows**: Latest Visual Studio 2026 with C++23 modules enabled.
 
-**Linux**: clang-21 with libc++ and liburing-dev installed.
+**Linux**: Clang 22 / 23 with `libc++` and `liburing-dev` installed.
 ```bash
 wget https://apt.llvm.org/llvm.sh && chmod +x llvm.sh
-sudo ./llvm.sh 21 all
-sudo apt install libc++-21-dev libc++abi-21-dev liburing-dev
+sudo ./llvm.sh 22 all
+sudo apt install libc++-22-dev libc++abi-22-dev liburing-dev
 ```
 
-**macOS**: Homebrew LLVM 21+ (system clang does not support C++23 modules).
+**macOS**: Homebrew LLVM 22+ (system clang does not support C++23 modules).
 ```bash
 brew install llvm ninja cmake
 export PATH="/opt/homebrew/opt/llvm/bin:$PATH"  # Apple Silicon
@@ -396,8 +489,8 @@ The build system auto-detects standard library module paths for MSVC and libc++.
 ```bash
 # Linux/macOS with clang
 cmake -B build \
-  -DLIBCXX_MODULE_DIRS=/usr/lib/llvm-21/share/libc++/v1 \
-  -DLIBCXX_INCLUDE_DIRS=/usr/lib/llvm-21/include/c++/v1
+  -DLIBCXX_MODULE_DIRS=/usr/lib/llvm-22/share/libc++/v1 \
+  -DLIBCXX_INCLUDE_DIRS=/usr/lib/llvm-22/include/c++/v1
 ```
 
 ## Architecture
@@ -412,6 +505,8 @@ cnetmod.executor      — async_op, server_context, coroutine scheduler, CPU-poo
 cnetmod.protocol.tcp  — TCP acceptor/connector
 cnetmod.protocol.udp  — UDP async I/O
 cnetmod.protocol.http — HTTP/1.1 + HTTP/2 + HTTP/3 client/server, router, middleware, and QPACK
+cnetmod.protocol.http.extractors — C++23 compile-time typed extractors (path, query, header, state, background)
+cnetmod.protocol.http.static_files — Lock-free per-worker static file server with precompression
 cnetmod.protocol.quic — QUIC transport, TLS 1.3, connection migration, multipath, and congestion control
 cnetmod.protocol.websocket — WebSocket server
 cnetmod.protocol.socks5 — SOCKS5 proxy client + server
