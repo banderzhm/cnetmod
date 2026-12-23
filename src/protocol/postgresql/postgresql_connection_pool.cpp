@@ -63,6 +63,31 @@ connection_pool::connection_pool(io_context& context, connection_pool_options op
     options_.minimum_connections = std::min(options_.minimum_connections, options_.maximum_connections);
 }
 
+auto connection_pool::pop_idle_slot_locked() noexcept -> std::optional<std::size_t>
+{
+    while (!idle_slots_.empty())
+    {
+        const auto index = idle_slots_.top();
+        idle_slots_.pop();
+        if (index < slots_.size() && slots_[index].connection &&
+            !slots_[index].in_use && !slots_[index].discard)
+            return index;
+    }
+    return std::nullopt;
+}
+
+void connection_pool::push_idle_slot_locked(std::size_t index) noexcept
+{
+    try
+    {
+        idle_slots_.push(index);
+    }
+    catch (...)
+    {
+        // Fallback linear scan still finds the idle slot if vector growth ever fails.
+    }
+}
+
 auto connection_pool::warm_up() -> task<result_set>
 {
     while (size() < options_.minimum_connections)
@@ -77,8 +102,10 @@ auto connection_pool::warm_up() -> task<result_set>
         closing = closing_;
         if (!closing)
         {
+            const auto index = slots_.size();
             slots_.emplace_back();
             slots_.back().connection = std::move(connection);
+            push_idle_slot_locked(index);
             refresh_snapshots_locked();
         }
         if (closing)
@@ -177,6 +204,13 @@ auto connection_pool::acquire() -> task<std::expected<pooled_connection, std::er
     {
         async_lock_guard guard{state_mutex_, std::adopt_lock};
         if (!closing_ && waiters_.empty())
+        {
+            if (const auto index = pop_idle_slot_locked())
+            {
+                slots_[*index].in_use = true;
+                refresh_slot_snapshot_locked(*index);
+                co_return pooled_connection(this, *index, slots_[*index].connection.get());
+            }
             for (std::size_t index = 0; index < slots_.size(); ++index)
                 if (slots_[index].connection && !slots_[index].in_use && !slots_[index].discard)
                 {
@@ -184,6 +218,7 @@ auto connection_pool::acquire() -> task<std::expected<pooled_connection, std::er
                     refresh_slot_snapshot_locked(index);
                     co_return pooled_connection(this, index, slots_[index].connection.get());
                 }
+        }
     }
     cancel_token cancellation;
     auto result = co_await with_timeout(context_, options_.acquire_timeout,
@@ -201,6 +236,12 @@ auto connection_pool::acquire(cancel_token& cancellation)
     async_lock_guard guard{state_mutex_, std::adopt_lock};
     if (closing_ || cancellation.is_cancelled())
         co_return std::unexpected(make_error_code(std::errc::operation_canceled));
+    if (const auto index = pop_idle_slot_locked())
+    {
+        slots_[*index].in_use = true;
+        refresh_slot_snapshot_locked(*index);
+        co_return pooled_connection(this, *index, slots_[*index].connection.get());
+    }
     for (std::size_t i = 0; i < slots_.size(); ++i)
         if (!slots_[i].in_use && !slots_[i].discard)
         {
@@ -450,6 +491,7 @@ void connection_pool::release_locked(std::size_t slot_index, bool discard) noexc
         post_waiter(*pending);
     }
     slots_[slot_index].in_use = false;
+    push_idle_slot_locked(slot_index);
     refresh_slot_snapshot_locked(slot_index);
 }
 

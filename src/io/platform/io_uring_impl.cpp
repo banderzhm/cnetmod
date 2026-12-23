@@ -445,8 +445,7 @@ auto io_uring_context::run_one_impl(bool blocking) -> std::size_t
     ensure_ring();
     if (cancel_head_)
         drain_cancellations();
-    if (pending_sqes_ > 0)
-        (void)submit_pending();
+    const bool had_wake_read = wake_read_pending_;
     if (!wake_read_pending_)
         submit_wake_read();
     const bool fatal_submission_error = submission_error_ &&
@@ -463,31 +462,55 @@ auto io_uring_context::run_one_impl(bool blocking) -> std::size_t
             submission_error_.message(), submission_error_.value()};
     // Blocking here after an unsuccessful submission could strand the only
     // operation capable of cancelling a blocked send. Keep retrying on ticks.
-    if (blocking && !owner_wake_pending_ && !fatal_submission_error && !cancel_head_ &&
-        pending_sqes_ == 0)
+    if (blocking && had_wake_read && !deferred_completion_head_ &&
+        !owner_wake_pending_ && !fatal_submission_error && !cancel_head_)
     {
-        ::io_uring_cqe* cqe = nullptr;
-        if (::io_uring_wait_cqe(&ring_, &cqe) < 0)
-            return 0;
-    }
-    else if (!blocking && !fatal_submission_error && defer_taskrun_enabled_)
-    {
-        // DEFER_TASKRUN rings do not necessarily publish completions until an
-        // io_uring_enter call gives the owner thread a chance to run deferred
-        // kernel work. Merely peeking the CQ can therefore spin forever after
-        // an earlier submission (connect, cancellation, exporter delivery,
-        // and similar state machines all rely on repeated poll()).
-        auto enter_flags = static_cast<unsigned>(IORING_ENTER_GETEVENTS);
-        auto enter_fd = ring_.ring_fd;
-#ifdef IORING_ENTER_REGISTERED_RING
-        if (ring_fd_registered_)
+        if (::io_uring_cq_ready(&ring_) > 0U)
         {
-            enter_fd = ring_.enter_ring_fd;
-            enter_flags |= IORING_ENTER_REGISTERED_RING;
+            if (pending_sqes_ > 0)
+                (void)submit_pending();
         }
+        else
+        {
+            // Merge pending SQE submission and CQE waiting into a single
+            // io_uring_enter syscall to halve kernel transitions on hot loops.
+            const int ret = ::io_uring_submit_and_wait(&ring_, 1U);
+            pending_sqes_ = (ring_.flags & IORING_SETUP_SQPOLL)
+                ? ring_.sq.sqe_tail - ring_.sq.sqe_head
+                : ::io_uring_sq_ready(&ring_);
+            if (ret < 0)
+            {
+                const int err = -ret;
+                if (err != EINTR && err != EAGAIN && err != EBUSY)
+                    submission_error_ = std::error_code(err, std::generic_category());
+                return 0;
+            }
+            submission_error_.clear();
+        }
+    }
+    else
+    {
+        if (pending_sqes_ > 0)
+            (void)submit_pending();
+        if (!blocking && !fatal_submission_error && defer_taskrun_enabled_)
+        {
+            // DEFER_TASKRUN rings do not necessarily publish completions until an
+            // io_uring_enter call gives the owner thread a chance to run deferred
+            // kernel work. Merely peeking the CQ can therefore spin forever after
+            // an earlier submission (connect, cancellation, exporter delivery,
+            // and similar state machines all rely on repeated poll()).
+            auto enter_flags = static_cast<unsigned>(IORING_ENTER_GETEVENTS);
+            auto enter_fd = ring_.ring_fd;
+#ifdef IORING_ENTER_REGISTERED_RING
+            if (ring_fd_registered_)
+            {
+                enter_fd = ring_.enter_ring_fd;
+                enter_flags |= IORING_ENTER_REGISTERED_RING;
+            }
 #endif
-        (void)::syscall(SYS_io_uring_enter, enter_fd, 0U, 0U,
-            enter_flags, nullptr, 0U);
+            (void)::syscall(SYS_io_uring_enter, enter_fd, 0U, 0U,
+                enter_flags, nullptr, 0U);
+        }
     }
     std::size_t handled = 0;
     unsigned reaped = 0;

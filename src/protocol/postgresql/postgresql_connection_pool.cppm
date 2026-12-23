@@ -120,6 +120,7 @@ private:
     async_mutex state_mutex_;
     async_mutex close_mutex_;
     std::deque<slot> slots_;
+    std::priority_queue<std::size_t, std::vector<std::size_t>, std::greater<>> idle_slots_;
     std::deque<waiter*> waiters_;
     bool closing_{};
     std::size_t active_waiters_{};
@@ -131,6 +132,8 @@ private:
     std::atomic<std::size_t> waiter_snapshot_{};
     void refresh_snapshots_locked() noexcept;
     void refresh_slot_snapshot_locked(std::size_t) noexcept;
+    [[nodiscard]] auto pop_idle_slot_locked() noexcept -> std::optional<std::size_t>;
+    void push_idle_slot_locked(std::size_t) noexcept;
     template <bool Cancellable>
     auto close_impl(cancel_token* cancellation)
         -> task<std::conditional_t<Cancellable, std::expected<void, std::error_code>, void>>;

@@ -2006,6 +2006,20 @@ auto server::handle_h1_clear(socket& client, io_context& io,
                     // Send chunked response
                     co_await send_chunked_response(io, client, resp, cancellation);
                 }
+                else if (pending_responses.empty() && !parser.has_buffered_data() &&
+                    resp.body().size() >= 4096U)
+                {
+                    resp.append_serialized_headers_to(pending_responses);
+                    const auto body = resp.body();
+                    const std::array<const_buffer, 2> parts{{
+                        const_buffer{pending_responses.data(), pending_responses.size()},
+                        const_buffer{body.data(), body.size()},
+                    }};
+                    auto written = co_await async_write_gather_all(io, client, parts);
+                    pending_responses.clear();
+                    if (!written)
+                        co_return;
+                }
                 else
                 {
                     // Keep complete pipelined responses in connection-owned
