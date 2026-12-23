@@ -48,31 +48,58 @@ namespace {
         }
     };
 
+    struct v3_catalog_snapshot
+    {
+        std::uint64_t generation{1U};
+        std::unordered_map<std::string, std::shared_ptr<const cached_static_file>, sv_hash, sv_equal> entries;
+    };
+
+    struct worker_v3_pin
+    {
+        std::shared_ptr<const v3_catalog_snapshot> current;
+        std::uint64_t local_gen{0};
+        std::uint32_t revalidate_tick{0};
+    };
+
     inline std::atomic<std::uint64_t> g_next_static_state_id{1U};
+
+    auto steady_now_ns() noexcept -> std::int64_t
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
 
     struct static_file_state
     {
         explicit static_file_state(static_file_options value)
             : id(g_next_static_state_id.fetch_add(1U, std::memory_order_relaxed)),
-              options(std::move(value)) {}
+              options(std::move(value)),
+              published(std::make_shared<v3_catalog_snapshot>()) {}
 
         std::uint64_t id;
         static_file_options options;
+        alignas(64) std::atomic<std::uint64_t> generation{1U};
+        alignas(64) std::atomic<std::int64_t> next_revalidate_ns{0};
+        mutable std::mutex mutex;
+        std::shared_ptr<const v3_catalog_snapshot> published;
+
+        auto snapshot() const -> std::pair<std::shared_ptr<const v3_catalog_snapshot>, std::uint64_t>
+        {
+            std::lock_guard lock{mutex};
+            return {published, published->generation};
+        }
     };
 
-    using worker_entry_map =
-        std::unordered_map<std::string, cached_static_file, sv_hash, sv_equal>;
-
-    auto worker_cache_for(std::uint64_t id) -> worker_entry_map&
+    auto worker_pin_for(std::uint64_t id) -> worker_v3_pin&
     {
-        thread_local std::unordered_map<std::uint64_t, worker_entry_map> caches;
+        thread_local std::unordered_map<std::uint64_t, worker_v3_pin> pins;
         thread_local std::uint64_t last_id = 0;
-        thread_local worker_entry_map* last_map = nullptr;
-        if (last_map != nullptr && last_id == id)
-            return *last_map;
-        auto& entry = caches[id];
+        thread_local worker_v3_pin* last_pin = nullptr;
+        if (last_pin != nullptr && last_id == id)
+            return *last_pin;
+        auto& entry = pins[id];
         last_id = id;
-        last_map = &entry;
+        last_pin = &entry;
         return entry;
     }
 
@@ -288,19 +315,87 @@ auto serve_dir(static_file_options options) -> static_file_handler
         key_buf.push_back('\n');
         key_buf.append(requested_encoding);
 
-        auto& local_entries = worker_cache_for(shared->id);
-        const auto now = std::chrono::steady_clock::now();
-        auto cached_it = local_entries.find(std::string_view{key_buf});
-        if (cached_it != local_entries.end() &&
-            now - cached_it->second.validated_at < shared->options.revalidate_interval)
+        auto& pin = worker_pin_for(shared->id);
+        const auto latest_gen = shared->generation.load(std::memory_order_acquire);
+        if (!pin.current || pin.local_gen != latest_gen)
         {
-            auto populated = populate_response(cached_it->second, request.method, response);
+            auto [snap, gen] = shared->snapshot();
+            pin.current = std::move(snap);
+            pin.local_gen = gen;
+        }
+
+        // Single-flight periodic revalidation throttled to 1 check / 64 reqs per worker.
+        const bool should_check =
+            shared->options.revalidate_interval < std::chrono::milliseconds{10} ||
+            (++pin.revalidate_tick & 63U) == 0U;
+        if (should_check)
+        {
+            const auto interval_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                shared->options.revalidate_interval).count();
+            const auto now_ns = steady_now_ns();
+            auto expected = shared->next_revalidate_ns.load(std::memory_order_relaxed);
+            if (now_ns >= expected &&
+                shared->next_revalidate_ns.compare_exchange_strong(
+                    expected, now_ns + interval_ns, std::memory_order_relaxed))
+            {
+                std::lock_guard lock{shared->mutex};
+                bool any_stale = false;
+                for (const auto& [k, entry] : shared->published->entries)
+                {
+                    std::error_code ec;
+                    const auto sz = std::filesystem::file_size(entry->selected_path, ec);
+                    const auto mt = ec ? std::filesystem::file_time_type{}
+                                       : std::filesystem::last_write_time(entry->selected_path, ec);
+                    if (ec || sz != entry->size || mt != entry->modified_at)
+                    {
+                        any_stale = true;
+                        break;
+                    }
+                }
+                if (any_stale)
+                {
+                    auto next = std::make_shared<v3_catalog_snapshot>();
+                    next->generation = shared->published->generation + 1U;
+                    for (const auto& [k, entry] : shared->published->entries)
+                    {
+                        std::error_code ec;
+                        const auto sz = std::filesystem::file_size(entry->selected_path, ec);
+                        const auto mt = ec ? std::filesystem::file_time_type{}
+                                           : std::filesystem::last_write_time(entry->selected_path, ec);
+                        if (!ec && sz == entry->size && mt == entry->modified_at)
+                            next->entries.emplace(k, entry);
+                    }
+                    shared->published = std::move(next);
+                    shared->generation.store(shared->published->generation, std::memory_order_release);
+                    pin.current = shared->published;
+                    pin.local_gen = shared->published->generation;
+                }
+            }
+        }
+
+        if (auto cached_it = pin.current->entries.find(std::string_view{key_buf});
+            cached_it != pin.current->entries.end())
+        {
+            auto populated = populate_response(*cached_it->second, request.method, response);
             if (!populated)
                 return std::unexpected(populated.error());
             return true;
         }
-        const cached_static_file* cached =
-            cached_it != local_entries.end() ? &cached_it->second : nullptr;
+
+        // Single-flight cold miss load into the shared 1x immutable catalog.
+        std::lock_guard lock{shared->mutex};
+        if (auto it = shared->published->entries.find(std::string_view{key_buf});
+            it != shared->published->entries.end())
+        {
+            pin.current = shared->published;
+            pin.local_gen = shared->published->generation;
+            auto populated = populate_response(*it->second, request.method, response);
+            if (!populated)
+                return std::unexpected(populated.error());
+            return true;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const cached_static_file* cached = nullptr;
 
         const std::filesystem::path relative{relative_sv};
         std::error_code path_error;
@@ -398,9 +493,16 @@ auto serve_dir(static_file_options options) -> static_file_handler
                         std::move(*encoded));
             }
         }
-        auto [inserted_it, _] = local_entries.insert_or_assign(
-            std::string{key_buf}, std::move(refreshed));
-        auto populated = populate_response(inserted_it->second, request.method, response);
+        auto entry_ptr = std::make_shared<cached_static_file>(std::move(refreshed));
+        auto next = std::make_shared<v3_catalog_snapshot>();
+        next->generation = shared->published->generation + 1U;
+        next->entries = shared->published->entries;
+        next->entries.insert_or_assign(std::string{key_buf}, entry_ptr);
+        shared->published = std::move(next);
+        shared->generation.store(shared->published->generation, std::memory_order_release);
+        pin.current = shared->published;
+        pin.local_gen = shared->published->generation;
+        auto populated = populate_response(*entry_ptr, request.method, response);
         if (!populated)
             return std::unexpected(populated.error());
         return true;

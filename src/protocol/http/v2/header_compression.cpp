@@ -443,8 +443,12 @@ auto header_compression::encode(std::span<const header_field> fields,
         // With no dynamic-table capacity the block must not ask the peer to
         // insert either: a shared, connection-independent block cannot shift
         // another encoder's indices. Emit literal-without-indexing instead.
+        // Never index high-cardinality fields like content-length: inserting
+        // every unique length allocates, mutates the dynamic table, and evicts
+        // stable fields (content-type, server, date) that should stay 1-byte hits.
         const auto indexed = dynamic_table_limit_ != 0U &&
-            !field.sensitive && field.name != "authorization" &&
+            !field.sensitive && field.name != "content-length" &&
+            field.name != "authorization" &&
             field.name != "cookie" && field.name != "set-cookie";
         const auto name = find(field.name, {}, false);
         encode_integer(output, name, indexed ? 6 : 4,

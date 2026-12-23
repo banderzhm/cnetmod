@@ -2056,7 +2056,7 @@ private:
                                                           : std::size_t{8U};
 #else
             constexpr bool cooperative_receive_fallback = false;
-            constexpr auto receive_batch_size = std::size_t{16U};
+            constexpr auto receive_batch_size = std::size_t{64U};
 #endif
             auto received = co_await async_recvfrom_batch(context_,
                 socket_.native_socket(), receive_batch_size,
@@ -2096,7 +2096,9 @@ private:
             // after a saturated batch: a short batch will suspend naturally
             // on the next receive, while unconditionally posting here adds a
             // full reactor turn to every low-latency request/response.
-            if (logical_datagrams >= receive_batch_size && receive_batch_size > 1U)
+            if ((received->size() >= receive_batch_size ||
+                    logical_datagrams >= receive_batch_size * 2U) &&
+                receive_batch_size > 1U)
                 co_await post_awaitable{context_};
         }
     }
