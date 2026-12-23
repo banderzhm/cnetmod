@@ -77,6 +77,11 @@ macro(cnetmod_configure_boringssl_submodule)
             # options for all subsequent project targets. On Unix, BoringSSL
             # must inherit the selected libc++ include/runtime flags so that
             # its static archives use the same C++ ABI as cnetmod.
+            # Skip BoringSSL's internal tests, fuzzers, and Google Benchmark
+            # subproject during cnetmod configuration to cut configure time and
+            # avoid emitting hundreds of unused targets.
+            set(_cnetmod_saved_build_testing "${BUILD_TESTING}")
+            set(BUILD_TESTING OFF)
             if(MSVC)
                 get_directory_property(_cnetmod_saved_compile_options COMPILE_OPTIONS)
                 set_property(DIRECTORY PROPERTY COMPILE_OPTIONS "")
@@ -84,6 +89,11 @@ macro(cnetmod_configure_boringssl_submodule)
                 set_property(DIRECTORY PROPERTY COMPILE_OPTIONS "${_cnetmod_saved_compile_options}")
             else()
                 add_subdirectory("${CNETMOD_BORINGSSL_DIR}" third_party/boringssl/build EXCLUDE_FROM_ALL)
+            endif()
+            if(DEFINED _cnetmod_saved_build_testing AND NOT _cnetmod_saved_build_testing STREQUAL "")
+                set(BUILD_TESTING "${_cnetmod_saved_build_testing}")
+            else()
+                unset(BUILD_TESTING)
             endif()
 
             # cnetmod enables broad warnings globally.  BoringSSL deliberately
