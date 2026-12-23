@@ -15,6 +15,9 @@
   - **#1 C++ HTTP Engine** (C++ HTTP Engines league)
   - **#1 Overall** on `unary-grpc-tls-256` (**7.35M req/s**)
   - **14.0M req/s** on HTTP/2 (`baseline-h2c`), **7.17M req/s** on native HTTP/3 (QUIC), **62.9M msg/s** on WebSocket pipeline, **3.94M+ req/s** on HTTP/1.1 (`baseline-4096`).
+- **Dual-Platform Workstation Benchmarks** (Intel Core i9-14900K, 0 errors):
+  - **Linux (`io_uring`, Clang 23.1.7, `mimalloc`)**: **3.14M req/s** HTTP/1.1, **1.36M req/s (16.98 GB/s)** 12KB static files, **402K req/s** Gzip JSON, **719K / 644K req/s** HTTP/2 `h2c` / HTTPS/2 (**3.86x / 3.71x** vs Go `net/http`), **5.50M ops/s** Raft single-node.
+  - **Windows (`IOCP`, VS 2026 MSVC 19.51, `mimalloc`)**: **580.9K avg / 627.7K peak msg/s** WebSocket echo, **276.8K req/s** HTTP/1.1, **245.3K req/s** HTTP/2 `h2c`, **190.6K avg / 205.3K peak msg/s** MQTT QoS0 broker burst.
 
 ## Full-Stack Protocol & Framework Matrix
 

@@ -28,7 +28,7 @@
 构建网络应用程序：
 
 - **[TCP/UDP](protocols/tcp-udp.md)** - 底层套接字编程
-- **[HTTP 服务器](protocols/http.md)** - 构建 REST API 和 Web 服务
+- **[HTTP 服务器与类型提取器](protocols/http.md)** - REST API、C++23 编译期提取器（`path`/`query`/`state`/`background`）、中间件、HTTP/2 与 HTTP/3
 - **[WebSocket](protocols/websocket.md)** - 实时双向通信
 - **[MQTT](protocols/mqtt.md)** - IoT 消息传递（broker + client）
 - **[Kafka 与 AMQP](protocols/messaging.md)** - Kafka、AMQP 0-9-1 和 AMQP 1.0 高并发消息服务

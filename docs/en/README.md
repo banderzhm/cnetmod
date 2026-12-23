@@ -28,7 +28,7 @@ Master the fundamentals:
 Build networked applications:
 
 - **[TCP/UDP](protocols/tcp-udp.md)** - Low-level socket programming
-- **[HTTP Server](protocols/http.md)** - Build REST APIs and web services
+- **[HTTP Server & Typed Extractors](protocols/http.md)** - REST APIs, C++23 compile-time extractors (`path`/`query`/`state`/`background`), middleware, HTTP/2 & HTTP/3
 - **[WebSocket](protocols/websocket.md)** - Real-time bidirectional communication
 - **[MQTT](protocols/mqtt.md)** - IoT messaging (broker + client)
 - **[Kafka and AMQP](protocols/messaging.md)** - High-concurrency Kafka, AMQP 0-9-1, and AMQP 1.0 services

@@ -39,18 +39,20 @@
 | **WebSocket 流水线** | **第一梯队** | **6,290 万 msg/s** |
 | **HTTP/1.1（`baseline-4096`）** | **第一梯队** | **394 万+ req/s** |
 
-### 2. 本机工作站实测（Intel Core i9-14900K）
+### 2. 本机双平台实测（Intel Core i9-14900K）
 
-在 **Intel Core i9-14900K** 上的可复现本机实测（Linux WSL2 使用 **Clang 23.1.7 + `io_uring` + `mimalloc`**，Windows 使用 **VS 2026 MSVC + `IOCP`**，全量 0 错误）：
+在 **Intel Core i9-14900K** 上分别完成 **Linux（`io_uring` + Clang 23.1.7 + `mimalloc`）** 与 **Windows（`IOCP` + VS 2026 MSVC 19.51 + `mimalloc`）** 双平台可复现压测（全量 0 错误）：
 
-| 测试场景 | 运行配置 | 实测表现 |
+| 平台 | 测试场景 | 实测表现 |
 |---|---|---|
-| **HTTP/1.1 核心引擎（`p=1`）** | Linux（`io_uring`、Clang 23.1.7、8+8 锁核） | **314 万 req/s** |
-| **静态文件服务（`12KB`）** | Linux（`io_uring`、无锁 per-worker 缓存、8+8 核） | **136 万 req/s**（**16.98 GB/s**） |
-| **动态 JSON + Gzip（`libdeflate`）** | Linux（`io_uring`、8+8 锁核） | **40.2 万 req/s** |
-| **HTTP/2（`h2c` / HTTPS/2）** | Linux（`oha 1.16`、8+8 核、3 轮均值） | **71.9 万 / 64.4 万 req/s**（P99 **0.65 / 0.67 ms**，为同机 Go `net/http` 的 **3.86× / 3.71×**） |
-| **Raft 分布式共识** | Release，单节点与 5 节点集群 | 单节点 **517 万 – 550 万 ops/s** · 5 节点多数派 **80 万 – 83 万 ops/s** |
-| **Windows 原生 IOCP 全协议栈** | Windows（VS 2026 MSVC 19.51、`mimalloc`、16 workers） | WS **58.1 万均值 / 62.8 万峰值 msg/s** · H1 **27.7 万 req/s** · H2 `h2c` **24.5 万 req/s** · MQTT **19.1 万均值 / 20.5 万峰值 msg/s**（0 错误） |
+| **Linux（`io_uring`，Clang 23.1.7）** | HTTP/1.1 核心引擎（`p=1`，8+8 锁核） | **314 万 req/s** |
+| **Linux（`io_uring`，Clang 23.1.7）** | 静态文件服务（`12KB`，无锁缓存） | **136 万 req/s**（**16.98 GB/s**） |
+| **Linux（`io_uring`，Clang 23.1.7）** | 动态 JSON + Gzip（`libdeflate`） | **40.2 万 req/s** |
+| **Linux（`io_uring`，Clang 23.1.7）** | HTTP/2 `h2c` / HTTPS/2（`oha 1.16`，8+8 核） | **71.9 万 / 64.4 万 req/s**（P99 **0.65 / 0.67 ms**，为同机 Go `net/http` 的 **3.86× / 3.71×**） |
+| **Linux（`io_uring`，Release）** | Raft 分布式共识（单节点 / 5 节点） | **517 万 – 550 万 ops/s** · **80 万 – 83 万 ops/s** |
+| **Windows（`IOCP`，VS 2026 MSVC）** | WebSocket 回显（`16` workers，3 轮均值/峰值） | **58.1 万均值 / 62.8 万峰值 msg/s** |
+| **Windows（`IOCP`，VS 2026 MSVC）** | HTTP/1.1 / HTTP/2 `h2c`（`16` workers） | **27.7 万均值（29.7 万峰值）** · **24.5 万均值（25.6 万峰值）req/s** |
+| **Windows（`IOCP`，VS 2026 MSVC）** | MQTT QoS0 Broker 突发（`pub:8`，零丢包） | **19.1 万均值 / 20.5 万峰值 msg/s** |
 
 ---
 

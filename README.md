@@ -39,18 +39,20 @@ Verified on the independent 128-thread bare-metal benchmark suite (**AMD Ryzen T
 | **WebSocket Pipeline** | **Top Tier** | **62.9M msg/s** |
 | **HTTP/1.1 (`baseline-4096`)** | **Top Tier** | **3.94M+ req/s** |
 
-### 2. Local Workstation Benchmarks (Intel Core i9-14900K)
+### 2. Local Dual-Platform Benchmarks (Intel Core i9-14900K)
 
-Reproducible local measurements on **Intel Core i9-14900K** (Linux WSL2 with **Clang 23.1.7 + `io_uring` + `mimalloc`** and Windows with **VS 2026 MSVC + `IOCP`**, 0 errors):
+Reproducible local measurements on **Intel Core i9-14900K** across both **Linux (`io_uring` + Clang 23.1.7 + `mimalloc`)** and **Windows (`IOCP` + VS 2026 MSVC 19.51 + `mimalloc`)**, all with 0 errors:
 
-| Workload | Setup | Measured Result |
+| Platform | Workload | Measured Result |
 |---|---|---|
-| **HTTP/1.1 Engine (`p=1`)** | Linux (`io_uring`, Clang 23.1.7, 8+8 locked cores) | **3.14M req/s** |
-| **Static File Serving (`12KB`)** | Linux (`io_uring`, lock-free per-worker cache, 8+8 cores) | **1.36M req/s** (**16.98 GB/s**) |
-| **Dynamic JSON + Gzip (`libdeflate`)** | Linux (`io_uring`, 8+8 locked cores) | **402K req/s** |
-| **HTTP/2 (`h2c` / HTTPS/2)** | Linux (`oha 1.16`, 8+8 cores, 3-run mean) | **719K / 644K req/s** (P99 **0.65 / 0.67 ms**, **3.86× / 3.71×** vs Go `net/http`) |
-| **Raft Consensus** | Release, single-node & 5-node cluster | **5.17M – 5.50M ops/s** single-node · **0.80M – 0.83M ops/s** 5-node majority |
-| **Windows Native IOCP Stack** | Windows (VS 2026 MSVC 19.51, `mimalloc`, 16 workers) | **580.9K avg / 627.7K peak msg/s** WS · **276.8K req/s** H1 · **245.3K req/s** H2 `h2c` · **190.6K avg / 205.3K peak msg/s** MQTT (0 errors) |
+| **Linux (`io_uring`, Clang 23.1.7)** | HTTP/1.1 Engine (`p=1`, 8+8 locked cores) | **3.14M req/s** |
+| **Linux (`io_uring`, Clang 23.1.7)** | Static File Serving (`12KB`, lock-free cache) | **1.36M req/s** (**16.98 GB/s**) |
+| **Linux (`io_uring`, Clang 23.1.7)** | Dynamic JSON + Gzip (`libdeflate`) | **402K req/s** |
+| **Linux (`io_uring`, Clang 23.1.7)** | HTTP/2 `h2c` / HTTPS/2 (`oha 1.16`, 8+8 cores) | **719K / 644K req/s** (P99 **0.65 / 0.67 ms**, **3.86× / 3.71×** vs Go `net/http`) |
+| **Linux (`io_uring`, Release)** | Raft Consensus (single-node / 5-node) | **5.17M – 5.50M ops/s** · **0.80M – 0.83M ops/s** |
+| **Windows (`IOCP`, VS 2026 MSVC)** | WebSocket Echo (`16` workers, 3-run mean/peak) | **580.9K avg / 627.7K peak msg/s** |
+| **Windows (`IOCP`, VS 2026 MSVC)** | HTTP/1.1 / HTTP/2 `h2c` (`16` workers) | **276.8K avg (297.5K peak)** · **245.3K avg (255.5K peak) req/s** |
+| **Windows (`IOCP`, VS 2026 MSVC)** | MQTT QoS0 Broker Burst (`pub:8`, 0 dropped) | **190.6K avg / 205.3K peak msg/s** |
 
 ---
 
