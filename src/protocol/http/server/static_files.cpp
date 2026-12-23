@@ -3,6 +3,7 @@ module;
 #include <cnetmod/config.hpp>
 #ifdef __linux__
     #include <sys/stat.h>
+    #include <time.h>
 #endif
 #ifdef CNETMOD_HAS_LIBDEFLATE
     #include <libdeflate.h>
@@ -75,7 +76,7 @@ namespace {
         std::shared_ptr<const static_catalog> current;
         std::uint64_t local_gen{0};
         std::uint32_t in_flight_borrowed{0};
-        std::uint32_t revalidate_tick{0};
+        std::int64_t next_check_ns{0};
         std::vector<std::shared_ptr<const static_catalog>> retired;
 
         void sync_to(const std::shared_ptr<const static_catalog>& latest, std::uint64_t gen)
@@ -128,6 +129,12 @@ namespace {
 
     auto steady_now_ns() noexcept -> std::int64_t
     {
+#if defined(__linux__) && defined(CLOCK_MONOTONIC_COARSE)
+        struct timespec ts{};
+        if (::clock_gettime(CLOCK_MONOTONIC_COARSE, &ts) == 0)
+            return static_cast<std::int64_t>(ts.tv_sec) * 1'000'000'000LL +
+                static_cast<std::int64_t>(ts.tv_nsec);
+#endif
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
     }
@@ -464,11 +471,11 @@ struct shared_catalog_store
         return {published, published->generation};
     }
 
-    void maybe_revalidate_all(const static_file_cache_options& options)
+    void maybe_revalidate_all(const static_file_cache_options& options,
+        std::int64_t now_ns)
     {
         const auto interval_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             options.revalidate_interval).count();
-        const auto now_ns = steady_now_ns();
         auto expected = next_revalidate_ns.load(std::memory_order_relaxed);
         if (now_ns < expected)
             return;
@@ -615,10 +622,13 @@ void static_file_server::serve(request_context& request) const
     }
 
     auto& pin = worker_pin_for(id_);
-    if (options_.revalidate_interval < std::chrono::milliseconds{10} ||
-        (++pin.revalidate_tick & 63U) == 0U)
+    const auto interval_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        options_.revalidate_interval).count();
+    const auto now_ns = steady_now_ns();
+    if (now_ns >= pin.next_check_ns)
     {
-        store.maybe_revalidate_all(options_);
+        pin.next_check_ns = now_ns + interval_ns;
+        store.maybe_revalidate_all(options_, now_ns);
     }
 
     const auto latest_gen = store.generation.load(std::memory_order_acquire);

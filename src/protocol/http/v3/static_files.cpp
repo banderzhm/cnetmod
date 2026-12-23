@@ -1,6 +1,9 @@
 module;
 
 #include <cnetmod/config.hpp>
+#ifdef __linux__
+    #include <time.h>
+#endif
 
 module cnetmod.protocol.http.v3.static_files;
 
@@ -58,13 +61,19 @@ namespace {
     {
         std::shared_ptr<const v3_catalog_snapshot> current;
         std::uint64_t local_gen{0};
-        std::uint32_t revalidate_tick{0};
+        std::int64_t next_check_ns{0};
     };
 
     inline std::atomic<std::uint64_t> g_next_static_state_id{1U};
 
     auto steady_now_ns() noexcept -> std::int64_t
     {
+#if defined(__linux__) && defined(CLOCK_MONOTONIC_COARSE)
+        struct timespec ts{};
+        if (::clock_gettime(CLOCK_MONOTONIC_COARSE, &ts) == 0)
+            return static_cast<std::int64_t>(ts.tv_sec) * 1'000'000'000LL +
+                static_cast<std::int64_t>(ts.tv_nsec);
+#endif
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
     }
@@ -324,15 +333,13 @@ auto serve_dir(static_file_options options) -> static_file_handler
             pin.local_gen = gen;
         }
 
-        // Single-flight periodic revalidation throttled to 1 check / 64 reqs per worker.
-        const bool should_check =
-            shared->options.revalidate_interval < std::chrono::milliseconds{10} ||
-            (++pin.revalidate_tick & 63U) == 0U;
-        if (should_check)
+        // Single-flight periodic revalidation using coarse monotonic clock (~4ns vDSO).
+        const auto interval_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            shared->options.revalidate_interval).count();
+        const auto now_ns = steady_now_ns();
+        if (now_ns >= pin.next_check_ns)
         {
-            const auto interval_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                shared->options.revalidate_interval).count();
-            const auto now_ns = steady_now_ns();
+            pin.next_check_ns = now_ns + interval_ns;
             auto expected = shared->next_revalidate_ns.load(std::memory_order_relaxed);
             if (now_ns >= expected &&
                 shared->next_revalidate_ns.compare_exchange_strong(

@@ -144,4 +144,40 @@ TEST(static_file_server_hot_reload_preserves_in_flight_leases)
     std::filesystem::remove_all(dir);
 }
 
+TEST(static_file_server_single_request_revalidates_after_interval)
+{
+    const auto dir = make_temp_dir("single_req_reload");
+    const std::string v1(2048, 'X');
+    const std::string v2(3072, 'Y');
+    write_text_file(dir / "hero.webp", v1);
+
+    static_file_cache_options opts;
+    opts.root = dir.string();
+    opts.revalidate_interval = std::chrono::milliseconds{50};
+    opts.compress_on_the_fly = false;
+    static_file_server srv{opts};
+
+    auto io = cn::make_io_context();
+    cn::socket sock;
+    route_params params;
+    params.named["filepath"] = "hero.webp";
+
+    request_parser parser;
+    response r1{status::ok, http_version::http_1_1};
+    request_context c1{*io, sock, parser, r1, params};
+    srv.serve(c1);
+    ASSERT_EQ(r1.body(), v1);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds{75});
+    write_text_file(dir / "hero.webp", v2);
+
+    // Even a single request after revalidate_interval must see the updated file
+    response r2{status::ok, http_version::http_1_1};
+    request_context c2{*io, sock, parser, r2, params};
+    srv.serve(c2);
+    ASSERT_EQ(r2.body(), v2);
+
+    std::filesystem::remove_all(dir);
+}
+
 RUN_TESTS()
