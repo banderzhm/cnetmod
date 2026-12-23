@@ -197,6 +197,14 @@ namespace {
     auto negotiate(std::string_view accept_encoding, const compress_options& options) noexcept
         -> content_coding
     {
+        if (accept_encoding.empty())
+            return content_coding::none;
+        // Fast path for the two most common literal Accept-Encoding headers
+        // ("gzip" and "gzip, deflate") when gzip is preferred or brotli is off.
+        if (accept_encoding == "gzip" || accept_encoding == "gzip, deflate")
+            return content_coding::gzip;
+        if (options.prefer_gzip && accept_encoding == "gzip, deflate, br")
+            return content_coding::gzip;
         const auto preferences = parse_coding_preferences(accept_encoding);
         const auto gzip = selected_quality(
             preferences.gzip_quality, preferences.wildcard_quality);
@@ -838,6 +846,61 @@ auto compress_response_sync(http::request_context& context,
     (void)options;
     return false;
 #endif
+}
+
+auto set_compressed_body_sync(http::request_context& context,
+    std::string_view input, const compress_options& options) -> bool
+{
+#if defined(CNETMOD_HAS_LIBDEFLATE) || defined(CNETMOD_HAS_ZLIB)
+    if (input.size() >= options.min_size &&
+        context.resp().get_header("Content-Encoding").empty() &&
+        context.resp().get_header("X-Streamed") != "1")
+    {
+        const auto coding = negotiate(context.get_header("Accept-Encoding"), options);
+        if (coding != content_coding::none)
+        {
+            bool shrank = false;
+            try
+            {
+                auto generated = context.resp().generate_body(
+                    [input, level = options.level, coding,
+                        quality = options.brotli_quality,
+                        window = options.brotli_window, &shrank](
+                        std::string& output) -> std::expected<void, std::error_code>
+                    {
+                        std::expected<void, std::error_code> compressed;
+    #ifdef CNETMOD_HAS_BROTLI
+                        if (coding == content_coding::brotli)
+                            compressed = brotli_compress_into(
+                                input, quality, window, output);
+                        else
+    #else
+                        (void)quality;
+                        (void)window;
+    #endif
+                            compressed = gzip_compress_into(input, level, output);
+                        if (!compressed)
+                            return compressed;
+                        shrank = output.size() < input.size();
+                        return {};
+                    });
+                if (generated && shrank)
+                {
+                    context.resp().set_header("Content-Encoding", coding_name(coding));
+                    merge_vary(context.resp(), "Accept-Encoding");
+                    return true;
+                }
+            }
+            catch (...)
+            {
+            }
+        }
+    }
+#else
+    (void)options;
+#endif
+    context.resp().set_body(input);
+    return false;
 }
 
 auto compress(compress_options options) -> http::middleware_fn

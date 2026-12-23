@@ -201,7 +201,18 @@ void session::queue_borrowed_frame(frame_header header,
     header.length = static_cast<std::uint32_t>(payload.size());
     const auto encoded = encode_frame_header(header);
     outbound_.insert(outbound_.end(), encoded.begin(), encoded.end());
-    outbound_borrowed_.push_back({outbound_.size(), payload, owner});
+    outbound_borrowed_.push_back({outbound_.size(), payload, owner, {}});
+    outbound_borrowed_bytes_ += payload.size();
+}
+
+void session::queue_borrowed_frame(frame_header header,
+    std::span<const std::byte> payload,
+    cnetmod::http::borrowed_lease lease)
+{
+    header.length = static_cast<std::uint32_t>(payload.size());
+    const auto encoded = encode_frame_header(header);
+    outbound_.insert(outbound_.end(), encoded.begin(), encoded.end());
+    outbound_borrowed_.push_back({outbound_.size(), payload, {}, std::move(lease)});
     outbound_borrowed_bytes_ += payload.size();
 }
 
@@ -316,8 +327,11 @@ void session::queue_response(std::uint32_t stream_id, server_response response, 
         ? std::span<const std::byte>{response.body}
         : std::as_bytes(std::span{response.body_text});
     std::span<const std::byte> header_block;
-    const auto use_preencoded = response.preencoded_headers != nullptr &&
-        static_cast<int>(response.status) == response.preencoded_headers->status &&
+    const auto* preencoded = response.borrowed_preencoded_headers != nullptr
+        ? response.borrowed_preencoded_headers
+        : response.preencoded_headers.get();
+    const auto use_preencoded = preencoded != nullptr &&
+        static_cast<int>(response.status) == preencoded->status &&
         response.inline_header_count == 0 &&
         response.headers.empty() && response.static_headers.empty() &&
         response.body_source == nullptr;
@@ -325,7 +339,7 @@ void session::queue_response(std::uint32_t stream_id, server_response response, 
     {
         // A cached static response reuses its completely encoded header block,
         // skipping the status string, field vector and HPACK encoding.
-        header_block = response.preencoded_headers->block;
+        header_block = preencoded->block;
     }
     else
     {
@@ -385,7 +399,7 @@ void session::queue_response(std::uint32_t stream_id, server_response response, 
         streams_.erase(stream_id);
     else
     {
-        if (!response.borrowed_body_text.empty())
+        if (!response.borrowed_body_text.empty() && !response.body_lease)
         {
             response.body_text.assign(response.borrowed_body_text);
             response.borrowed_body_text = {};
@@ -432,9 +446,11 @@ auto session::queue_response_data(std::uint32_t stream_id, server_response& resp
         const frame_header data_header{.type = frame_type::data,
             .flags = static_cast<std::uint8_t>(offset + size == body.size() && !trailers ? flag_end_stream : 0),
             .stream_id = stream_id};
-        // Shared bodies (the static-file cache) outlive this response, so a
-        // vectored transport can send them by reference without a copy.
-        if (gather_writer_ && response.shared_body && size >= borrowed_frame_threshold)
+        // Shared/leased bodies (the static-file cache) outlive this response,
+        // so a vectored transport can send them by reference without a copy.
+        if (gather_writer_ && response.body_lease && size >= borrowed_frame_threshold)
+            queue_borrowed_frame(data_header, body.subspan(offset, size), response.body_lease.clone());
+        else if (gather_writer_ && response.shared_body && size >= borrowed_frame_threshold)
             queue_borrowed_frame(data_header, body.subspan(offset, size), response.shared_body);
         else
             queue_frame(data_header, body.subspan(offset, size));

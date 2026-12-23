@@ -109,4 +109,13 @@ struct compress_options
  */
 auto compress_response_sync(http::request_context& context,
     const compress_options& opts = {}) -> bool;
+
+/**
+ * @brief Compresses `input` directly into `context.resp()`'s reusable body
+ * buffer (single-pass, zero intermediate body copy) when the client accepts
+ * gzip/br and compression shrinks the payload; otherwise sets `input` verbatim.
+ * @return true if the response body was compressed and Content-Encoding set.
+ */
+auto set_compressed_body_sync(http::request_context& context,
+    std::string_view input, const compress_options& opts = {}) -> bool;
 } // namespace cnetmod

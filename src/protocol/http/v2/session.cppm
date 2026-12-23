@@ -59,7 +59,7 @@ private:
 struct server_response
 {
     std::uint32_t status = 200;
-    std::array<header_field, 2> inline_headers{};
+    std::array<header_field, 6> inline_headers{};
     std::uint8_t inline_header_count = 0;
     std::vector<header_field> headers;
     std::vector<header_field> trailers;
@@ -68,6 +68,7 @@ struct server_response
     /// Borrowed only by the synchronous server path. session::queue_response
     /// consumes or promotes it before the handler's reusable builder is reset.
     std::string_view borrowed_body_text;
+    cnetmod::http::borrowed_lease body_lease;
     std::shared_ptr<const std::string> shared_body;
     std::shared_ptr<cnetmod::http::response_body_source> body_source;
     static_header_fields static_headers;
@@ -75,6 +76,8 @@ struct server_response
     /// Complete HPACK block for a fixed response shape. When present, the
     /// fields above are ignored and no per-response encoding is performed.
     std::shared_ptr<const preencoded_header_block> preencoded_headers;
+    /// Non-owning HPACK block kept alive by `body_lease` (zero-atomic fast path).
+    const preencoded_header_block* borrowed_preencoded_headers = nullptr;
     bool automatic_content_length = true;
 };
 
@@ -181,6 +184,10 @@ private:
     void queue_borrowed_frame(frame_header header,
         std::span<const std::byte> payload,
         const std::shared_ptr<const std::string>& owner);
+    /// Queue a DATA frame whose payload stays pinned by a zero-atomic worker lease.
+    void queue_borrowed_frame(frame_header header,
+        std::span<const std::byte> payload,
+        cnetmod::http::borrowed_lease lease);
     /// Owned plus borrowed bytes waiting for the next transport write.
     [[nodiscard]] auto pending_outbound_bytes() const noexcept -> std::size_t;
     [[nodiscard]] auto acquire_request_headers()
@@ -226,6 +233,7 @@ private:
         std::size_t offset{};
         std::span<const std::byte> data;
         std::shared_ptr<const std::string> owner;
+        cnetmod::http::borrowed_lease lease;
     };
     std::vector<borrowed_segment> outbound_borrowed_;
     std::vector<borrowed_segment> write_borrowed_;

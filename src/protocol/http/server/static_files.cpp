@@ -18,6 +18,7 @@ module cnetmod.protocol.http.static_files;
 import std;
 import cnetmod.protocol.http;
 import cnetmod.protocol.http.semantics;
+import cnetmod.protocol.http.v2.header_compression;
 
 namespace cnetmod::http {
 namespace {
@@ -42,27 +43,93 @@ namespace {
         }
     };
 
-    struct cached_static_file
+    struct catalog_variant
     {
-        std::string plain;
-        std::string gzip;
-        std::string br;
+        std::string body;
+        std::string content_length_str;
+        std::string h1_headers;
+        preencoded_header_block h2_headers;
+        bool valid{false};
+    };
+
+    struct catalog_entry
+    {
+        std::string full_path;
         std::string_view content_type;
+        catalog_variant plain;
+        catalog_variant gzip;
+        catalog_variant br;
         std::int64_t mtime_sec{};
         std::int64_t mtime_nsec{};
         std::uint64_t file_size{};
-        std::chrono::steady_clock::time_point last_checked{};
-        bool has_gzip{false};
-        bool has_br{false};
     };
 
-    using worker_file_map =
-        std::unordered_map<std::string, cached_static_file, sv_hash, sv_equal>;
-
-    auto worker_cache_for(std::uint64_t id) -> worker_file_map&
+    struct static_catalog
     {
-        thread_local std::unordered_map<std::uint64_t, worker_file_map> caches;
-        return caches[id];
+        std::uint64_t generation{};
+        std::unordered_map<std::string, std::shared_ptr<const catalog_entry>, sv_hash, sv_equal> entries;
+    };
+
+    struct worker_catalog_pin
+    {
+        std::shared_ptr<const static_catalog> current;
+        std::uint64_t local_gen{0};
+        std::uint32_t in_flight_borrowed{0};
+        std::uint32_t revalidate_tick{0};
+        std::vector<std::shared_ptr<const static_catalog>> retired;
+
+        void sync_to(const std::shared_ptr<const static_catalog>& latest, std::uint64_t gen)
+        {
+            if (current && current != latest)
+            {
+                if (in_flight_borrowed > 0U)
+                    retired.push_back(std::move(current));
+                else
+                    current.reset();
+            }
+            current = latest;
+            local_gen = gen;
+            if (in_flight_borrowed == 0U && !retired.empty())
+                retired.clear();
+        }
+    };
+
+    void retain_worker_pin(void* raw) noexcept
+    {
+        auto* pin = static_cast<worker_catalog_pin*>(raw);
+        ++pin->in_flight_borrowed;
+    }
+
+    void release_worker_pin(void* raw) noexcept
+    {
+        auto* pin = static_cast<worker_catalog_pin*>(raw);
+        if (--pin->in_flight_borrowed == 0U && !pin->retired.empty())
+            pin->retired.clear();
+    }
+
+    auto make_worker_lease(worker_catalog_pin& pin) noexcept -> borrowed_lease
+    {
+        ++pin.in_flight_borrowed;
+        return borrowed_lease{&pin, &retain_worker_pin, &release_worker_pin};
+    }
+
+    auto worker_pin_for(std::uint64_t id) -> worker_catalog_pin&
+    {
+        thread_local std::unordered_map<std::uint64_t, worker_catalog_pin> pins;
+        thread_local std::uint64_t last_id = 0;
+        thread_local worker_catalog_pin* last_pin = nullptr;
+        if (last_pin != nullptr && last_id == id)
+            return *last_pin;
+        auto& pin = pins[id];
+        last_id = id;
+        last_pin = &pin;
+        return pin;
+    }
+
+    auto steady_now_ns() noexcept -> std::int64_t
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
     auto ascii_iequal(std::string_view lhs, std::string_view rhs) noexcept -> bool
@@ -223,38 +290,304 @@ namespace {
         return size == 0 || static_cast<bool>(input.read(out.data(), size));
     }
 
-    void emit_entry(request_context& request, const cached_static_file& entry)
+    struct file_meta
+    {
+        std::int64_t mtime_sec{};
+        std::int64_t mtime_nsec{};
+        std::uint64_t file_size{};
+    };
+
+    auto stat_regular_file(const std::string& path, file_meta& meta) -> bool
+    {
+#ifdef __linux__
+        struct stat st{};
+        if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+            return false;
+        meta.mtime_sec = static_cast<std::int64_t>(st.st_mtim.tv_sec);
+        meta.mtime_nsec = static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+        meta.file_size = static_cast<std::uint64_t>(st.st_size);
+        return true;
+#else
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(path, ec) || ec)
+            return false;
+        const auto ftime = std::filesystem::last_write_time(path, ec);
+        if (ec)
+            return false;
+        meta.mtime_sec = static_cast<std::int64_t>(ftime.time_since_epoch().count());
+        meta.mtime_nsec = 0;
+        meta.file_size = static_cast<std::uint64_t>(std::filesystem::file_size(path, ec));
+        return !ec;
+#endif
+    }
+
+    void populate_variant_headers(catalog_variant& variant,
+        std::string_view content_type, std::string_view content_encoding)
+    {
+        variant.content_length_str = std::to_string(variant.body.size());
+
+        // Pre-format HTTP/1.1 status line + headers (without final CRLF so
+        // response::append_serialized_headers_to can still append Date cleanly).
+        variant.h1_headers.clear();
+        variant.h1_headers.reserve(128U + content_type.size() +
+            content_encoding.size() + variant.content_length_str.size());
+        variant.h1_headers.append("HTTP/1.1 200 OK\r\nContent-Type: ");
+        variant.h1_headers.append(content_type);
+        variant.h1_headers.append("\r\nVary: Accept-Encoding\r\n");
+        if (!content_encoding.empty())
+        {
+            variant.h1_headers.append("Content-Encoding: ");
+            variant.h1_headers.append(content_encoding);
+            variant.h1_headers.append("\r\n");
+        }
+        variant.h1_headers.append("Content-Length: ");
+        variant.h1_headers.append(variant.content_length_str);
+        variant.h1_headers.append("\r\n");
+
+        // Pre-encode self-contained HPACK block (dynamic table capacity 0).
+        std::vector<v2::header_field> fields;
+        fields.reserve(5U);
+        fields.push_back({":status", "200"});
+        fields.push_back({"content-length", variant.content_length_str});
+        fields.push_back({"content-type", std::string{content_type}});
+        fields.push_back({"vary", "Accept-Encoding"});
+        if (!content_encoding.empty())
+            fields.push_back({"content-encoding", std::string{content_encoding}});
+
+        v2::header_compression encoder(0);
+        if (auto block = encoder.encode(fields))
+        {
+            variant.h2_headers.status = status::ok;
+            variant.h2_headers.block = std::move(*block);
+        }
+        variant.valid = true;
+    }
+
+    auto build_catalog_entry(const std::string& full_path, std::string_view rel,
+        const file_meta& meta, const static_file_cache_options& options)
+        -> std::shared_ptr<const catalog_entry>
+    {
+        auto entry = std::make_shared<catalog_entry>();
+        entry->full_path = full_path;
+        entry->content_type = mime_type_for(rel);
+        entry->mtime_sec = meta.mtime_sec;
+        entry->mtime_nsec = meta.mtime_nsec;
+        entry->file_size = meta.file_size;
+
+        if (!read_file_bytes(full_path, entry->plain.body))
+            return nullptr;
+        populate_variant_headers(entry->plain, entry->content_type, {});
+
+        if (options.serve_precompressed)
+        {
+            if (read_file_bytes(full_path + ".gz", entry->gzip.body) &&
+                !entry->gzip.body.empty())
+                populate_variant_headers(entry->gzip, entry->content_type, "gzip");
+            if (read_file_bytes(full_path + ".br", entry->br.body) &&
+                !entry->br.body.empty())
+                populate_variant_headers(entry->br, entry->content_type, "br");
+        }
+
+        if (options.compress_on_the_fly && is_compressible_ext(rel) &&
+            entry->plain.body.size() >= 256U)
+        {
+            if (!entry->gzip.valid &&
+                compress_gzip_once(entry->plain.body, options.gzip_level, entry->gzip.body))
+                populate_variant_headers(entry->gzip, entry->content_type, "gzip");
+            if (!entry->br.valid &&
+                compress_brotli_once(entry->plain.body, options.brotli_quality, entry->br.body))
+                populate_variant_headers(entry->br, entry->content_type, "br");
+        }
+
+        return entry;
+    }
+
+    void emit_entry(request_context& request, const catalog_entry& entry,
+        worker_catalog_pin& pin)
     {
         const auto ae = request.get_header("Accept-Encoding");
         const bool is_head = request.method() == "HEAD";
-        auto& resp = request.resp();
-        resp.set_status(status::ok);
-        resp.set_header("Content-Type", entry.content_type);
-        resp.set_header("Vary", "Accept-Encoding");
+        const catalog_variant* chosen = &entry.plain;
+        std::string_view encoding{};
 
-        if (entry.has_br && accepts_content_encoding(ae, "br"))
+        if (entry.br.valid && accepts_content_encoding(ae, "br"))
         {
-            resp.set_header("Content-Encoding", "br");
-            if (!is_head)
-                resp.set_body(entry.br);
+            chosen = &entry.br;
+            encoding = "br";
+        }
+        else if (entry.gzip.valid && accepts_content_encoding(ae, "gzip"))
+        {
+            chosen = &entry.gzip;
+            encoding = "gzip";
+        }
+
+        auto& resp = request.resp();
+        if (is_head)
+        {
+            resp.set_status(status::ok);
+            resp.set_content_type(entry.content_type);
+            resp.set_header("Vary", "Accept-Encoding");
+            if (!encoding.empty())
+                resp.set_header("Content-Encoding", encoding);
+            resp.set_header("Content-Length", chosen->content_length_str);
             return;
         }
-        if (entry.has_gzip && accepts_content_encoding(ae, "gzip"))
+
+        auto lease = make_worker_lease(pin);
+        resp.set_status(status::ok);
+        resp.set_borrowed_body_preserve_headers(chosen->body, std::move(lease));
+        if (resp.version() == http_version::http_2 && !chosen->h2_headers.block.empty())
         {
-            resp.set_header("Content-Encoding", "gzip");
-            if (!is_head)
-                resp.set_body(entry.gzip);
+            resp.set_borrowed_preencoded_h2_headers(&chosen->h2_headers);
             return;
         }
-        if (!is_head)
-            resp.set_body(entry.plain);
+        resp.set_borrowed_h1_headers(chosen->h1_headers);
     }
 
 } // namespace
 
+struct shared_catalog_store
+{
+    alignas(64) std::atomic<std::uint64_t> generation{1U};
+    alignas(64) std::atomic<std::int64_t> next_revalidate_ns{0};
+    mutable std::mutex mutex;
+    std::shared_ptr<const static_catalog> published;
+
+    shared_catalog_store()
+        : published(std::make_shared<static_catalog>(static_catalog{.generation = 1U}))
+    {
+    }
+
+    auto snapshot() const -> std::pair<std::shared_ptr<const static_catalog>, std::uint64_t>
+    {
+        std::lock_guard lock{mutex};
+        return {published, published->generation};
+    }
+
+    void maybe_revalidate_all(const static_file_cache_options& options)
+    {
+        const auto interval_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            options.revalidate_interval).count();
+        const auto now_ns = steady_now_ns();
+        auto expected = next_revalidate_ns.load(std::memory_order_relaxed);
+        if (now_ns < expected)
+            return;
+        if (!next_revalidate_ns.compare_exchange_strong(
+                expected, now_ns + interval_ns, std::memory_order_relaxed))
+            return;
+
+        std::lock_guard lock{mutex};
+        if (!published || published->entries.empty())
+            return;
+
+        bool any_changed = false;
+        for (const auto& [rel, entry] : published->entries)
+        {
+            file_meta meta{};
+            if (!stat_regular_file(entry->full_path, meta) ||
+                meta.mtime_sec != entry->mtime_sec ||
+                meta.mtime_nsec != entry->mtime_nsec ||
+                meta.file_size != entry->file_size)
+            {
+                any_changed = true;
+                break;
+            }
+        }
+        if (!any_changed)
+            return;
+
+        auto next_entries = published->entries;
+        for (auto it = next_entries.begin(); it != next_entries.end();)
+        {
+            file_meta meta{};
+            if (!stat_regular_file(it->second->full_path, meta))
+            {
+                it = next_entries.erase(it);
+                continue;
+            }
+            if (meta.mtime_sec != it->second->mtime_sec ||
+                meta.mtime_nsec != it->second->mtime_nsec ||
+                meta.file_size != it->second->file_size)
+            {
+                if (meta.file_size > options.max_cached_file_size)
+                {
+                    it = next_entries.erase(it);
+                    continue;
+                }
+                auto fresh = build_catalog_entry(
+                    it->second->full_path, it->first, meta, options);
+                if (fresh)
+                    it->second = std::move(fresh);
+                else
+                {
+                    it = next_entries.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+
+        auto next = std::make_shared<static_catalog>();
+        next->generation = published->generation + 1U;
+        next->entries = std::move(next_entries);
+        published = std::move(next);
+        generation.store(published->generation, std::memory_order_release);
+    }
+
+    auto load_entry_single_flight(std::string_view rel, const std::string& full_path,
+        const static_file_cache_options& options,
+        std::shared_ptr<const static_catalog>& out_catalog,
+        std::uint64_t& out_gen,
+        bool& out_oversized) -> std::shared_ptr<const catalog_entry>
+    {
+        out_oversized = false;
+        std::lock_guard lock{mutex};
+        if (auto it = published->entries.find(rel); it != published->entries.end())
+        {
+            out_catalog = published;
+            out_gen = published->generation;
+            return it->second;
+        }
+
+        file_meta meta{};
+        if (!stat_regular_file(full_path, meta))
+        {
+            out_catalog = published;
+            out_gen = published->generation;
+            return nullptr;
+        }
+        if (meta.file_size > options.max_cached_file_size)
+        {
+            out_oversized = true;
+            out_catalog = published;
+            out_gen = published->generation;
+            return nullptr;
+        }
+
+        auto fresh = build_catalog_entry(full_path, rel, meta, options);
+        if (!fresh)
+        {
+            out_catalog = published;
+            out_gen = published->generation;
+            return nullptr;
+        }
+
+        auto next = std::make_shared<static_catalog>();
+        next->generation = published->generation + 1U;
+        next->entries = published->entries;
+        next->entries.emplace(std::string{rel}, fresh);
+        published = std::move(next);
+        out_catalog = published;
+        out_gen = published->generation;
+        generation.store(out_gen, std::memory_order_release);
+        return fresh;
+    }
+};
+
 static_file_server::static_file_server(static_file_cache_options options)
     : id_(g_next_static_server_id.fetch_add(1U, std::memory_order_relaxed)),
-      options_(std::move(options))
+      options_(std::move(options)),
+      store_(std::make_shared<shared_catalog_store>())
 {
     while (!options_.root.empty() &&
         (options_.root.back() == '/' || options_.root.back() == '\\'))
@@ -268,6 +601,7 @@ static_file_server::static_file_server(std::string root)
 
 void static_file_server::serve(request_context& request) const
 {
+    auto& store = *static_cast<shared_catalog_store*>(store_.get());
     auto rel = request.param(options_.param_name);
     if (rel.empty())
         rel = options_.index_file;
@@ -280,13 +614,23 @@ void static_file_server::serve(request_context& request) const
         return;
     }
 
-    auto& cache = worker_cache_for(id_);
-    const auto now = std::chrono::steady_clock::now();
-    auto it = cache.find(rel);
-    if (it != cache.end() &&
-        now - it->second.last_checked < options_.revalidate_interval)
+    auto& pin = worker_pin_for(id_);
+    if (options_.revalidate_interval < std::chrono::milliseconds{10} ||
+        (++pin.revalidate_tick & 63U) == 0U)
     {
-        emit_entry(request, it->second);
+        store.maybe_revalidate_all(options_);
+    }
+
+    const auto latest_gen = store.generation.load(std::memory_order_acquire);
+    if (!pin.current || pin.local_gen != latest_gen)
+    {
+        auto [snap, gen] = store.snapshot();
+        pin.sync_to(snap, gen);
+    }
+
+    if (auto it = pin.current->entries.find(rel); it != pin.current->entries.end())
+    {
+        emit_entry(request, *it->second, pin);
         return;
     }
 
@@ -297,54 +641,22 @@ void static_file_server::serve(request_context& request) const
     full_path.push_back('/');
     full_path.append(rel);
 
-    std::int64_t mtime_sec{};
-    std::int64_t mtime_nsec{};
-    std::uint64_t file_size{};
-#ifdef __linux__
-    struct stat st{};
-    if (::stat(full_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
-    {
-        if (it != cache.end())
-            cache.erase(it);
-        request.text(status::not_found, "Not Found");
-        return;
-    }
-    mtime_sec = static_cast<std::int64_t>(st.st_mtim.tv_sec);
-    mtime_nsec = static_cast<std::int64_t>(st.st_mtim.tv_nsec);
-    file_size = static_cast<std::uint64_t>(st.st_size);
-#else
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(full_path, ec) || ec)
-    {
-        if (it != cache.end())
-            cache.erase(it);
-        request.text(status::not_found, "Not Found");
-        return;
-    }
-    const auto ftime = std::filesystem::last_write_time(full_path, ec);
-    if (ec)
-    {
-        request.text(status::not_found, "Not Found");
-        return;
-    }
-    mtime_sec = static_cast<std::int64_t>(ftime.time_since_epoch().count());
-    file_size = static_cast<std::uint64_t>(std::filesystem::file_size(full_path, ec));
-    if (ec)
-    {
-        request.text(status::not_found, "Not Found");
-        return;
-    }
-#endif
+    std::shared_ptr<const static_catalog> updated_catalog;
+    std::uint64_t updated_gen{};
+    bool oversized = false;
+    auto loaded = store.load_entry_single_flight(
+        rel, full_path, options_, updated_catalog, updated_gen, oversized);
 
-    if (it != cache.end() && it->second.mtime_sec == mtime_sec &&
-        it->second.mtime_nsec == mtime_nsec && it->second.file_size == file_size)
+    if (updated_catalog)
+        pin.sync_to(updated_catalog, updated_gen);
+
+    if (loaded)
     {
-        it->second.last_checked = now;
-        emit_entry(request, it->second);
+        emit_entry(request, *loaded, pin);
         return;
     }
 
-    if (file_size > options_.max_cached_file_size)
+    if (oversized)
     {
         std::string plain;
         if (!read_file_bytes(full_path, plain))
@@ -354,51 +666,13 @@ void static_file_server::serve(request_context& request) const
         }
         auto& resp = request.resp();
         resp.set_status(status::ok);
-        resp.set_header("Content-Type", mime_type_for(rel));
+        resp.set_content_type(mime_type_for(rel));
         if (request.method() != "HEAD")
             resp.set_body(std::move(plain));
         return;
     }
 
-    cached_static_file fresh;
-    fresh.content_type = mime_type_for(rel);
-    fresh.mtime_sec = mtime_sec;
-    fresh.mtime_nsec = mtime_nsec;
-    fresh.file_size = file_size;
-    fresh.last_checked = now;
-    if (!read_file_bytes(full_path, fresh.plain))
-    {
-        request.text(status::not_found, "Not Found");
-        return;
-    }
-
-    if (options_.serve_precompressed)
-    {
-        if (read_file_bytes(full_path + ".gz", fresh.gzip) && !fresh.gzip.empty())
-            fresh.has_gzip = true;
-        if (read_file_bytes(full_path + ".br", fresh.br) && !fresh.br.empty())
-            fresh.has_br = true;
-    }
-
-    if (options_.compress_on_the_fly && is_compressible_ext(rel) &&
-        fresh.plain.size() >= 256U)
-    {
-        if (!fresh.has_gzip)
-            fresh.has_gzip = compress_gzip_once(fresh.plain, options_.gzip_level, fresh.gzip);
-        if (!fresh.has_br)
-            fresh.has_br = compress_brotli_once(fresh.plain, options_.brotli_quality, fresh.br);
-    }
-
-    if (it != cache.end())
-    {
-        it->second = std::move(fresh);
-        emit_entry(request, it->second);
-    }
-    else
-    {
-        auto [inserted, _] = cache.emplace(std::string{rel}, std::move(fresh));
-        emit_entry(request, inserted->second);
-    }
+    request.text(status::not_found, "Not Found");
 }
 
 } // namespace cnetmod::http

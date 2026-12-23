@@ -197,9 +197,34 @@ private:
     std::uint32_t process_id_{};
     std::uint32_t secret_key_{};
     std::uint64_t statement_counter_{};
-    /// Named statements this session has parsed, keyed by normalized SQL.
+    struct cached_statement
+    {
+        std::string name;
+        std::size_t param_count{};
+    };
+
+    struct sv_hash
+    {
+        using is_transparent = void;
+        auto operator()(std::string_view value) const noexcept -> std::size_t
+        {
+            return std::hash<std::string_view>{}(value);
+        }
+    };
+
+    struct sv_equal
+    {
+        using is_transparent = void;
+        auto operator()(std::string_view lhs, std::string_view rhs) const noexcept -> bool
+        {
+            return lhs == rhs;
+        }
+    };
+
+    /// Named statements this session has parsed, keyed by raw SQL for zero-alloc
+    /// transparent lookup (skipping normalized_sql() and parameter counting on hits).
     /// Cleared with the session; see connection_options::statement_cache_capacity.
-    std::unordered_map<std::string, std::string> statement_cache_;
+    std::unordered_map<std::string, cached_statement, sv_hash, sv_equal> statement_cache_;
     /// Set by collect_results when the server confirmed a Parse.
     bool parse_completed_{};
     std::atomic_flag operation_in_progress_{};

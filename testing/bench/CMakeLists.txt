@@ -29,7 +29,7 @@ endif()
 
 if(CNETMOD_ENABLE_HTTP)
     list(APPEND BENCH_TARGETS bench_http_observation bench_http_baseline bench_http_disabled
-        bench_http_parser bench_http_client_pool)
+        bench_http_parser bench_http_client_pool bench_static_files)
     set(bench_http_baseline_SOURCE bench_http_observation.cpp)
     set(bench_http_disabled_SOURCE bench_http_observation.cpp)
 endif()

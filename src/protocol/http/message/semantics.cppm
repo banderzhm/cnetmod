@@ -468,6 +468,89 @@ export struct preencoded_header_block
     std::vector<std::byte> block;
 };
 
+/// Zero-atomic worker-local lifetime lease for borrowed response storage.
+///
+/// Transports and response builders hold this RAII handle instead of a
+/// cross-core std::shared_ptr when the backing immutable slab is pinned by the
+/// current io_context worker thread. Copying is explicit via clone() so every
+/// retain/release stays a plain non-atomic counter update on thread-local L1.
+export struct borrowed_lease
+{
+    using callback_fn = void (*)(void*) noexcept;
+
+    void* owner{nullptr};
+    callback_fn retain_fn{nullptr};
+    callback_fn release_fn{nullptr};
+
+    constexpr borrowed_lease() noexcept = default;
+    constexpr borrowed_lease(
+        void* owner_ptr, callback_fn retain, callback_fn release) noexcept
+        : owner(owner_ptr), retain_fn(retain), release_fn(release)
+    {
+    }
+    borrowed_lease(const borrowed_lease& other) noexcept
+        : owner(other.owner), retain_fn(other.retain_fn), release_fn(other.release_fn)
+    {
+        if (retain_fn)
+            retain_fn(owner);
+    }
+    auto operator=(const borrowed_lease& other) noexcept -> borrowed_lease&
+    {
+        if (this != &other)
+        {
+            reset();
+            owner = other.owner;
+            retain_fn = other.retain_fn;
+            release_fn = other.release_fn;
+            if (retain_fn)
+                retain_fn(owner);
+        }
+        return *this;
+    }
+    constexpr borrowed_lease(borrowed_lease&& other) noexcept
+        : owner(std::exchange(other.owner, nullptr)),
+          retain_fn(std::exchange(other.retain_fn, nullptr)),
+          release_fn(std::exchange(other.release_fn, nullptr))
+    {
+    }
+    auto operator=(borrowed_lease&& other) noexcept -> borrowed_lease&
+    {
+        if (this != &other)
+        {
+            reset();
+            owner = std::exchange(other.owner, nullptr);
+            retain_fn = std::exchange(other.retain_fn, nullptr);
+            release_fn = std::exchange(other.release_fn, nullptr);
+        }
+        return *this;
+    }
+    ~borrowed_lease() noexcept { reset(); }
+
+    void reset() noexcept
+    {
+        if (release_fn)
+        {
+            release_fn(owner);
+            owner = nullptr;
+            retain_fn = nullptr;
+            release_fn = nullptr;
+        }
+    }
+
+    [[nodiscard]] auto clone() const noexcept -> borrowed_lease
+    {
+        if (!retain_fn)
+            return {};
+        retain_fn(owner);
+        return borrowed_lease{owner, retain_fn, release_fn};
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept
+    {
+        return release_fn != nullptr;
+    }
+};
+
 /// Non-owning request header used by protocol adapters. The referenced bytes
 /// must outlive request_context; headers() materializes ownership only when a
 /// caller explicitly asks for the complete map.

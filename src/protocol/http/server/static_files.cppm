@@ -23,13 +23,14 @@ struct static_file_cache_options
 };
 
 /**
- * @brief High-throughput, lock-free per-worker static file server for HTTP/1.1
- * and HTTP/2 synchronous routes.
+ * @brief High-throughput, zero-atomic RCU static file server for HTTP/1.1,
+ * TLS, and HTTP/2 synchronous routes.
  *
- * Maintains a thread-local cache per worker thread to eliminate cross-core
- * mutex/refcount contention while periodically revalidating mtime and size
- * against disk. Serves precompressed `.br` / `.gz` sibling files when present
- * and optionally compresses eligible assets once on load.
+ * Stores a single immutable, cross-core shared catalog snapshot in memory
+ * (1x RAM / L3 shared) with pre-compressed `.br` / `.gz` variants and
+ * pre-encoded HTTP/1.1 + HTTP/2 HPACK headers. Each worker pins the active
+ * snapshot generation via a thread-local non-atomic lease so the hot path
+ * performs zero body copies, zero locks, and zero cross-core atomic updates.
  */
 class static_file_server
 {
@@ -42,6 +43,7 @@ public:
 private:
     std::uint64_t id_;
     static_file_cache_options options_;
+    std::shared_ptr<void> store_;
 };
 
 } // namespace cnetmod::http

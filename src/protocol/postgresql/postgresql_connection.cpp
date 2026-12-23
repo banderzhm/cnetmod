@@ -511,6 +511,19 @@ auto client::query(std::string_view sql, cancel_token& cancellation) -> task<res
 
 auto client::execute(std::string_view sql) -> task<result_set>
 {
+    if (options_.statement_cache_capacity > 0U &&
+        sql.find(';') == std::string_view::npos &&
+        sql.size() >= 7U &&
+        ((sql[0] == 'S' || sql[0] == 's') &&
+         (sql[1] == 'E' || sql[1] == 'e') &&
+         (sql[2] == 'L' || sql[2] == 'l') &&
+         (sql[3] == 'E' || sql[3] == 'e') &&
+         (sql[4] == 'C' || sql[4] == 'c') &&
+         (sql[5] == 'T' || sql[5] == 't') &&
+         (sql[6] == ' ' || sql[6] == '\t' || sql[6] == '\n')))
+    {
+        return execute(with_params(sql, {}));
+    }
     return query(sql);
 }
 
@@ -521,20 +534,31 @@ auto client::execute(parameterized_query parameters) -> task<result_set>
     if (operation_in_progress_.test_and_set(std::memory_order_acquire))
         co_return make_error("another PostgreSQL operation is already in progress");
     operation_guard guard{operation_in_progress_};
-    auto sql = normalized_sql(parameters.query);
-    if (detail::count_postgresql_parameters(sql) != parameters.args.size())
-        co_return make_error("PostgreSQL parameter count mismatch");
 
-    // A cached text is only bound and executed; the server reuses its parse
-    // and plan. A new text is parsed under a fresh name in the same flight,
-    // so the first execution still costs one round trip.
-    const auto cached = statement_cache_.find(sql);
+    // Fast path: transparent raw-SQL lookup avoids normalized_sql() allocation,
+    // 12-pass compatibility scanning, and parameter counting on every hit.
+    const auto cached = statement_cache_.find(parameters.query);
     const bool reuse = cached != statement_cache_.end();
+    std::string sql;
     std::string name;
+    std::size_t expected_params{};
     if (reuse)
-        name = cached->second;
-    else if (statement_cache_.size() < options_.statement_cache_capacity)
-        name = std::format("cnetmod_q{}", ++statement_counter_);
+    {
+        expected_params = cached->second.param_count;
+        if (expected_params != parameters.args.size())
+            co_return make_error("PostgreSQL parameter count mismatch");
+        name = cached->second.name;
+    }
+    else
+    {
+        sql = normalized_sql(parameters.query);
+        expected_params = detail::count_postgresql_parameters(sql);
+        if (expected_params != parameters.args.size())
+            co_return make_error("PostgreSQL parameter count mismatch");
+        if (statement_cache_.size() < options_.statement_cache_capacity)
+            name = std::format("cnetmod_q{}", ++statement_counter_);
+    }
+
     auto messages = detail::extended_query_messages(name, sql, parameters.args, !reuse);
     if (messages.size() > options_.maximum_message_size)
         co_return make_error("parameterized query exceeds maximum_message_size");
@@ -547,9 +571,10 @@ auto client::execute(parameterized_query parameters) -> task<result_set>
         // 26000: the statement no longer exists (DEALLOCATE / DISCARD).
         // 0A000: its cached plan no longer matches the schema.
         if (reuse && (result.sql_state == "26000" || result.sql_state == "0A000"))
-            statement_cache_.erase(sql);
+            statement_cache_.erase(cached);
         else if (!reuse && parse_completed_)
-            statement_cache_.emplace(std::move(sql), std::move(name));
+            statement_cache_.emplace(std::string{parameters.query},
+                cached_statement{std::move(name), expected_params});
     }
     co_return result;
 }
