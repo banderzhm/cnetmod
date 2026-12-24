@@ -287,6 +287,16 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/3rdparty/ThirdPartyDependencies.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/dependencies/${CNETMOD_DEPENDENCY_MODE}.cmake)
 cnetmod_configure_third_party_dependencies()
 
+# Enable Clang Reduced BMIs after third-party non-module subprojects are
+# configured so BoringSSL/leveldb/yaml-cpp keep clean cacheable flags while
+# every cnetmod component and consumer shares identical module flags (zero
+# @synth_0 BMI duplication).
+if(CNETMOD_USE_REDUCED_BMI AND NOT MSVC AND
+        CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
+        CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "19.0")
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fmodules-reduced-bmi>)
+endif()
+
 # QUIC requires BoringSSL's QUIC API (SSL_QUIC_METHOD with
 # set_read_secret/set_write_secret). The protocol option alone is not enough;
 # downgrade it when the BoringSSL QUIC backend is unavailable so the
@@ -583,14 +593,6 @@ function(cnetmod_configure_component TARGET_NAME EXPORT_NAME)
         # BMIs.  Keep the character-set environment identical to the archive
         # build or MSVC reports C5050 module incompatibility warnings.
         target_compile_options(${TARGET_NAME} PUBLIC /utf-8)
-    elseif(CNETMOD_USE_REDUCED_BMI AND
-            CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
-            CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "19.0")
-        # Reduced BMIs omit non-inline function bodies from .pcm/.bmi files so
-        # editing private implementation details in a .cppm file does not
-        # trigger cascading downstream recompilation when Ninja restat sees an
-        # unchanged BMI.
-        target_compile_options(${TARGET_NAME} PRIVATE -fmodules-reduced-bmi)
     endif()
     set_target_properties(${TARGET_NAME} PROPERTIES
         CXX_MODULE_GENERATION_MODE "SEPARATE"
@@ -623,9 +625,15 @@ set(_cnetmod_simdjson_dir "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/simdjson/singleh
 if(NOT EXISTS "${_cnetmod_simdjson_dir}/simdjson.cpp")
     message(FATAL_ERROR "Initialize the 3rdparty/simdjson submodule.")
 endif()
-target_sources(cnetmod_runtime PRIVATE "${_cnetmod_simdjson_dir}/simdjson.cpp")
-set_source_files_properties("${_cnetmod_simdjson_dir}/simdjson.cpp"
-    PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+# Compile simdjson.cpp in a dedicated non-module OBJECT target so it benefits
+# from ccache/sccache without introducing an extra installable archive.
+add_library(cnetmod_simdjson OBJECT "${_cnetmod_simdjson_dir}/simdjson.cpp")
+target_compile_features(cnetmod_simdjson PRIVATE cxx_std_23)
+set_target_properties(cnetmod_simdjson PROPERTIES POSITION_INDEPENDENT_CODE ON)
+cnetmod_configure_third_party_cxx_target(cnetmod_simdjson)
+target_include_directories(cnetmod_simdjson SYSTEM PRIVATE "${_cnetmod_simdjson_dir}")
+cnetmod_link_selected_stdlib(cnetmod_simdjson)
+target_sources(cnetmod_runtime PRIVATE $<TARGET_OBJECTS:cnetmod_simdjson>)
 target_include_directories(cnetmod_runtime SYSTEM PUBLIC
     $<BUILD_INTERFACE:${_cnetmod_simdjson_dir}>)
 
