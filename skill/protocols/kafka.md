@@ -513,3 +513,22 @@ auto main() -> int {
 - `examples/kafka/consumer_service.hpp` — 消费组消费者，手动提交偏移量
 - `examples/kafka/kafka_application.hpp` — 应用生命周期编排
 - `examples/kafka/kafka_config.hpp` — 环境变量配置读取
+
+## `async_generator` 惰性消费流（`consumer::records`）
+
+除手动循环 `co_await consumer.poll()` 外，可直接以 `async_generator` 拉取单条记录流（自动跨 batch 拉取，取消 / `close()` / `| take(n)` 提前停止时不再继续 `poll()`）：
+
+```cpp
+auto consumer::records(cancel_token* = nullptr) -> async_generator<result<consumed_record>>;
+```
+
+```cpp
+auto stream = consumer.records(&cancel)
+    | cnetmod::filter([](const auto& r) { return r && r->offset >= start_offset; })
+    | cnetmod::take(100);
+while (auto item = co_await stream.next())
+{
+    if (*item)
+        co_await consumer.commit(**item);
+}
+```

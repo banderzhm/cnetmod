@@ -542,3 +542,21 @@ auto chat_handler(ws::ws_context& ctx) -> cn::task<void> {
 - `examples/websocket/ws_demo.cpp` — 底层 connection + cnetmod task/spawn 并发
 - `examples/websocket/hight_ws.cpp` — 高层 server 路由注册 + client
 - `examples/websocket/multicore_ws.cpp` — server_context 多核分发
+
+## `async_generator` 消息流（`connection::messages` / `client::messages`）
+
+除循环 `co_await async_recv()` / `co_await recv()` 外，支持直接以 `async_generator` 拉取消息流（对端正常关闭时自动结束流）：
+
+```cpp
+auto connection::messages() -> async_generator<std::expected<ws_message, std::error_code>>;
+auto client::messages() -> async_generator<std::expected<ws_message, std::error_code>>;
+```
+
+```cpp
+auto texts = co_await (
+    cli.messages()
+    | cnetmod::filter([](const auto& r) { return r && r->op == ws::opcode::text; })
+    | cnetmod::map([](auto r) { return std::string{r->as_string()}; })
+    | cnetmod::take(10)
+).collect();
+```

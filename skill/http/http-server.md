@@ -1131,3 +1131,24 @@ auto main() -> int {
 - `examples/http/websocket_upgrade_demo.cpp` — HTTP 升级至 WebSocket
 - `examples/http/multicore_http.cpp` — 多核 server_context + pool 卸载完整示例
 - `examples/http/tfb_benchmark.cpp` — TechEmpower 基准测试（多核 + 数据库连接池）
+
+## SSE 背压直通 `async_generator`（`sse_stream::pipe_from`）
+
+`http::sse_stream` 支持直接消费任意 `async_generator<std::string>`（如 OpenAI `chat_chunks`、Kafka `records`），客户端断开时立即停止拉取并销毁上游生成器：
+
+```cpp
+auto sse_stream::pipe_from(async_generator<std::string> source,
+    std::string_view event = {}, bool finish_on_end = true) -> task<bool>;
+```
+
+```cpp
+routes.post("/chat/stream", [&](http::request_context& ctx) -> cnetmod::task<void> {
+    http::sse_stream sse{ctx};
+    (void)co_await sse.pipe_from(
+        openai_cli.chat_chunks(std::move(req))
+        | cnetmod::filter([](const auto& c) { return c && !c->delta_content.empty(); })
+        | cnetmod::map([](auto c) { return std::move(c->delta_content); }),
+        "token"
+    );
+});
+```

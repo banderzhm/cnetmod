@@ -41,6 +41,8 @@
 | SSL/TLS/DTLS 加密通信 | [ssl-tls.md](core/ssl-tls.md) |
 | 异步 IO 操作（read/write/accept/connect） | [network-io.md](core/network-io.md) |
 | 异步文件读写、send_file | [file-io.md](core/file-io.md) |
+| 高性能存储底座（4KB 预注册页池、批量提交、BBR 自适应磁盘调度） | [storage.md](core/storage.md) |
+| 零依赖单边张量 / KV-Cache 传输引擎（SHM / SENDMSG_ZC / 插件化 RDMA） | [transfer.md](core/transfer.md) |
 | 启动子进程并通过标准输入输出通信 | [process.md](core/process.md) |
 | 日志初始化、级别、文件输出 | [logging.md](core/logging.md) |
 | 错误码、工具函数 | [utils-error.md](core/utils-error.md) |
@@ -49,7 +51,7 @@
 
 | 我想… | 看这个文件 |
 |-------|-----------|
-| task/spawn/channel/mutex/semaphore/wait_group | [coroutine.md](coro/coroutine.md) |
+| task/spawn/channel/mutex/semaphore/wait_group/combinators/async_generator | [coroutine.md](coro/coroutine.md) |
 | 定时器、超时、重试、断路器、速率限制 | [timer-retry.md](coro/timer-retry.md) |
 | 执行器、线程池、阻塞 API/awaitable 桥接 | [executor-bridge.md](coro/executor-bridge.md) |
 

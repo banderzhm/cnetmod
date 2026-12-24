@@ -563,3 +563,14 @@ int main() {
 ## 参考示例
 
 - `examples/grpc/security_interceptor.cpp` — mTLS + Bearer Token 拦截器
+
+## `async_generator` 流式 RPC 消费
+
+`cnetmod::grpc::client` 新增拉取式流接口，可直接与 `| filter | map | take(n)` 组合：
+
+```cpp
+[[nodiscard]] auto server_stream_messages(unary_request req)
+    -> async_generator<std::expected<byte_buffer, status>>;
+[[nodiscard]] auto bidi_stream_messages(streaming_request req)
+    -> async_generator<std::expected<byte_buffer, status>>;
+```

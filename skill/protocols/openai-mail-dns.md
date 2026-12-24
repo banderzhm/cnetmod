@@ -1026,3 +1026,23 @@ auto run_dns_server(cn::io_context& ctx) -> cn::task<void> {
 - **Do**: DNS 查询使用 `make_query` 构建标准查询，避免手动构造 message
 - **Don't**: 不要在 OpenAI `chat_stream` 回调中执行耗时操作，会阻塞 SSE 解析
 - **Don't**: DNS `udp_client` 单次查询限制 512 字节，大响应需用 `tcp_client`
+
+## OpenAI `async_generator` 拉取式流接口
+
+`cnetmod::openai::client` 除原有 `chat_stream` / `chat_stream_async` / `responses_stream` 回调接口外，还提供 C++23 `async_generator` 流接口（提前 `break` 或 `| take(n)` 时 RAII 自动关闭连接）：
+
+```cpp
+auto chat_chunks(chat_request req) -> async_generator<std::expected<chat_chunk, std::string>>;
+auto chat_chunks(chat_request req, cancel_token& cancellation) -> async_generator<std::expected<chat_chunk, std::string>>;
+auto responses_deltas(response_request req) -> async_generator<std::expected<std::string, std::string>>;
+auto responses_deltas(response_request req, cancel_token& cancellation) -> async_generator<std::expected<std::string, std::string>>;
+```
+
+```cpp
+auto tokens = co_await (
+    api.chat_chunks(std::move(req))
+    | cnetmod::filter([](const auto& r) { return r && !r->delta_content.empty(); })
+    | cnetmod::map([](auto r) { return std::move(r->delta_content); })
+    | cnetmod::take(32)
+).collect();
+```

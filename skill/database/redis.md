@@ -885,3 +885,17 @@ auto main() -> int
 - `examples/redis/redis_pool.cpp` — 连接池：单/多线程获取连接
 - `examples/redis/redis_sharded_pool.cpp` — 分片连接池 + server_context 多核场景
 - `examples/http/multicore_http.cpp` — `server_context` 多核架构参考
+
+## Pub/Sub & RESP3 推送流（`client::pushes`）
+
+除单次 `co_await client.receive_push()` 外，支持 `async_generator` 持续消费推送流：
+
+```cpp
+auto client::pushes(cancel_token* = nullptr)
+    -> async_generator<std::expected<std::vector<resp3_node>, std::string>>;
+```
+
+```cpp
+auto stream = cli.pushes(&cancel) | cnetmod::take(10);
+while (auto push = co_await stream.next()) { /* 处理 *push */ }
+```

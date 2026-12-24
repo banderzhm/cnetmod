@@ -309,3 +309,53 @@ async_unique_lock_guard wg(rw, std::adopt_lock);
 
 - `examples/concurrency/channel_demo.cpp` — channel 生产者/消费者模式
 - `examples/concurrency/mutex_demo.cpp` — async_mutex 保护共享状态
+
+## 协程组合子与流式生成器（`cnetmod.coro.combinators` & `cnetmod.coro.generator`）
+
+均已由 `import cnetmod.coro;` 聚合导出，也可单独 `import cnetmod.coro.combinators;` / `import cnetmod.coro.generator;`。
+
+### 组合子与管道语法糖（`cnetmod.coro.combinators`）
+
+```cpp
+// 同步入口等待单个协程完成（适合 main/CLI/测试）
+auto val = cnetmod::sync_await(*io, my_task());
+
+// 动态批量并发（保序）与有界并发窗口
+auto all = co_await cnetmod::when_all_vec(*io, std::move(tasks));
+auto bounded = co_await cnetmod::when_all_windowed(*io, std::move(factories), /*max_concurrency=*/8);
+
+// 竞速：返回最快完成项并自动取消其余兄弟任务
+auto fastest = co_await cnetmod::race(*io, std::move(factories));
+
+// `|` 管道适配器：超时、截止时间、指数退避重试、链式映射
+auto res = co_await (
+    fetch_user(id)
+    | cnetmod::timeout_after(*io, std::chrono::seconds{2})
+    | cnetmod::then([](auto r) { return transform(std::move(r)); })
+);
+auto retried = co_await (
+    [&]() { return call_remote(); }
+    | cnetmod::retry_with(*io, cnetmod::retry_options{.max_attempts = 3})
+);
+```
+
+### 异步流式生成器（`cnetmod.coro.generator`）
+
+```cpp
+auto stream_items(cnetmod::io_context& io) -> cnetmod::async_generator<int>
+{
+    for (int i = 1; i <= 100; ++i)
+    {
+        co_await cnetmod::async_sleep(io, std::chrono::milliseconds{1});
+        co_yield i;
+    }
+}
+
+// 惰性管道：`take(3)` 满足后立即销毁上游协程帧，停止生产
+auto vals = co_await (
+    stream_items(*io)
+    | cnetmod::filter([](int x) { return x % 2 == 0; })
+    | cnetmod::map([](int x) { return x * 10; })
+    | cnetmod::take(3)
+).collect(); // [20, 40, 60]
+```

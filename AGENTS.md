@@ -9,7 +9,9 @@ This file is generated from every `skill/**/*.md` file. Edit the source files an
 - `skill/core/network-io.md`
 - `skill/core/process.md`
 - `skill/core/ssl-tls.md`
+- `skill/core/storage.md`
 - `skill/core/tcp-socket.md`
+- `skill/core/transfer.md`
 - `skill/core/utils-error.md`
 - `skill/coro/coroutine.md`
 - `skill/coro/executor-bridge.md`
@@ -21,6 +23,7 @@ This file is generated from every `skill/**/*.md` file. Edit the source files an
 - `skill/database/postgresql.md`
 - `skill/database/redis.md`
 - `skill/http/http-client.md`
+- `skill/http/http-extractors.md`
 - `skill/http/http-middleware.md`
 - `skill/http/http-server.md`
 - `skill/http/http3-quic.md`
@@ -94,6 +97,8 @@ This file is generated from every `skill/**/*.md` file. Edit the source files an
 | SSL/TLS/DTLS 加密通信 | [ssl-tls.md](core/ssl-tls.md) |
 | 异步 IO 操作（read/write/accept/connect） | [network-io.md](core/network-io.md) |
 | 异步文件读写、send_file | [file-io.md](core/file-io.md) |
+| 高性能存储底座（4KB 预注册页池、批量提交、BBR 自适应磁盘调度） | [storage.md](core/storage.md) |
+| 零依赖单边张量 / KV-Cache 传输引擎（SHM / SENDMSG_ZC / 插件化 RDMA） | [transfer.md](core/transfer.md) |
 | 启动子进程并通过标准输入输出通信 | [process.md](core/process.md) |
 | 日志初始化、级别、文件输出 | [logging.md](core/logging.md) |
 | 错误码、工具函数 | [utils-error.md](core/utils-error.md) |
@@ -102,7 +107,7 @@ This file is generated from every `skill/**/*.md` file. Edit the source files an
 
 | 我想… | 看这个文件 |
 |-------|-----------|
-| task/spawn/channel/mutex/semaphore/wait_group | [coroutine.md](coro/coroutine.md) |
+| task/spawn/channel/mutex/semaphore/wait_group/combinators/async_generator | [coroutine.md](coro/coroutine.md) |
 | 定时器、超时、重试、断路器、速率限制 | [timer-retry.md](coro/timer-retry.md) |
 | 执行器、线程池、阻塞 API/awaitable 桥接 | [executor-bridge.md](coro/executor-bridge.md) |
 
@@ -111,6 +116,7 @@ This file is generated from every `skill/**/*.md` file. Edit the source files an
 | 我想… | 看这个文件 |
 |-------|-----------|
 | HTTP 服务器（路由、SSE、Swagger） | [http-server.md](http/http-server.md) |
+| HTTP 编译期类型注入提取器（`path`/`query`/`state`/`background`） | [http-extractors.md](http/http-extractors.md) |
 | HTTP 客户端（请求、响应、流式） | [http-client.md](http/http-client.md) |
 | HTTP 中间件（认证、限流、CORS 等 17 个） | [http-middleware.md](http/http-middleware.md) |
 | HTTP/3 / QUIC（H3、QPACK、ALPN） | [http3-quic.md](http/http3-quic.md) |
@@ -1952,6 +1958,137 @@ kTLS 主要减少大块发送的用户态记录处理；小 HTTP 响应可能因
 - `examples/core/dtls_echo_server.cpp` — DTLS Echo 服务端示例
 <!-- END SOURCE: skill/core/ssl-tls.md -->
 
+<!-- BEGIN SOURCE: skill/core/storage.md -->
+# Source: `skill/core/storage.md`
+
+# cnetmod.io.storage — 高性能存储底座
+
+> 零侵入、跨平台的异步存储原语，面向数据库（LSM/B+Tree/WAL）、文件服务器和全文/向量检索引擎。
+
+## 核心原则
+
+1. `import std;` 与 `import cnetmod.io.storage;` — 无需任何平台宏判断，业务代码三端统一
+2. 4KB 扇区对齐由 `registered_page_pool` 统一管理，天然兼容 `open_mode::direct`（Linux `O_DIRECT` / Windows `FILE_FLAG_NO_BUFFERING` / macOS `F_NOCACHE`）
+3. Linux `io_uring` 下自动在驱动线程调用 `io_uring_register_buffers` 预注册 DMA 页槽，并使用 `read_fixed` / `write_fixed` 与 `IOSQE_IO_LINK` 链式 `write + fdatasync`；非 `io_uring` 平台自动平滑回退到对齐池 + 原生异步文件操作
+4. 禁止对 `page_lease` 拷贝，采用 move-only RAII 自动归还页槽
+
+## API 签名
+
+```cpp
+export module cnetmod.io.storage;
+
+namespace cnetmod {
+
+export enum class io_priority : std::uint8_t { foreground, wal, background };
+
+export struct page_pool_options {
+    std::size_t page_size  = 4096;
+    std::size_t page_count = 64;
+    std::size_t alignment  = 4096;
+    bool register_with_ring = true;
+};
+
+export class page_lease {
+public:
+    [[nodiscard]] auto valid() const noexcept -> bool;
+    [[nodiscard]] auto data() noexcept -> std::byte*;
+    [[nodiscard]] auto size() const noexcept -> std::size_t;
+    [[nodiscard]] auto is_registered() const noexcept -> bool;
+    [[nodiscard]] auto as_mutable_buffer(std::size_t len = -1) noexcept -> mutable_buffer;
+    [[nodiscard]] auto as_const_buffer(std::size_t len = -1) const noexcept -> const_buffer;
+    void reset() noexcept;
+};
+
+export class registered_page_pool {
+public:
+    registered_page_pool(io_context& ctx, page_pool_options opts = {});
+    [[nodiscard]] auto try_acquire() noexcept -> page_lease;
+    [[nodiscard]] auto acquire() -> task<page_lease>;
+    [[nodiscard]] auto is_ring_registered() const noexcept -> bool;
+};
+
+export class storage_io_batch {
+public:
+    explicit storage_io_batch(std::size_t reserve_count = 0);
+    void add_read(file& f, page_lease& lease, std::uint64_t offset, std::size_t length = 0);
+    void add_write(file& f, page_lease& lease, std::uint64_t offset, std::size_t length = 0);
+    void add_write_and_sync(file& f, page_lease& lease, std::uint64_t offset, std::size_t length = 0);
+    void add_fsync(file& f);
+};
+
+export struct disk_scheduler_options {
+    std::size_t initial_bg_cwnd = 8;
+    std::size_t min_bg_cwnd = 1;
+    std::size_t max_bg_cwnd = 64;
+    std::size_t max_fg_inflight = 256;
+    double target_latency_ratio = 2.0;
+    std::chrono::milliseconds probe_rtt_window{10000};
+    std::uint64_t min_latency_floor_ns = 20'000;
+};
+
+export class adaptive_disk_scheduler {
+public:
+    explicit adaptive_disk_scheduler(io_context& ctx, disk_scheduler_options opts = {}) noexcept;
+    [[nodiscard]] auto read(file& f, page_lease& lease, std::uint64_t offset,
+        std::size_t length = 0, io_priority priority = io_priority::foreground) -> task<storage_io_result>;
+    [[nodiscard]] auto write(file& f, page_lease& lease, std::uint64_t offset,
+        std::size_t length = 0, io_priority priority = io_priority::background) -> task<storage_io_result>;
+    [[nodiscard]] auto write_and_sync(file& f, page_lease& lease, std::uint64_t offset,
+        std::size_t length = 0, io_priority priority = io_priority::wal) -> task<storage_io_result>;
+    [[nodiscard]] auto submit_batch(const storage_io_batch& batch,
+        io_priority priority = io_priority::foreground) -> task<std::vector<storage_io_result>>;
+    [[nodiscard]] auto stats() const noexcept -> disk_scheduler_stats;
+    [[nodiscard]] auto current_bg_cwnd() const noexcept -> std::size_t;
+};
+
+} // namespace cnetmod
+```
+
+## 参数说明
+
+| 参数 / 字段 | 说明 |
+|-------------|------|
+| `page_size` / `page_count` / `alignment` | 单页字节数（默认 4096）、总页数及扇区对齐值 |
+| `register_with_ring` | 是否在 Linux `io_uring` 上自动注册为内核固定 DMA 缓冲区 |
+| `io_priority` | `foreground`（点查/热读）、`wal`（日志刷盘）、`background`（Compaction/大文件落盘） |
+| `target_latency_ratio` | 延迟超过空闲基准 $L_{\min}$ 该倍率时自动乘性收缩 `bg_cwnd`，保护前台尾延迟 |
+| `probe_rtt_window` | 定期刷新 $L_{\min}$ 基准的时间窗口，自适应云盘限流或硬件波动 |
+
+## 可运行示例
+
+```cpp
+import std;
+import cnetmod.core.file;
+import cnetmod.io.io_context;
+import cnetmod.io.storage;
+import cnetmod.coro.task;
+import cnetmod.executor.async_op;
+
+auto wal_append_and_read(cnetmod::io_context& io, cnetmod::file& f,
+    cnetmod::registered_page_pool& pool,
+    cnetmod::adaptive_disk_scheduler& sched) -> cnetmod::task<void>
+{
+    auto page = co_await pool.acquire();
+    std::memset(page.data(), 0x42, page.size());
+
+    // WAL 链式 write_fixed + fdatasync（io_uring 上单次系统调用）
+    auto wr = co_await sched.write_and_sync(f, page, 0, 4096, cnetmod::io_priority::wal);
+    if (!wr)
+        co_return;
+
+    // 批量提交多页读取
+    cnetmod::storage_io_batch batch{1};
+    batch.add_read(f, page, 0, 4096);
+    auto rr = co_await sched.submit_batch(batch, cnetmod::io_priority::foreground);
+    (void)rr;
+}
+```
+
+## CMake 启用方式
+
+属于核心运行时组件 `cnetmod_runtime`，**默认启用，无需额外协议开关**。
+<!-- END SOURCE: skill/core/storage.md -->
+
 <!-- BEGIN SOURCE: skill/core/tcp-socket.md -->
 # Source: `skill/core/tcp-socket.md`
 
@@ -2247,6 +2384,139 @@ auto run_udp(cn::io_context& ctx) -> cn::task<void>
 - `src/protocol/udp.cppm` — udp::udp_socket
 - `examples/core/echo_server.cpp` — TCP Echo 完整示例
 <!-- END SOURCE: skill/core/tcp-socket.md -->
+
+<!-- BEGIN SOURCE: skill/core/transfer.md -->
+# Source: `skill/core/transfer.md`
+
+# cnetmod.io.transfer — 零依赖单边张量 / KV-Cache 传输引擎
+
+> 面向 GPU 服务器算子通信、Prefill-Decode KV-Cache 迁移和跨进程大块零拷贝传输的 C++23 单边批量传输底座，零 CUDA/RDMA 编译期依赖。
+
+## 核心原则
+
+1. `import std;` 与 `import cnetmod.io.transfer;` — 100% 跨 Linux / Windows / macOS
+2. **三层拓扑自动路由**：同进程零系统调用直写 -> 同机跨进程共享内存（`shared_memory_buffer`）零拷贝直写 -> 跨机按 `(host, port)` 复用长连接池 + `io_uring_prep_sendmsg_zc`（单 SQE 最多 64 块离散零拷贝发送）+ `io_uring_prep_readv` 零拷贝直落目标偏移
+3. 支持 `register_page(page_lease&)` 直接复用 `cnetmod.io.storage` 的 4KB 预注册页，打通 NVMe -> 页槽 -> 网络全链路零拷贝
+4. 通过 `transfer_transport` 纯虚插件接口支持外挂 RDMA / GPUDirect / NVLink 后端，上层算子零改动
+
+## API 签名
+
+```cpp
+export module cnetmod.io.transfer;
+
+namespace cnetmod {
+
+export enum class memory_domain : std::uint8_t {
+    host_pageable, host_pinned, shared_memory, device_external
+};
+
+export class shared_memory_buffer {
+public:
+    [[nodiscard]] static auto create(std::string name, std::size_t size)
+        -> std::expected<shared_memory_buffer, std::error_code>;
+    [[nodiscard]] static auto open(std::string name, std::size_t size)
+        -> std::expected<shared_memory_buffer, std::error_code>;
+    [[nodiscard]] auto data() noexcept -> std::byte*;
+    [[nodiscard]] auto size() const noexcept -> std::size_t;
+    [[nodiscard]] auto name() const noexcept -> std::string_view;
+};
+
+export struct transfer_segment {
+    std::uint64_t local_offset = 0;
+    std::uint64_t remote_offset = 0;
+    std::size_t length = 0;
+};
+
+export struct region_ticket {
+    std::string host;
+    std::uint16_t port = 0;
+    std::uint64_t region_id = 0;
+    std::uint64_t size = 0;
+    std::uint64_t auth_token = 0;
+    std::uint64_t process_id = 0;
+    memory_domain domain = memory_domain::host_pageable;
+    std::string shm_name;
+
+    [[nodiscard]] auto to_wire() const -> std::string;
+    [[nodiscard]] static auto from_wire(std::string_view text)
+        -> std::expected<region_ticket, std::error_code>;
+};
+
+export class transfer_transport {
+public:
+    virtual ~transfer_transport() = default;
+    [[nodiscard]] virtual auto name() const noexcept -> std::string_view = 0;
+    [[nodiscard]] virtual auto can_handle(const registered_region_handle& local,
+        const region_ticket& remote) const noexcept -> bool = 0;
+    [[nodiscard]] virtual auto put_batch(const registered_region_handle& local,
+        const region_ticket& remote, std::span<const transfer_segment> segments)
+        -> task<std::expected<std::size_t, std::error_code>> = 0;
+    [[nodiscard]] virtual auto get_batch(const registered_region_handle& local,
+        const region_ticket& remote, std::span<const transfer_segment> segments)
+        -> task<std::expected<std::size_t, std::error_code>> = 0;
+};
+
+export class transfer_engine {
+public:
+    explicit transfer_engine(io_context& ctx, transfer_engine_options opts = {});
+    [[nodiscard]] auto listen(std::string_view host = "127.0.0.1", std::uint16_t port = 0)
+        -> std::expected<void, std::error_code>;
+    auto serve() -> task<void>;
+    void stop() noexcept;
+
+    [[nodiscard]] auto register_memory(void* base, std::size_t size,
+        memory_domain domain = memory_domain::host_pageable, std::string shm_name = {})
+        -> registered_region_handle;
+    [[nodiscard]] auto register_page(page_lease& lease) -> registered_region_handle;
+    [[nodiscard]] auto register_shared_memory(shared_memory_buffer& shm) -> registered_region_handle;
+    void unregister_memory(std::uint64_t region_id) noexcept;
+    void add_transport_plugin(std::shared_ptr<transfer_transport> plugin);
+
+    [[nodiscard]] auto put_batch(const registered_region_handle& local,
+        const region_ticket& remote, std::span<const transfer_segment> segments)
+        -> task<std::expected<std::size_t, std::error_code>>;
+    [[nodiscard]] auto get_batch(const registered_region_handle& local,
+        const region_ticket& remote, std::span<const transfer_segment> segments)
+        -> task<std::expected<std::size_t, std::error_code>>;
+    [[nodiscard]] auto stats() const noexcept -> transfer_stats;
+};
+
+} // namespace cnetmod
+```
+
+## 参数说明
+
+| 参数 / 字段 | 说明 |
+|-------------|------|
+| `transfer_segment` | 离散块描述符：`(local_offset, remote_offset, length)`，支持零拼接批量发散/聚集 |
+| `region_ticket` | 带 `auth_token` 与边界信息的远端区域能力令牌，可通过 HTTP/gRPC/Redis 控制面传递 |
+| `enable_send_zc` / `send_zc_threshold` | 是否在 Linux `io_uring` 上启用 `SENDMSG_ZC` 零拷贝及字节阈值（默认 16KB） |
+| `max_idle_connections_per_peer` | 按 `(host, port)` 复用的长连接池上限（默认 8） |
+| `add_transport_plugin` | 注册外部 RDMA / GPUDirect 传输插件，优先于内置 SHM/TCP 路由 |
+
+## 可运行示例
+
+```cpp
+import std;
+import cnetmod.io.io_context;
+import cnetmod.io.transfer;
+import cnetmod.coro.task;
+
+auto transfer_kv_blocks(cnetmod::transfer_engine& engine,
+    const cnetmod::registered_region_handle& local_kv,
+    const cnetmod::region_ticket& remote_kv,
+    std::span<const cnetmod::transfer_segment> blocks) -> cnetmod::task<void>
+{
+    // 一次提交多个非连续 KV-Cache 块直写远端偏移（同机自动走 SHM，跨机走长连接池 + SENDMSG_ZC）
+    auto bytes = co_await engine.put_batch(local_kv, remote_kv, blocks);
+    (void)bytes;
+}
+```
+
+## CMake 启用方式
+
+属于核心运行时组件 `cnetmod_runtime`，**默认启用，无需额外协议开关**。
+<!-- END SOURCE: skill/core/transfer.md -->
 
 <!-- BEGIN SOURCE: skill/core/utils-error.md -->
 # Source: `skill/core/utils-error.md`
@@ -2905,6 +3175,56 @@ async_unique_lock_guard wg(rw, std::adopt_lock);
 
 - `examples/concurrency/channel_demo.cpp` — channel 生产者/消费者模式
 - `examples/concurrency/mutex_demo.cpp` — async_mutex 保护共享状态
+
+## 协程组合子与流式生成器（`cnetmod.coro.combinators` & `cnetmod.coro.generator`）
+
+均已由 `import cnetmod.coro;` 聚合导出，也可单独 `import cnetmod.coro.combinators;` / `import cnetmod.coro.generator;`。
+
+### 组合子与管道语法糖（`cnetmod.coro.combinators`）
+
+```cpp
+// 同步入口等待单个协程完成（适合 main/CLI/测试）
+auto val = cnetmod::sync_await(*io, my_task());
+
+// 动态批量并发（保序）与有界并发窗口
+auto all = co_await cnetmod::when_all_vec(*io, std::move(tasks));
+auto bounded = co_await cnetmod::when_all_windowed(*io, std::move(factories), /*max_concurrency=*/8);
+
+// 竞速：返回最快完成项并自动取消其余兄弟任务
+auto fastest = co_await cnetmod::race(*io, std::move(factories));
+
+// `|` 管道适配器：超时、截止时间、指数退避重试、链式映射
+auto res = co_await (
+    fetch_user(id)
+    | cnetmod::timeout_after(*io, std::chrono::seconds{2})
+    | cnetmod::then([](auto r) { return transform(std::move(r)); })
+);
+auto retried = co_await (
+    [&]() { return call_remote(); }
+    | cnetmod::retry_with(*io, cnetmod::retry_options{.max_attempts = 3})
+);
+```
+
+### 异步流式生成器（`cnetmod.coro.generator`）
+
+```cpp
+auto stream_items(cnetmod::io_context& io) -> cnetmod::async_generator<int>
+{
+    for (int i = 1; i <= 100; ++i)
+    {
+        co_await cnetmod::async_sleep(io, std::chrono::milliseconds{1});
+        co_yield i;
+    }
+}
+
+// 惰性管道：`take(3)` 满足后立即销毁上游协程帧，停止生产
+auto vals = co_await (
+    stream_items(*io)
+    | cnetmod::filter([](int x) { return x % 2 == 0; })
+    | cnetmod::map([](int x) { return x * 10; })
+    | cnetmod::take(3)
+).collect(); // [20, 40, 60]
+```
 <!-- END SOURCE: skill/coro/coroutine.md -->
 
 <!-- BEGIN SOURCE: skill/coro/executor-bridge.md -->
@@ -7331,6 +7651,20 @@ auto main() -> int
 - `examples/redis/redis_pool.cpp` — 连接池：单/多线程获取连接
 - `examples/redis/redis_sharded_pool.cpp` — 分片连接池 + server_context 多核场景
 - `examples/http/multicore_http.cpp` — `server_context` 多核架构参考
+
+## Pub/Sub & RESP3 推送流（`client::pushes`）
+
+除单次 `co_await client.receive_push()` 外，支持 `async_generator` 持续消费推送流：
+
+```cpp
+auto client::pushes(cancel_token* = nullptr)
+    -> async_generator<std::expected<std::vector<resp3_node>, std::string>>;
+```
+
+```cpp
+auto stream = cli.pushes(&cancel) | cnetmod::take(10);
+while (auto push = co_await stream.next()) { /* 处理 *push */ }
+```
 <!-- END SOURCE: skill/database/redis.md -->
 
 <!-- BEGIN SOURCE: skill/http/http-client.md -->
@@ -7987,6 +8321,115 @@ streams during the handshake; if the server rejects 0-RTT, those streams are
 reset and the request is retried once at 1-RTT. Non-idempotent methods are
 never replayed.
 <!-- END SOURCE: skill/http/http-client.md -->
+
+<!-- BEGIN SOURCE: skill/http/http-extractors.md -->
+# Source: `skill/http/http-extractors.md`
+
+# HTTP 编译期类型注入提取器（Typed Extractors）
+
+> 零运行时反射、零样板代码的 C++23 类型驱动 HTTP Handler：`path<T>`、`query<T>`、`header`、`state<T>`、`background` 与开放式 `from_request<T>`。
+
+**模块导入**: `import cnetmod.protocol.http.extractors;`
+**源码**: `src/protocol/http/server/extractors.cppm`
+**单测**: `testing/tests/test_http_extractors.cpp`
+
+---
+
+## 核心组件
+
+| 类型 / 工具 | 用途 | 失败行为 |
+|---|---|---|
+| `path<T>` | 提取单参数路由的唯一路径参数（如 `/posts/:id`） | 自动返回 `400 Bad Request` JSON |
+| `path<T, "name">` | 按名提取多参数路由的指定路径参数（支持 `std::from_chars` 整型/浮点、`std::string`、`std::string_view`、`bool`） | 自动返回 `400 Bad Request` JSON |
+| `query<T, "name">` | 提取必填 URL 查询参数 | 缺失或格式非法返回 `400` JSON |
+| `query<std::optional<T>, "name">` | 提取可选 URL 查询参数 | 缺失返回 `std::nullopt`；格式非法返回 `400` |
+| `header<"Name">` | 提取指定 HTTP 请求头（返回 `std::string_view`） | 缺失返回空视图 |
+| `state<T>` | 按类型提取通过 `typed_router::provide()` / `emplace()` 注入的服务或请求级 `request_scope` 依赖 | 未注册返回 `500 Internal Server Error` JSON |
+| `background` | 绑定当前 `req.io_ctx()` 的后台协程调度器；`bg.dispatch(...)` 内置 `spawn_guarded` 异常隔离与按值协程帧托管 | 后台异常自动记入 `logger::error`，不终止进程 |
+| `json_response` / `text_response` | Handler 直接返回值类型（`ok` / `created` / `accepted`），免手写 `req.json(...)` | 支持 `std::expected<R, extraction_error>` 返回自定义错误码 |
+
+---
+
+## 标准用法（`typed_router`）
+
+```cpp
+import std;
+import cnetmod.coro;
+import cnetmod.protocol.http;
+import cnetmod.protocol.http.extractors;
+
+namespace cn = cnetmod;
+using namespace cnetmod::http;
+
+router base;
+typed_router app{base};
+app.provide(post_repo);
+app.provide(redis_board);
+
+// POST /posts/:id/like —— 先秒回 202，后台异步协程处理事件
+app.post("/posts/:id/like", [](
+    path<std::int64_t>     id,
+    state<post_repository> posts,
+    state<redis_board>     board,
+    background             bg
+) -> cn::task<json_response> {
+    co_await posts->increment_like(*id);
+    auto score = co_await board->zincrby("leaderboard", 1, *id);
+
+    // 传入捕获协程 lambda 无需末尾 IIFE `()`，内部按值托管协程帧，杜绝悬空引用
+    bg.dispatch([posts, post_id = *id]() -> cn::task<void> {
+        co_await posts->publish_like_event(post_id);
+    });
+
+    co_return json_response::accepted(
+        std::format(R"({{"post_id":{},"likes":{}}})", *id, score));
+});
+
+// GET /leaderboard?top=10
+app.get("/leaderboard", [](
+    query<std::optional<int>, "top"> top,
+    state<post_repository>           posts,
+    state<redis_board>               board
+) -> cn::task<json_response> {
+    auto ids  = co_await board->top_ids("leaderboard", top->value_or(10));
+    auto rows = co_await posts->find_by_ids(ids);
+    co_return json_response::ok(serialize_leaderboard(rows));
+});
+```
+
+---
+
+## 自定义提取器（`from_request<T>`）
+
+业务层可为任意领域对象（如认证用户、租户上下文、Repository 门面）特化 `cnetmod::http::from_request<T>`：
+
+```cpp
+struct auth_user { std::string name; };
+
+template <>
+struct cnetmod::http::from_request<auth_user>
+{
+    static auto extract(request_context& req)
+        -> std::expected<auth_user, extraction_error>
+    {
+        auto token = req.get_header("X-User");
+        if (token.empty())
+            return std::unexpected(extraction_error{status::unauthorized, "missing X-User"});
+        return auth_user{std::string(token)};
+    }
+};
+```
+
+---
+
+## 最佳实践（Do / Don't）
+
+| Do | Don't |
+|---|---|
+| 业务 CRUD、聚合查询、异步通知接口优先使用 `typed_router` + 提取器 | 在业务 Handler 中反复手写 `std::stoll(std::string(req.param("id")))` |
+| 后台异步任务使用 `bg.dispatch([val = ...]() -> task<void> { ... })` 按值捕获 | 在 `bg.dispatch(...)` 中按引用捕获请求局部变量或 `request_context&`（请求返回后即销毁） |
+| 极致跑分或静态纯文本热路径继续使用 `router::get_sync` / `get_prepared` | 把 `typed_router` 套在不需要参数解析的基准测试空响应路径上 |
+<!-- END SOURCE: skill/http/http-extractors.md -->
 
 <!-- BEGIN SOURCE: skill/http/http-middleware.md -->
 # Source: `skill/http/http-middleware.md`
@@ -9826,6 +10269,27 @@ auto main() -> int {
 - `examples/http/websocket_upgrade_demo.cpp` — HTTP 升级至 WebSocket
 - `examples/http/multicore_http.cpp` — 多核 server_context + pool 卸载完整示例
 - `examples/http/tfb_benchmark.cpp` — TechEmpower 基准测试（多核 + 数据库连接池）
+
+## SSE 背压直通 `async_generator`（`sse_stream::pipe_from`）
+
+`http::sse_stream` 支持直接消费任意 `async_generator<std::string>`（如 OpenAI `chat_chunks`、Kafka `records`），客户端断开时立即停止拉取并销毁上游生成器：
+
+```cpp
+auto sse_stream::pipe_from(async_generator<std::string> source,
+    std::string_view event = {}, bool finish_on_end = true) -> task<bool>;
+```
+
+```cpp
+routes.post("/chat/stream", [&](http::request_context& ctx) -> cnetmod::task<void> {
+    http::sse_stream sse{ctx};
+    (void)co_await sse.pipe_from(
+        openai_cli.chat_chunks(std::move(req))
+        | cnetmod::filter([](const auto& c) { return c && !c->delta_content.empty(); })
+        | cnetmod::map([](auto c) { return std::move(c->delta_content); }),
+        "token"
+    );
+});
+```
 <!-- END SOURCE: skill/http/http-server.md -->
 
 <!-- BEGIN SOURCE: skill/http/http3-quic.md -->
@@ -12459,9 +12923,15 @@ export import cnetmod.core.error;
 export import cnetmod.core.my_feature;   // ← 新增
 ```
 
-### 步骤 4：CMake 自动收集
+### 步骤 4：同步显式源文件清单（`cmake/Sources.cmake`）
 
-根 `CMakeLists.txt` 使用 `file(GLOB_RECURSE ... "src/*.cppm")` 和 `file(GLOB_RECURSE ... "src/*.cpp")` 自动收集源文件，**无需手动注册**。重新 configure 即可识别新文件。
+根 `CMakeLists.txt` 通过显式清单 `cmake/Sources.cmake` 收集 `src/` 下的模块与实现文件（已移除 `GLOB_RECURSE CONFIGURE_DEPENDS` 以消除增量构建目录扫描开销）。新增、重命名或删除 `.cppm` / `.ixx` / `.cpp` 文件后，运行以下命令刷新清单：
+
+```bash
+python tools/sync_cmake_sources.py
+# 校验清单是否同步（可用于 CI 检查）：
+python tools/sync_cmake_sources.py --check
+```
 
 ## 新增协议模块
 
@@ -15095,6 +15565,17 @@ int main() {
 ## 参考示例
 
 - `examples/grpc/security_interceptor.cpp` — mTLS + Bearer Token 拦截器
+
+## `async_generator` 流式 RPC 消费
+
+`cnetmod::grpc::client` 新增拉取式流接口，可直接与 `| filter | map | take(n)` 组合：
+
+```cpp
+[[nodiscard]] auto server_stream_messages(unary_request req)
+    -> async_generator<std::expected<byte_buffer, status>>;
+[[nodiscard]] auto bidi_stream_messages(streaming_request req)
+    -> async_generator<std::expected<byte_buffer, status>>;
+```
 <!-- END SOURCE: skill/protocols/grpc.md -->
 
 <!-- BEGIN SOURCE: skill/protocols/kafka.md -->
@@ -15615,6 +16096,25 @@ auto main() -> int {
 - `examples/kafka/consumer_service.hpp` — 消费组消费者，手动提交偏移量
 - `examples/kafka/kafka_application.hpp` — 应用生命周期编排
 - `examples/kafka/kafka_config.hpp` — 环境变量配置读取
+
+## `async_generator` 惰性消费流（`consumer::records`）
+
+除手动循环 `co_await consumer.poll()` 外，可直接以 `async_generator` 拉取单条记录流（自动跨 batch 拉取，取消 / `close()` / `| take(n)` 提前停止时不再继续 `poll()`）：
+
+```cpp
+auto consumer::records(cancel_token* = nullptr) -> async_generator<result<consumed_record>>;
+```
+
+```cpp
+auto stream = consumer.records(&cancel)
+    | cnetmod::filter([](const auto& r) { return r && r->offset >= start_offset; })
+    | cnetmod::take(100);
+while (auto item = co_await stream.next())
+{
+    if (*item)
+        co_await consumer.commit(**item);
+}
+```
 <!-- END SOURCE: skill/protocols/kafka.md -->
 
 <!-- BEGIN SOURCE: skill/protocols/modbus.md -->
@@ -16509,6 +17009,21 @@ opts.persistence = {
 
 - `examples/mqtt/mqtt_demo.cpp` — Broker + Client：QoS/Retained/Will/Sync/Reconnect/ACL/Shared/v5 Properties
 - `testing/bench/bench_mqtt.cpp` — 多核 broker 基准测试（server_context 多 worker）
+
+## `async_generator` 订阅消息流（`client::messages`）
+
+除 `on_message` 回调外，支持有界 `channel` 驱动的拉取式消息流（调用 `messages()` 即完成 eager 注册，在 `connect()`/`subscribe()` 前调用也不会漏消息，断连或提前销毁自动注销）：
+
+```cpp
+auto client::messages(std::size_t buffer_capacity = 64) -> async_generator<publish_message>;
+```
+
+```cpp
+auto stream = cli.messages(64) | cnetmod::take(20);
+co_await cli.connect(opts);
+co_await cli.subscribe("sensors/#");
+while (auto msg = co_await stream.next()) { /* 处理 *msg */ }
+```
 <!-- END SOURCE: skill/protocols/mqtt.md -->
 
 <!-- BEGIN SOURCE: skill/protocols/openai-mail-dns.md -->
@@ -17542,6 +18057,26 @@ auto run_dns_server(cn::io_context& ctx) -> cn::task<void> {
 - **Do**: DNS 查询使用 `make_query` 构建标准查询，避免手动构造 message
 - **Don't**: 不要在 OpenAI `chat_stream` 回调中执行耗时操作，会阻塞 SSE 解析
 - **Don't**: DNS `udp_client` 单次查询限制 512 字节，大响应需用 `tcp_client`
+
+## OpenAI `async_generator` 拉取式流接口
+
+`cnetmod::openai::client` 除原有 `chat_stream` / `chat_stream_async` / `responses_stream` 回调接口外，还提供 C++23 `async_generator` 流接口（提前 `break` 或 `| take(n)` 时 RAII 自动关闭连接）：
+
+```cpp
+auto chat_chunks(chat_request req) -> async_generator<std::expected<chat_chunk, std::string>>;
+auto chat_chunks(chat_request req, cancel_token& cancellation) -> async_generator<std::expected<chat_chunk, std::string>>;
+auto responses_deltas(response_request req) -> async_generator<std::expected<std::string, std::string>>;
+auto responses_deltas(response_request req, cancel_token& cancellation) -> async_generator<std::expected<std::string, std::string>>;
+```
+
+```cpp
+auto tokens = co_await (
+    api.chat_chunks(std::move(req))
+    | cnetmod::filter([](const auto& r) { return r && !r->delta_content.empty(); })
+    | cnetmod::map([](auto r) { return std::move(r->delta_content); })
+    | cnetmod::take(32)
+).collect();
+```
 <!-- END SOURCE: skill/protocols/openai-mail-dns.md -->
 
 <!-- BEGIN SOURCE: skill/protocols/raft.md -->
@@ -19321,6 +19856,24 @@ auto chat_handler(ws::ws_context& ctx) -> cn::task<void> {
 - `examples/websocket/ws_demo.cpp` — 底层 connection + cnetmod task/spawn 并发
 - `examples/websocket/hight_ws.cpp` — 高层 server 路由注册 + client
 - `examples/websocket/multicore_ws.cpp` — server_context 多核分发
+
+## `async_generator` 消息流（`connection::messages` / `client::messages`）
+
+除循环 `co_await async_recv()` / `co_await recv()` 外，支持直接以 `async_generator` 拉取消息流（对端正常关闭时自动结束流）：
+
+```cpp
+auto connection::messages() -> async_generator<std::expected<ws_message, std::error_code>>;
+auto client::messages() -> async_generator<std::expected<ws_message, std::error_code>>;
+```
+
+```cpp
+auto texts = co_await (
+    cli.messages()
+    | cnetmod::filter([](const auto& r) { return r && r->op == ws::opcode::text; })
+    | cnetmod::map([](auto r) { return std::string{r->as_string()}; })
+    | cnetmod::take(10)
+).collect();
+```
 <!-- END SOURCE: skill/protocols/websocket.md -->
 
 <!-- BEGIN SOURCE: skill/security/security-jwt.md -->

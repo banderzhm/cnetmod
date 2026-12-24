@@ -431,3 +431,18 @@ opts.persistence = {
 
 - `examples/mqtt/mqtt_demo.cpp` — Broker + Client：QoS/Retained/Will/Sync/Reconnect/ACL/Shared/v5 Properties
 - `testing/bench/bench_mqtt.cpp` — 多核 broker 基准测试（server_context 多 worker）
+
+## `async_generator` 订阅消息流（`client::messages`）
+
+除 `on_message` 回调外，支持有界 `channel` 驱动的拉取式消息流（调用 `messages()` 即完成 eager 注册，在 `connect()`/`subscribe()` 前调用也不会漏消息，断连或提前销毁自动注销）：
+
+```cpp
+auto client::messages(std::size_t buffer_capacity = 64) -> async_generator<publish_message>;
+```
+
+```cpp
+auto stream = cli.messages(64) | cnetmod::take(20);
+co_await cli.connect(opts);
+co_await cli.subscribe("sensors/#");
+while (auto msg = co_await stream.next()) { /* 处理 *msg */ }
+```
