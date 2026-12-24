@@ -158,10 +158,11 @@ auto validate_segments(std::size_t local_size, std::size_t remote_size,
 }
 
 #ifdef CNETMOD_HAS_IO_URING
-// Try io_uring IORING_OP_SEND_ZC for a single large buffer; falls back gracefully
-// when the running kernel does not support SEND_ZC (e.g. older WSL2 / container).
-auto try_uring_send_zc(io_uring_context& uring_ctx, socket& sock,
-    const void* data, std::size_t len)
+// Batched zero-copy scatter-gather send via io_uring_prep_sendmsg_zc:
+// submits up to 64 non-contiguous segments in a SINGLE SQE and awaits ONE
+// IORING_CQE_F_NOTIF completion for the whole batch (strict TCP stream order).
+auto try_uring_sendmsg_zc_batch(io_uring_context& uring_ctx, socket& sock,
+    std::span<::iovec> iovs)
     -> task<std::expected<std::size_t, std::error_code>>
 {
     struct zc_state
@@ -169,10 +170,12 @@ auto try_uring_send_zc(io_uring_context& uring_ctx, socket& sock,
         uring_overlapped ov{};
         std::coroutine_handle<> waiter{};
         int32_t send_res = 0;
-        bool has_send = false;
-        bool waiting_notif = false;
         bool done = false;
     };
+
+    ::msghdr msg{};
+    msg.msg_iov = iovs.data();
+    msg.msg_iovlen = iovs.size();
 
     zc_state state{};
     state.ov.completion_context = &state;
@@ -181,7 +184,6 @@ auto try_uring_send_zc(io_uring_context& uring_ctx, socket& sock,
         auto& st = *static_cast<zc_state*>(ov.completion_context);
         if ((flags & IORING_CQE_F_NOTIF) != 0U)
         {
-            st.waiting_notif = false;
             st.done = true;
             if (st.waiter)
             {
@@ -192,13 +194,8 @@ auto try_uring_send_zc(io_uring_context& uring_ctx, socket& sock,
             return;
         }
         st.send_res = res;
-        st.has_send = true;
         if ((flags & IORING_CQE_F_MORE) != 0U)
-        {
-            // Kernel still holds DMA reference to buffer until NOTIF CQE arrives.
-            st.waiting_notif = true;
-            return;
-        }
+            return; // Wait for final NOTIF CQE before releasing buffers
         st.done = true;
         if (st.waiter)
         {
@@ -212,8 +209,8 @@ auto try_uring_send_zc(io_uring_context& uring_ctx, socket& sock,
     if (sqe == nullptr)
         co_return std::unexpected(make_error_code(errc::no_buffer_space));
 
-    ::io_uring_prep_send_zc(sqe, static_cast<int>(sock.native_handle()),
-        data, len, MSG_NOSIGNAL, 0);
+    ::io_uring_prep_sendmsg_zc(sqe, static_cast<int>(sock.native_handle()),
+        &msg, MSG_NOSIGNAL);
     ::io_uring_sqe_set_data(sqe, &state.ov);
 
     if (auto sub = uring_ctx.submit(); !sub)
@@ -237,6 +234,83 @@ auto try_uring_send_zc(io_uring_context& uring_ctx, socket& sock,
     if (state.send_res < 0)
         co_return std::unexpected(make_error_code(from_native_error(-state.send_res)));
     co_return static_cast<std::size_t>(state.send_res);
+}
+
+// Batched scatter-read directly into up to 64 destination iovecs in one SQE.
+auto uring_readv_once(io_uring_context& uring_ctx, socket& sock,
+    std::span<::iovec> iovs)
+    -> task<std::expected<std::size_t, std::error_code>>
+{
+    struct rv_state
+    {
+        uring_overlapped ov{};
+        std::coroutine_handle<> waiter{};
+        int32_t res = 0;
+        bool done = false;
+    };
+
+    rv_state state{};
+    state.ov.completion_context = &state;
+    state.ov.completion = [](uring_overlapped& ov, int32_t res, std::uint32_t) noexcept
+    {
+        auto& st = *static_cast<rv_state*>(ov.completion_context);
+        st.res = res;
+        st.done = true;
+        if (st.waiter)
+        {
+            auto h = st.waiter;
+            st.waiter = {};
+            h.resume();
+        }
+    };
+
+    auto* sqe = uring_ctx.prepare_sqe();
+    if (sqe == nullptr)
+        co_return std::unexpected(make_error_code(errc::no_buffer_space));
+
+    ::io_uring_prep_readv(sqe, static_cast<int>(sock.native_handle()),
+        iovs.data(), static_cast<unsigned>(iovs.size()), 0);
+    ::io_uring_sqe_set_data(sqe, &state.ov);
+
+    if (auto sub = uring_ctx.submit(); !sub)
+        co_return std::unexpected(sub.error());
+
+    struct rv_awaiter
+    {
+        rv_state& st;
+        auto await_ready() const noexcept -> bool { return st.done; }
+        auto await_suspend(std::coroutine_handle<> h) noexcept -> bool
+        {
+            if (st.done)
+                return false;
+            st.waiter = h;
+            return true;
+        }
+        void await_resume() const noexcept {}
+    };
+    co_await rv_awaiter{state};
+
+    if (state.res < 0)
+        co_return std::unexpected(make_error_code(from_native_error(-state.res)));
+    co_return static_cast<std::size_t>(state.res);
+}
+
+void advance_iovecs(std::vector<::iovec>& iovs, std::size_t& head, std::size_t bytes) noexcept
+{
+    while (head < iovs.size() && bytes > 0)
+    {
+        if (bytes >= iovs[head].iov_len)
+        {
+            bytes -= iovs[head].iov_len;
+            ++head;
+        }
+        else
+        {
+            iovs[head].iov_base = static_cast<std::byte*>(iovs[head].iov_base) + bytes;
+            iovs[head].iov_len -= bytes;
+            bytes = 0;
+        }
+    }
 }
 #endif
 
@@ -540,6 +614,52 @@ void transfer_engine::stop() noexcept
     stopped_.store(true, std::memory_order_relaxed);
     if (listener_.is_open())
         listener_.close();
+    peer_pool_.clear();
+}
+
+auto transfer_engine::acquire_peer_socket(const std::string& host,
+    std::uint16_t port, bool& reused)
+    -> task<std::expected<socket, std::error_code>>
+{
+    reused = false;
+    const auto key = std::format("{}:{}", host, port);
+    auto it = peer_pool_.find(key);
+    if (it != peer_pool_.end())
+    {
+        while (!it->second.empty())
+        {
+            auto sock = std::move(it->second.back());
+            it->second.pop_back();
+            if (sock.is_open())
+            {
+                reused = true;
+                ++stats_.pooled_conn_hits;
+                co_return std::move(sock);
+            }
+        }
+    }
+
+    auto ip = ip_address::from_string(host);
+    if (!ip)
+        co_return std::unexpected(ip.error());
+    auto sock = socket::create(address_family::ipv4, socket_type::stream);
+    if (!sock)
+        co_return std::unexpected(sock.error());
+    (void)sock->apply_options({.non_blocking = true, .no_delay = true});
+    if (auto c = co_await async_connect(ctx_, *sock, endpoint{*ip, port}); !c)
+        co_return std::unexpected(c.error());
+    co_return std::move(*sock);
+}
+
+void transfer_engine::release_peer_socket(const std::string& host,
+    std::uint16_t port, socket sock) noexcept
+{
+    if (!sock.is_open() || opts_.max_idle_connections_per_peer == 0)
+        return;
+    const auto key = std::format("{}:{}", host, port);
+    auto& vec = peer_pool_[key];
+    if (vec.size() < opts_.max_idle_connections_per_peer)
+        vec.push_back(std::move(sock));
 }
 
 auto transfer_engine::serve() -> task<void>
@@ -667,15 +787,42 @@ auto transfer_engine::handle_connection(socket peer) -> task<void>
 
         if (hdr.op == static_cast<std::uint32_t>(wire_op::put_batch))
         {
-            // Zero bounce copy: read payload directly into target registered region offsets!
-            for (const auto& d : descs)
+            // Zero bounce copy: scatter-read payload directly into target registered region offsets!
+#ifdef CNETMOD_HAS_IO_URING
+            if (auto* uring_ctx = dynamic_cast<io_uring_context*>(&ctx_);
+                uring_ctx != nullptr && !descs.empty())
             {
-                if (d.length == 0)
-                    continue;
-                auto rr = co_await read_exact(ctx_, peer,
-                    reg.base + d.remote_offset, static_cast<std::size_t>(d.length));
-                if (!rr)
-                    co_return;
+                std::vector<::iovec> iovs;
+                iovs.reserve(descs.size());
+                for (const auto& d : descs)
+                {
+                    if (d.length > 0)
+                        iovs.push_back({reg.base + d.remote_offset,
+                            static_cast<std::size_t>(d.length)});
+                }
+                std::size_t head = 0;
+                while (head < iovs.size())
+                {
+                    const std::size_t chunk = std::min<std::size_t>(64U, iovs.size() - head);
+                    auto n = co_await uring_readv_once(*uring_ctx, peer,
+                        std::span<::iovec>{iovs.data() + head, chunk});
+                    if (!n || *n == 0)
+                        co_return;
+                    advance_iovecs(iovs, head, *n);
+                }
+            }
+            else
+#endif
+            {
+                for (const auto& d : descs)
+                {
+                    if (d.length == 0)
+                        continue;
+                    auto rr = co_await read_exact(ctx_, peer,
+                        reg.base + d.remote_offset, static_cast<std::size_t>(d.length));
+                    if (!rr)
+                        co_return;
+                }
             }
             wire_ack ok_ack{.status_code = 0, .bytes = expected_bytes};
             auto wr = co_await async_write_all(ctx_, peer, const_buffer{&ok_ack, sizeof(ok_ack)});
@@ -685,20 +832,61 @@ auto transfer_engine::handle_connection(socket peer) -> task<void>
         else if (hdr.op == static_cast<std::uint32_t>(wire_op::get_batch))
         {
             wire_ack ok_ack{.status_code = 0, .bytes = expected_bytes};
-            std::vector<const_buffer> gather;
-            gather.reserve(1U + descs.size());
-            gather.push_back(const_buffer{&ok_ack, sizeof(ok_ack)});
-            for (const auto& d : descs)
+#ifdef CNETMOD_HAS_IO_URING
+            if (auto* uring_ctx = dynamic_cast<io_uring_context*>(&ctx_);
+                uring_ctx != nullptr && opts_.enable_send_zc &&
+                expected_bytes >= opts_.send_zc_threshold)
             {
-                if (d.length > 0)
-                    gather.push_back(const_buffer{reg.base + d.remote_offset,
-                        static_cast<std::size_t>(d.length)});
-            }
-            for (const auto& buf : gather)
-            {
-                auto wr = co_await async_write_all(ctx_, peer, buf);
-                if (!wr)
+                if (auto wr = co_await async_write_all(ctx_, peer,
+                        const_buffer{&ok_ack, sizeof(ok_ack)}); !wr)
                     co_return;
+                std::vector<::iovec> iovs;
+                iovs.reserve(descs.size());
+                for (const auto& d : descs)
+                {
+                    if (d.length > 0)
+                        iovs.push_back({reg.base + d.remote_offset,
+                            static_cast<std::size_t>(d.length)});
+                }
+                std::size_t head = 0;
+                bool zc_ok = true;
+                while (head < iovs.size() && zc_ok)
+                {
+                    const std::size_t chunk = std::min<std::size_t>(64U, iovs.size() - head);
+                    auto zr = co_await try_uring_sendmsg_zc_batch(*uring_ctx, peer,
+                        std::span<::iovec>{iovs.data() + head, chunk});
+                    if (!zr || *zr == 0)
+                    {
+                        zc_ok = false;
+                        break;
+                    }
+                    advance_iovecs(iovs, head, *zr);
+                }
+                while (head < iovs.size())
+                {
+                    auto wr = co_await async_write_all(ctx_, peer,
+                        const_buffer{iovs[head].iov_base, iovs[head].iov_len});
+                    if (!wr)
+                        co_return;
+                    ++head;
+                }
+            }
+            else
+#endif
+            {
+                if (auto wr = co_await async_write_all(ctx_, peer,
+                        const_buffer{&ok_ack, sizeof(ok_ack)}); !wr)
+                    co_return;
+                for (const auto& d : descs)
+                {
+                    if (d.length == 0)
+                        continue;
+                    auto wr = co_await async_write_all(ctx_, peer,
+                        const_buffer{reg.base + d.remote_offset,
+                            static_cast<std::size_t>(d.length)});
+                    if (!wr)
+                        co_return;
+                }
             }
         }
         else
@@ -710,51 +898,69 @@ auto transfer_engine::handle_connection(socket peer) -> task<void>
 
 auto transfer_engine::send_segments_network(socket& sock,
     const registered_region_handle& local,
-    std::span<const transfer_segment> segments, bool use_zc)
+    std::span<const transfer_segment> segments, std::size_t total_bytes, bool use_zc)
     -> task<std::expected<std::size_t, std::error_code>>
 {
     std::size_t total_sent = 0;
+
+#ifdef CNETMOD_HAS_IO_URING
+    if (use_zc && total_bytes >= opts_.send_zc_threshold && !segments.empty())
+    {
+        if (auto* uring_ctx = dynamic_cast<io_uring_context*>(&ctx_))
+        {
+            std::vector<::iovec> iovs;
+            iovs.reserve(segments.size());
+            for (const auto& seg : segments)
+            {
+                if (seg.length > 0)
+                    iovs.push_back({
+                        const_cast<std::byte*>(local.base + seg.local_offset),
+                        seg.length});
+            }
+
+            std::size_t head = 0;
+            while (head < iovs.size())
+            {
+                const std::size_t chunk = std::min<std::size_t>(64U, iovs.size() - head);
+                auto zr = co_await try_uring_sendmsg_zc_batch(*uring_ctx, sock,
+                    std::span<::iovec>{iovs.data() + head, chunk});
+                if (!zr)
+                {
+                    // Transparent fallback for remaining iovecs if kernel rejects SENDMSG_ZC
+                    while (head < iovs.size())
+                    {
+                        auto wr = co_await async_write_all(ctx_, sock,
+                            const_buffer{iovs[head].iov_base, iovs[head].iov_len});
+                        if (!wr)
+                            co_return std::unexpected(wr.error());
+                        total_sent += iovs[head].iov_len;
+                        ++head;
+                    }
+                    co_return total_sent;
+                }
+                if (*zr == 0)
+                    co_return std::unexpected(make_error_code(errc::connection_reset));
+                total_sent += *zr;
+                ++stats_.send_zc_ops;
+                advance_iovecs(iovs, head, *zr);
+            }
+            co_return total_sent;
+        }
+    }
+#else
+    (void)total_bytes;
+    (void)use_zc;
+#endif
+
     for (const auto& seg : segments)
     {
         if (seg.length == 0)
             continue;
-        const std::byte* ptr = local.base + seg.local_offset;
-        std::size_t remaining = seg.length;
-
-#ifdef CNETMOD_HAS_IO_URING
-        if (use_zc && remaining >= opts_.send_zc_threshold)
-        {
-            if (auto* uring_ctx = dynamic_cast<io_uring_context*>(&ctx_))
-            {
-                while (remaining > 0)
-                {
-                    auto zr = co_await try_uring_send_zc(*uring_ctx, sock, ptr, remaining);
-                    if (!zr)
-                    {
-                        // Transparent fallback if kernel rejects SEND_ZC (EOPNOTSUPP / EINVAL)
-                        use_zc = false;
-                        break;
-                    }
-                    if (*zr == 0)
-                        co_return std::unexpected(make_error_code(errc::connection_reset));
-                    ptr += *zr;
-                    remaining -= *zr;
-                    total_sent += *zr;
-                    ++stats_.send_zc_ops;
-                }
-            }
-        }
-#else
-        (void)use_zc;
-#endif
-
-        if (remaining > 0)
-        {
-            auto wr = co_await async_write_all(ctx_, sock, const_buffer{ptr, remaining});
-            if (!wr)
-                co_return std::unexpected(wr.error());
-            total_sent += remaining;
-        }
+        auto wr = co_await async_write_all(ctx_, sock,
+            const_buffer{local.base + seg.local_offset, seg.length});
+        if (!wr)
+            co_return std::unexpected(wr.error());
+        total_sent += seg.length;
     }
     co_return total_sent;
 }
@@ -821,17 +1027,7 @@ auto transfer_engine::put_batch(const registered_region_handle& local,
         }
     }
 
-    // 3. Tier 3: Cross-host binary zero-copy wire transport
-    auto ip = ip_address::from_string(remote.host);
-    if (!ip)
-        co_return std::unexpected(ip.error());
-    auto sock = socket::create(address_family::ipv4, socket_type::stream);
-    if (!sock)
-        co_return std::unexpected(sock.error());
-    (void)sock->apply_options({.non_blocking = true, .no_delay = true});
-    if (auto c = co_await async_connect(ctx_, *sock, endpoint{*ip, remote.port}); !c)
-        co_return std::unexpected(c.error());
-
+    // 3. Tier 3: Cross-host binary zero-copy wire transport (with per-peer connection pool)
     wire_header hdr{
         .magic = kTransferMagic,
         .op = static_cast<std::uint32_t>(wire_op::put_batch),
@@ -845,29 +1041,48 @@ auto transfer_engine::put_batch(const registered_region_handle& local,
     for (const auto& seg : segments)
         descs.push_back({seg.remote_offset, seg.length});
 
-    if (auto wr = co_await async_write_all(ctx_, *sock, const_buffer{&hdr, sizeof(hdr)}); !wr)
-        co_return std::unexpected(wr.error());
-    if (!descs.empty())
+    for (int attempt = 0; attempt < 2; ++attempt)
     {
-        if (auto wr = co_await async_write_all(ctx_, *sock,
-                const_buffer{descs.data(), descs.size() * sizeof(wire_segment_desc)}); !wr)
+        bool reused = false;
+        auto sock = co_await acquire_peer_socket(remote.host, remote.port, reused);
+        if (!sock)
+            co_return std::unexpected(sock.error());
+
+        auto wr = co_await async_write_all(ctx_, *sock, const_buffer{&hdr, sizeof(hdr)});
+        if (!wr)
+        {
+            if (reused && attempt == 0)
+                continue; // Retry once on stale pooled socket
             co_return std::unexpected(wr.error());
+        }
+        if (!descs.empty())
+        {
+            if (auto dr = co_await async_write_all(ctx_, *sock,
+                    const_buffer{descs.data(), descs.size() * sizeof(wire_segment_desc)}); !dr)
+                co_return std::unexpected(dr.error());
+        }
+
+        auto sent = co_await send_segments_network(*sock, local, segments, *total, opts_.enable_send_zc);
+        if (!sent)
+            co_return std::unexpected(sent.error());
+
+        wire_ack ack{};
+        if (auto ar = co_await read_exact(ctx_, *sock, &ack, sizeof(ack)); !ar)
+        {
+            if (reused && attempt == 0)
+                continue;
+            co_return std::unexpected(ar.error());
+        }
+        if (ack.magic != kTransferMagic || ack.status_code != 0)
+            co_return std::unexpected(make_error_code(errc::permission_denied));
+
+        release_peer_socket(remote.host, remote.port, std::move(*sock));
+        ++stats_.network_ops;
+        stats_.bytes_put += *total;
+        stats_.segments_transferred += segments.size();
+        co_return *total;
     }
-
-    auto sent = co_await send_segments_network(*sock, local, segments, opts_.enable_send_zc);
-    if (!sent)
-        co_return std::unexpected(sent.error());
-
-    wire_ack ack{};
-    if (auto ar = co_await read_exact(ctx_, *sock, &ack, sizeof(ack)); !ar)
-        co_return std::unexpected(ar.error());
-    if (ack.magic != kTransferMagic || ack.status_code != 0)
-        co_return std::unexpected(make_error_code(errc::permission_denied));
-
-    ++stats_.network_ops;
-    stats_.bytes_put += *total;
-    stats_.segments_transferred += segments.size();
-    co_return *total;
+    co_return std::unexpected(make_error_code(errc::connection_reset));
 }
 
 auto transfer_engine::get_batch(const registered_region_handle& local,
@@ -932,17 +1147,7 @@ auto transfer_engine::get_batch(const registered_region_handle& local,
         }
     }
 
-    // 3. Cross-host network GET_BATCH
-    auto ip = ip_address::from_string(remote.host);
-    if (!ip)
-        co_return std::unexpected(ip.error());
-    auto sock = socket::create(address_family::ipv4, socket_type::stream);
-    if (!sock)
-        co_return std::unexpected(sock.error());
-    (void)sock->apply_options({.non_blocking = true, .no_delay = true});
-    if (auto c = co_await async_connect(ctx_, *sock, endpoint{*ip, remote.port}); !c)
-        co_return std::unexpected(c.error());
-
+    // 3. Cross-host network GET_BATCH (with per-peer connection pool + scatter readv)
     wire_header hdr{
         .magic = kTransferMagic,
         .op = static_cast<std::uint32_t>(wire_op::get_batch),
@@ -956,35 +1161,82 @@ auto transfer_engine::get_batch(const registered_region_handle& local,
     for (const auto& seg : segments)
         descs.push_back({seg.remote_offset, seg.length});
 
-    if (auto wr = co_await async_write_all(ctx_, *sock, const_buffer{&hdr, sizeof(hdr)}); !wr)
-        co_return std::unexpected(wr.error());
-    if (!descs.empty())
+    for (int attempt = 0; attempt < 2; ++attempt)
     {
-        if (auto wr = co_await async_write_all(ctx_, *sock,
-                const_buffer{descs.data(), descs.size() * sizeof(wire_segment_desc)}); !wr)
+        bool reused = false;
+        auto sock = co_await acquire_peer_socket(remote.host, remote.port, reused);
+        if (!sock)
+            co_return std::unexpected(sock.error());
+
+        auto wr = co_await async_write_all(ctx_, *sock, const_buffer{&hdr, sizeof(hdr)});
+        if (!wr)
+        {
+            if (reused && attempt == 0)
+                continue;
             co_return std::unexpected(wr.error());
+        }
+        if (!descs.empty())
+        {
+            if (auto dr = co_await async_write_all(ctx_, *sock,
+                    const_buffer{descs.data(), descs.size() * sizeof(wire_segment_desc)}); !dr)
+                co_return std::unexpected(dr.error());
+        }
+
+        wire_ack ack{};
+        if (auto ar = co_await read_exact(ctx_, *sock, &ack, sizeof(ack)); !ar)
+        {
+            if (reused && attempt == 0)
+                continue;
+            co_return std::unexpected(ar.error());
+        }
+        if (ack.magic != kTransferMagic || ack.status_code != 0 || ack.bytes != *total)
+            co_return std::unexpected(make_error_code(errc::permission_denied));
+
+        // Scatter-read directly into local destination offsets (zero bounce copy!)
+#ifdef CNETMOD_HAS_IO_URING
+        if (auto* uring_ctx = dynamic_cast<io_uring_context*>(&ctx_);
+            uring_ctx != nullptr && !segments.empty())
+        {
+            std::vector<::iovec> iovs;
+            iovs.reserve(segments.size());
+            for (const auto& seg : segments)
+            {
+                if (seg.length > 0)
+                    iovs.push_back({local.base + seg.local_offset, seg.length});
+            }
+            std::size_t head = 0;
+            while (head < iovs.size())
+            {
+                const std::size_t chunk = std::min<std::size_t>(64U, iovs.size() - head);
+                auto n = co_await uring_readv_once(*uring_ctx, *sock,
+                    std::span<::iovec>{iovs.data() + head, chunk});
+                if (!n)
+                    co_return std::unexpected(n.error());
+                if (*n == 0)
+                    co_return std::unexpected(make_error_code(errc::end_of_file));
+                advance_iovecs(iovs, head, *n);
+            }
+        }
+        else
+#endif
+        {
+            for (const auto& seg : segments)
+            {
+                if (seg.length == 0)
+                    continue;
+                if (auto rr = co_await read_exact(ctx_, *sock,
+                        local.base + seg.local_offset, seg.length); !rr)
+                    co_return std::unexpected(rr.error());
+            }
+        }
+
+        release_peer_socket(remote.host, remote.port, std::move(*sock));
+        ++stats_.network_ops;
+        stats_.bytes_get += *total;
+        stats_.segments_transferred += segments.size();
+        co_return *total;
     }
-
-    wire_ack ack{};
-    if (auto ar = co_await read_exact(ctx_, *sock, &ack, sizeof(ack)); !ar)
-        co_return std::unexpected(ar.error());
-    if (ack.magic != kTransferMagic || ack.status_code != 0 || ack.bytes != *total)
-        co_return std::unexpected(make_error_code(errc::permission_denied));
-
-    // Read each segment directly into local destination offset (zero bounce copy!)
-    for (const auto& seg : segments)
-    {
-        if (seg.length == 0)
-            continue;
-        if (auto rr = co_await read_exact(ctx_, *sock,
-                local.base + seg.local_offset, seg.length); !rr)
-            co_return std::unexpected(rr.error());
-    }
-
-    ++stats_.network_ops;
-    stats_.bytes_get += *total;
-    stats_.segments_transferred += segments.size();
-    co_return *total;
+    co_return std::unexpected(make_error_code(errc::connection_reset));
 }
 
 auto transfer_engine::stats() const noexcept -> transfer_stats

@@ -158,8 +158,9 @@ export struct transfer_engine_options
     std::string advertise_host = "127.0.0.1";
     bool enable_local_fast_path = true;
     bool enable_shm_fast_path = true;
-    bool enable_send_zc = true; // Use io_uring SEND_ZC on Linux when supported
+    bool enable_send_zc = true; // Use io_uring SENDMSG_ZC on Linux when supported
     std::size_t send_zc_threshold = 16384;
+    std::size_t max_idle_connections_per_peer = 8;
 };
 
 export struct transfer_stats
@@ -169,6 +170,7 @@ export struct transfer_stats
     std::uint64_t network_ops = 0;
     std::uint64_t plugin_ops = 0;
     std::uint64_t send_zc_ops = 0;
+    std::uint64_t pooled_conn_hits = 0;
     std::uint64_t bytes_put = 0;
     std::uint64_t bytes_get = 0;
     std::uint64_t segments_transferred = 0;
@@ -241,8 +243,12 @@ private:
     };
 
     auto handle_connection(socket peer) -> task<void>;
+    auto acquire_peer_socket(const std::string& host, std::uint16_t port,
+        bool& reused) -> task<std::expected<socket, std::error_code>>;
+    void release_peer_socket(const std::string& host, std::uint16_t port,
+        socket sock) noexcept;
     auto send_segments_network(socket& sock, const registered_region_handle& local,
-        std::span<const transfer_segment> segments, bool use_zc)
+        std::span<const transfer_segment> segments, std::size_t total_bytes, bool use_zc)
         -> task<std::expected<std::size_t, std::error_code>>;
 
     [[nodiscard]] static auto current_process_id() noexcept -> std::uint64_t;
@@ -255,6 +261,7 @@ private:
     std::atomic<bool> stopped_{false};
     std::uint64_t next_region_id_ = 1;
     std::unordered_map<std::uint64_t, local_region> regions_;
+    std::unordered_map<std::string, std::vector<socket>> peer_pool_;
     std::vector<std::shared_ptr<transfer_transport>> plugins_;
     transfer_stats stats_{};
 };

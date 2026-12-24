@@ -172,18 +172,26 @@ TEST(transfer_network_put_and_get_batch_with_send_zc_and_auth)
 
     double put_gbps = 0.0;
     bool auth_rejected = false;
+    constexpr int kRounds = 8;
 
     auto client_task = [&]() -> task<void>
     {
+        // Warmup 1 round to establish persistent pooled connection
+        auto warm = co_await client.put_batch(src_reg, remote_reg.ticket, segs);
+        ASSERT_TRUE(warm.has_value());
+
         const auto t0 = std::chrono::steady_clock::now();
-        auto p = co_await client.put_batch(src_reg, remote_reg.ticket, segs);
+        for (int r = 0; r < kRounds; ++r)
+        {
+            auto p = co_await client.put_batch(src_reg, remote_reg.ticket, segs);
+            ASSERT_TRUE(p.has_value());
+            if (p)
+                ASSERT_EQ(*p, kTotal);
+        }
         const auto t1 = std::chrono::steady_clock::now();
-        ASSERT_TRUE(p.has_value());
-        if (p)
-            ASSERT_EQ(*p, kTotal);
         const double sec = std::chrono::duration<double>(t1 - t0).count();
         if (sec > 0.0)
-            put_gbps = (static_cast<double>(kTotal) / (1024.0 * 1024.0 * 1024.0)) / sec;
+            put_gbps = (static_cast<double>(kTotal * kRounds) / (1024.0 * 1024.0 * 1024.0)) / sec;
 
         auto g = co_await client.get_batch(pulled_reg, remote_reg.ticket, segs);
         ASSERT_TRUE(g.has_value());
@@ -205,11 +213,14 @@ TEST(transfer_network_put_and_get_batch_with_send_zc_and_auth)
     io->run();
 
     ASSERT_TRUE(auth_rejected);
-    ASSERT_EQ(client.stats().network_ops, std::uint64_t{2});
+    ASSERT_EQ(client.stats().network_ops, static_cast<std::uint64_t>(kRounds + 2));
+    ASSERT_TRUE(client.stats().pooled_conn_hits >= static_cast<std::uint64_t>(kRounds + 1));
     ASSERT_TRUE(std::memcmp(src_tensor.data(), pulled_tensor.data(), kTotal) == 0);
-    std::printf("[transfer network 1MiB/64-blocks] put=%.2f GB/s send_zc_ops=%llu net_ops=%llu\n",
+    std::printf("[transfer network %dMiB/64-blocks] put=%.2f GB/s send_zc_ops=%llu pooled_hits=%llu net_ops=%llu\n",
+        kRounds,
         put_gbps,
         static_cast<unsigned long long>(client.stats().send_zc_ops),
+        static_cast<unsigned long long>(client.stats().pooled_conn_hits),
         static_cast<unsigned long long>(client.stats().network_ops));
 }
 
