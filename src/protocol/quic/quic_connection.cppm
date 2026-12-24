@@ -239,6 +239,12 @@ public:
     [[nodiscard]] auto try_recv(stream_id sid, mutable_buffer buf)
         -> std::optional<std::expected<std::size_t, std::error_code>>;
 
+    /// Like try_recv(), and sets fin_reached when the read consumes the final
+    /// byte of the stream so callers avoid a second lookup just to observe EOF.
+    [[nodiscard]] auto try_recv_with_fin(stream_id sid, mutable_buffer buf,
+        bool& fin_reached)
+        -> std::optional<std::expected<std::size_t, std::error_code>>;
+
     /// Wait until a stream receives additional contiguous data, reaches its
     /// remote FIN/reset, or the connection closes.  `async_recv` deliberately
     /// remains non-blocking so callers that need polling retain that option;

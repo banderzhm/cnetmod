@@ -2704,7 +2704,8 @@ void http3_server_session::serve_peer_stream(stream_id id)
         const auto read_size = wire.readable_bytes() < initial_request_read_size
             ? initial_request_read_size - wire.readable_bytes()
             : stream_read_chunk_size;
-        auto received = conn_.try_recv(id, wire.prepare(read_size));
+        bool fin_reached = false;
+        auto received = conn_.try_recv_with_fin(id, wire.prepare(read_size), fin_reached);
         if (!received || (!*received && received->error() == std::make_error_code(std::errc::operation_would_block)))
         {
             hand_off(false);
@@ -2717,15 +2718,16 @@ void http3_server_session::serve_peer_stream(stream_id id)
             hand_off(false);
             return;
         }
-        if (**received == 0U)
-            break;
-        wire.commit(**received);
+        if (**received != 0U)
+            wire.commit(**received);
         if (wire.readable_bytes() > maximum_wire)
         {
             ++active_streams_;
             spawn_local(conn_.context(), cancel_owned(id, 0x107U));
             return;
         }
+        if (fin_reached || **received == 0U)
+            break;
     }
     if (conn_.is_stream_cancelled(id))
     {
@@ -2741,9 +2743,20 @@ void http3_server_session::serve_peer_stream(stream_id id)
     auto hash_wire = [](byte_view v) noexcept -> std::uint64_t
     {
         std::uint64_t h = 14695981039346656037ULL;
-        for (const auto b : v)
+        const auto* p = reinterpret_cast<const unsigned char*>(v.data());
+        std::size_t n = v.size();
+        while (n >= 8U)
         {
-            h ^= static_cast<std::uint64_t>(b);
+            std::uint64_t w{};
+            std::memcpy(&w, p, 8U);
+            h ^= w;
+            h *= 1099511628211ULL;
+            p += 8U;
+            n -= 8U;
+        }
+        while (n-- > 0U)
+        {
+            h ^= *p++;
             h *= 1099511628211ULL;
         }
         return h;
@@ -2752,7 +2765,7 @@ void http3_server_session::serve_peer_stream(stream_id id)
     const bool cacheable_wire =
         wire_view.size() >= 2U && wire_view.size() <= 512U &&
         decoder_.get_dynamic_table_size() == 0U &&
-        completed_header_blocks(id).empty();
+        (completed_headers_.empty() || completed_header_blocks(id).empty());
     const std::uint64_t wire_hash = cacheable_wire ? hash_wire(wire_view) : 0ULL;
     http3_request* active_request = nullptr;
     bool hit_wire_cache = false;

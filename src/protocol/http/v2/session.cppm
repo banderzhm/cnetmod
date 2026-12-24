@@ -378,6 +378,8 @@ private:
     std::vector<cnetmod::const_buffer> write_parts_;
     transport_gather_writer gather_writer_;
     bool writer_active_ = false;
+    bool writer_stopping_ = false;
+    std::coroutine_handle<> writer_waiter_{};
     std::vector<std::byte> header_block_;
     std::vector<header_field> response_headers_;
     std::vector<header_field> response_trailers_;

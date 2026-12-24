@@ -2131,6 +2131,15 @@ auto quic_connection::async_recv(stream_id sid, mutable_buffer buffer)
 auto quic_connection::try_recv(stream_id sid, mutable_buffer buffer)
     -> std::optional<std::expected<std::size_t, std::error_code>>
 {
+    bool ignored_fin = false;
+    return try_recv_with_fin(sid, buffer, ignored_fin);
+}
+
+auto quic_connection::try_recv_with_fin(stream_id sid, mutable_buffer buffer,
+    bool& fin_reached)
+    -> std::optional<std::expected<std::size_t, std::error_code>>
+{
+    fin_reached = false;
     if (!impl_->receive_mutex.try_lock())
         return std::nullopt;
     async_lock_guard guard{impl_->receive_mutex, std::adopt_lock};
@@ -2150,8 +2159,15 @@ auto quic_connection::try_recv(stream_id sid, mutable_buffer buffer)
         buffer.size >= connection_remaining - impl_->config.max_data / 2U)
         return std::nullopt;
     auto received = stream.apply_receive_state(buffer);
-    if (received && *received != 0)
-        impl_->return_receive_credit(*received);
+    if (received)
+    {
+        if (*received != 0)
+            impl_->return_receive_credit(*received);
+        const auto st = stream.state();
+        fin_reached = (*received == 0U ||
+            st == stream_state::half_closed_remote ||
+            st == stream_state::closed);
+    }
     return received;
 }
 
@@ -2277,7 +2293,8 @@ auto quic_connection::async_cancel_stream(stream_id sid,
 
 auto quic_connection::is_stream_cancelled(stream_id sid) const noexcept -> bool
 {
-    return impl_->remotely_cancelled_streams.contains(sid) ||
+    return (!impl_->remotely_cancelled_streams.empty() &&
+               impl_->remotely_cancelled_streams.contains(sid)) ||
         impl_->connection_state == connection_state::closing ||
         impl_->connection_state == connection_state::draining ||
         impl_->connection_state == connection_state::closed;

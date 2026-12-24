@@ -707,6 +707,7 @@ auto session::flush_batched_outbound()
     if (!writer_active_)
     {
         writer_active_ = true;
+        writer_stopping_ = false;
         const bool started = background_->run([this](cnetmod::cancel_token& cancellation)
                                                   -> cnetmod::task<std::expected<void, std::error_code>>
             {
@@ -716,18 +717,40 @@ auto session::flush_batched_outbound()
                     bool success{};
                     ~completion()
                     {
+                        owner.writer_waiter_ = {};
                         owner.writer_active_ = false;
                         if (!success)
                             owner.socket_->shutdown_both();
                     }
                 } finished{*this};
-                while (!outbound_.empty())
+                struct park_awaitable
                 {
-                    if (cancellation.is_cancelled())
-                        co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
-                    auto written = co_await flush_outbound();
-                    if (!written)
-                        co_return written;
+                    session& owner;
+                    auto await_ready() const noexcept -> bool
+                    {
+                        return !owner.outbound_.empty() || owner.writer_stopping_;
+                    }
+                    void await_suspend(std::coroutine_handle<> h) noexcept
+                    {
+                        owner.writer_waiter_ = h;
+                    }
+                    void await_resume() const noexcept {}
+                };
+                for (;;)
+                {
+                    while (!outbound_.empty())
+                    {
+                        if (cancellation.is_cancelled())
+                            co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
+                        co_await writer_mutex_.lock();
+                        cnetmod::async_lock_guard guard{writer_mutex_, std::adopt_lock};
+                        auto written = co_await write_outbound_locked();
+                        if (!written)
+                            co_return written;
+                    }
+                    if (writer_stopping_ || cancellation.is_cancelled())
+                        break;
+                    co_await park_awaitable{*this};
                 }
                 finished.success = true;
                 co_return std::expected<void, std::error_code>{};
@@ -737,6 +760,10 @@ auto session::flush_batched_outbound()
             writer_active_ = false;
             co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
         }
+    }
+    else if (auto h = std::exchange(writer_waiter_, {}); h)
+    {
+        h.resume();
     }
     // One buffer can be in the kernel while the reader builds the next batch.
     // Apply backpressure instead of accumulating an unbounded outbound queue.
@@ -1053,6 +1080,9 @@ void session::close_streaming_bodies() noexcept
 auto session::shutdown_streaming() -> cnetmod::task<void>
 {
     close_streaming_bodies();
+    writer_stopping_ = true;
+    if (auto h = std::exchange(writer_waiter_, {}); h)
+        h.resume();
     if (background_)
     {
         background_->cancel();
