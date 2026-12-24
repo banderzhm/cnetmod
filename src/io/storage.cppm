@@ -1,4 +1,4 @@
-/// cnetmod.io.storage — High-Performance Storage Foundation (Move 37)
+/// cnetmod.io.storage — High-Performance Storage Foundation
 ///
 /// Zero-intrusion, cross-platform storage primitives for databases (LSM/B+Tree/WAL),
 /// file servers, and full-text / vector search engines:

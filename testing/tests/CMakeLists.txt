@@ -23,6 +23,7 @@ set(TEST_SOURCES
     test_coro_combinators.cpp
     test_coro_generator.cpp
     test_io_storage.cpp
+    test_io_transfer.cpp
     test_stream_write.cpp
     test_lazy.cpp
     test_database_datetime.cpp
