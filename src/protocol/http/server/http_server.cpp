@@ -1789,6 +1789,100 @@ auto server::handle_h2(socket& client, io_context& io,
     auto writer = [&io, &client, &write_cancellation](const_buffer buffer)
         -> task<std::expected<void, std::error_code>>
     {
+#if defined(CNETMOD_HAS_IO_URING) && defined(IORING_CQE_F_NOTIF)
+        static std::atomic<bool> send_zc_supported{true};
+        if (buffer.size >= 32768U &&
+            send_zc_supported.load(std::memory_order_relaxed) &&
+            io.running_in_this_thread())
+        {
+            if (auto* uring = dynamic_cast<io_uring_context*>(&io))
+            {
+                return [](io_uring_context& u, socket& s, const_buffer buf,
+                           cancel_token& token)
+                    -> task<std::expected<void, std::error_code>>
+                {
+                    const auto* ptr = static_cast<const char*>(buf.data);
+                    std::size_t remaining = buf.size;
+                    while (remaining > 0)
+                    {
+                        if (token.is_cancelled())
+                            co_return std::unexpected(
+                                std::make_error_code(std::errc::operation_canceled));
+                        struct zc_state
+                        {
+                            uring_overlapped ov{};
+                            std::coroutine_handle<> waiter{};
+                            std::int32_t send_res{0};
+                            bool done{false};
+                        };
+                        zc_state st{};
+                        st.ov.completion_context = &st;
+                        st.ov.completion = [](uring_overlapped& ov, std::int32_t res,
+                                               std::uint32_t flags) noexcept
+                        {
+                            auto& self = *static_cast<zc_state*>(ov.completion_context);
+                            if ((flags & IORING_CQE_F_NOTIF) != 0U)
+                            {
+                                self.done = true;
+                                if (self.waiter)
+                                {
+                                    auto h = std::exchange(self.waiter, {});
+                                    h.resume();
+                                }
+                                return;
+                            }
+                            self.send_res = res;
+                            if ((flags & IORING_CQE_F_MORE) != 0U)
+                                return;
+                            self.done = true;
+                            if (self.waiter)
+                            {
+                                auto h = std::exchange(self.waiter, {});
+                                h.resume();
+                            }
+                        };
+                        auto* sqe = u.prepare_sqe();
+                        if (!sqe)
+                            co_return std::unexpected(
+                                std::make_error_code(std::errc::no_buffer_space));
+                        ::io_uring_prep_send_zc(sqe, static_cast<int>(s.native_handle()),
+                            ptr, remaining, MSG_NOSIGNAL, 0);
+                        ::io_uring_sqe_set_data(sqe, &st.ov);
+                        if (auto sub = u.flush(); !sub)
+                            co_return std::unexpected(sub.error());
+
+                        struct zc_awaiter
+                        {
+                            zc_state& st;
+                            auto await_ready() const noexcept -> bool { return st.done; }
+                            void await_suspend(std::coroutine_handle<> h) noexcept { st.waiter = h; }
+                            void await_resume() const noexcept {}
+                        };
+                        co_await zc_awaiter{st};
+                        if (st.send_res < 0)
+                        {
+                            const int err = -st.send_res;
+                            if (err == EOPNOTSUPP || err == EINVAL || err == ENOSYS)
+                            {
+                                send_zc_supported.store(false, std::memory_order_relaxed);
+                                co_return co_await async_write_all(
+                                    u, s, const_buffer{ptr, remaining}, token);
+                            }
+                            co_return std::unexpected(
+                                std::error_code(err, std::generic_category()));
+                        }
+                        if (st.send_res == 0)
+                            co_return std::unexpected(
+                                std::make_error_code(std::errc::broken_pipe));
+                        const auto sent = static_cast<std::size_t>(st.send_res);
+                        ptr += sent;
+                        remaining -= sent;
+                    }
+                    co_return std::expected<void, std::error_code>{};
+                }(*uring, client, buffer, write_cancellation);
+            }
+        }
+#endif
         return async_write_all(io, client, buffer, write_cancellation);
     };
     auto filter = make_h2_buffered_request_filter();

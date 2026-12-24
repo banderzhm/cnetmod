@@ -513,6 +513,8 @@ auto io_uring_context::drain_expired_timers() noexcept -> std::size_t
         }
     }
     has_timers_ = !fifo_timers_.empty() || !timers_.empty();
+    if (count > 0 && pending_sqes_ > 0)
+        (void)submit_pending();
     return count;
 }
 
@@ -598,11 +600,13 @@ auto io_uring_context::run_one_impl(bool blocking) -> std::size_t
                 {
                     submission_error_.clear();
                     handled += drain_expired_timers();
+                }
+                else
+                {
+                    if (err != EINTR && err != EAGAIN && err != EBUSY)
+                        submission_error_ = std::error_code(err, std::generic_category());
                     return handled;
                 }
-                if (err != EINTR && err != EAGAIN && err != EBUSY)
-                    submission_error_ = std::error_code(err, std::generic_category());
-                return handled;
             }
             submission_error_.clear();
         }
