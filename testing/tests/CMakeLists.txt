@@ -21,6 +21,7 @@ set(TEST_SOURCES
     test_task_group.cpp
     test_task.cpp
     test_coro_combinators.cpp
+    test_coro_generator.cpp
     test_stream_write.cpp
     test_lazy.cpp
     test_database_datetime.cpp

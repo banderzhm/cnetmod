@@ -22,3 +22,4 @@ export import cnetmod.coro.retry;
 export import cnetmod.coro.circuit_breaker;
 export import cnetmod.coro.rate_limiter;
 export import cnetmod.coro.combinators;
+export import cnetmod.coro.generator;

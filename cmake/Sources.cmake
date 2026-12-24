@@ -89,6 +89,7 @@ set(MODULE_INTERFACE_FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/coro/channel.cppm"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/coro/circuit_breaker.cppm"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/coro/combinators.cppm"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/coro/generator.cppm"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/coro/mutex.cppm"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/coro/rate_limiter.cppm"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/coro/retry.cppm"
