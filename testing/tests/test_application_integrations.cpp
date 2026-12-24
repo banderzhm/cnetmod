@@ -4,6 +4,7 @@
 
 import std;
 import cnetmod.coro.spawn;
+import cnetmod.coro.generator;
 import cnetmod.json;
 import cnetmod.application;
 #ifdef CNETMOD_HAS_PROTOCOL_GRPC

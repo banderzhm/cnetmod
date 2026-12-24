@@ -7,6 +7,7 @@ import cnetmod.protocol.http;
 import cnetmod.core.error;
 import cnetmod.coro.task;
 import cnetmod.coro.cancel;
+import cnetmod.coro.generator;
 import cnetmod.coro.timer;
 import cnetmod.json;
 import :client;
@@ -310,6 +311,109 @@ auto client::read_response_stream(const response_header& header,
         if (state.completed() && (framed_complete ||
             (!header.chunked && !header.content_length))) co_return state.take();
         if (framed_complete) co_return std::unexpected("Responses stream ended before completion");
+    }
+}
+
+auto client::responses_deltas(response_request req)
+    -> async_generator<std::expected<std::string, std::string>>
+{
+    return responses_deltas_impl(std::move(req), nullptr);
+}
+
+auto client::responses_deltas(response_request req, cancel_token& cancellation)
+    -> async_generator<std::expected<std::string, std::string>>
+{
+    return responses_deltas_impl(std::move(req), &cancellation);
+}
+
+auto client::responses_deltas_impl(response_request req,
+    cancel_token* external_cancel)
+    -> async_generator<std::expected<std::string, std::string>>
+{
+    cancel_token owned_cancel;
+    cancel_token& cancellation =
+        external_cancel != nullptr ? *external_cancel : owned_cancel;
+
+    struct connection_guard {
+        client& owner;
+        bool reusable = false;
+        ~connection_guard() { if (!reusable) owner.close(); }
+    } guard{*this};
+
+    if (!is_connected()) {
+        auto connected = co_await connect(opts_, cancellation);
+        if (!connected) {
+            co_yield std::unexpected(connected.error());
+            co_return;
+        }
+    }
+
+    auto header = co_await begin_response_stream(req, cancellation);
+    if (!header) {
+        co_yield std::unexpected(header.error());
+        co_return;
+    }
+
+    response_chunk_decoder chunks;
+    response_sse_decoder sse;
+    response_event_state state;
+    std::size_t body_bytes = 0;
+    std::optional<std::string> pending{std::exchange(rbuf_, {})};
+    for (;;) {
+        std::string bytes;
+        if (pending) { bytes = std::move(*pending); pending.reset(); }
+        else {
+            auto read = co_await with_timeout(ctx_, std::chrono::seconds{opts_.timeout_seconds},
+                do_read_some(cancellation), cancellation);
+            if (!read) {
+                co_yield std::unexpected("Responses stream read failed: " + read.error().message());
+                co_return;
+            }
+            bytes = std::move(*read);
+        }
+        if (header->chunked) {
+            auto decoded = chunks.feed(bytes);
+            if (!decoded) {
+                co_yield std::unexpected(decoded.error());
+                co_return;
+            }
+            if (chunks.trailing_bytes()) {
+                co_yield std::unexpected("unexpected bytes after HTTP chunks");
+                co_return;
+            }
+            bytes = std::move(*decoded);
+        } else {
+            body_bytes += bytes.size();
+            if (header->content_length && body_bytes > *header->content_length) {
+                co_yield std::unexpected("unexpected bytes after HTTP body");
+                co_return;
+            }
+        }
+        for (const auto& event : sse.feed(bytes)) {
+            if (cancellation.is_cancelled()) {
+                co_yield std::unexpected("Responses stream cancelled");
+                co_return;
+            }
+            auto delta = state.ingest(event);
+            if (!delta) {
+                co_yield std::unexpected(delta.error());
+                co_return;
+            }
+            if (!delta->empty())
+                co_yield std::move(*delta);
+        }
+        const bool framed_complete = (header->chunked && chunks.complete()) ||
+            (!header->chunked && header->content_length && body_bytes >= *header->content_length);
+        if (state.completed() && (framed_complete ||
+            (!header->chunked && !header->content_length))) {
+            guard.reusable = !header->connection_close &&
+                (header->chunked || header->content_length.has_value());
+            co_return;
+        }
+        if (framed_complete) {
+            co_yield std::unexpected("Responses stream ended before completion");
+            co_return;
+        }
     }
 }
 } // namespace cnetmod::openai

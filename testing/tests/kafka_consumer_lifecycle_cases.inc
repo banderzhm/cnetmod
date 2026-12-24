@@ -193,3 +193,84 @@ TEST(kafka_consumer_failed_close_seals_operations_and_allows_cleanup_retry)
         running.handle().promise().result();
     }
 }
+
+TEST(kafka_consumer_records_async_generator_streams_and_stops_early)
+{
+    struct streaming_backend final : cnetmod::kafka::consumer_backend
+    {
+        unsigned poll_calls = 0;
+
+        auto subscribe(std::span<const std::string>, cnetmod::cancel_token*)
+            -> cnetmod::task<cnetmod::kafka::result<void>> override
+        {
+            co_return cnetmod::kafka::result<void>{};
+        }
+
+        auto assign(std::span<const cnetmod::kafka::topic_partition>, cnetmod::cancel_token*)
+            -> cnetmod::task<cnetmod::kafka::result<void>> override
+        {
+            co_return cnetmod::kafka::result<void>{};
+        }
+
+        auto poll(std::size_t, cnetmod::cancel_token*)
+            -> cnetmod::task<cnetmod::kafka::result<std::vector<cnetmod::kafka::consumed_record>>> override
+        {
+            ++poll_calls;
+            std::vector<cnetmod::kafka::consumed_record> batch;
+            const std::int64_t base = static_cast<std::int64_t>((poll_calls - 1U) * 2U);
+            for (std::int64_t i = 0; i < 2; ++i)
+            {
+                cnetmod::kafka::consumed_record rec;
+                rec.source = {"orders", 0};
+                rec.offset = base + i;
+                batch.push_back(std::move(rec));
+            }
+            co_return batch;
+        }
+
+        auto assignment() const -> std::vector<cnetmod::kafka::topic_partition> override { return {}; }
+        auto seek(const cnetmod::kafka::topic_partition&, std::int64_t, cnetmod::cancel_token*)
+            -> cnetmod::task<cnetmod::kafka::result<void>> override
+        {
+            co_return cnetmod::kafka::result<void>{};
+        }
+        auto commit(const std::map<cnetmod::kafka::topic_partition, cnetmod::kafka::offset_and_metadata>&,
+            cnetmod::cancel_token*) -> cnetmod::task<cnetmod::kafka::result<void>> override
+        {
+            co_return cnetmod::kafka::result<void>{};
+        }
+        auto close(cnetmod::cancel_token*) -> cnetmod::task<cnetmod::kafka::result<void>> override
+        {
+            co_return cnetmod::kafka::result<void>{};
+        }
+    };
+
+    auto backend = std::make_shared<streaming_backend>();
+    cnetmod::kafka::consumer consumer{backend, {.group_id = "orders-stream"}};
+
+    auto exercise = [&]() -> cnetmod::task<void>
+    {
+        auto offsets = co_await (
+            consumer.records()
+            | cnetmod::filter([](const cnetmod::kafka::result<cnetmod::kafka::consumed_record>& r) {
+                return r.has_value() && (r->offset % 2 == 0);
+            })
+            | cnetmod::map([](cnetmod::kafka::result<cnetmod::kafka::consumed_record> r) {
+                return r->offset;
+            })
+            | cnetmod::take(3)
+        ).collect();
+
+        ASSERT_EQ(offsets.size(), std::size_t{3});
+        ASSERT_EQ(offsets[0], std::int64_t{0});
+        ASSERT_EQ(offsets[1], std::int64_t{2});
+        ASSERT_EQ(offsets[2], std::int64_t{4});
+        // Batch 1 -> [0, 1], Batch 2 -> [2, 3], Batch 3 -> [4, 5] (stops at 4!)
+        ASSERT_EQ(backend->poll_calls, 3u);
+    };
+
+    auto running = exercise();
+    running.handle().resume();
+    ASSERT_TRUE(running.handle().done());
+    running.handle().promise().result();
+}

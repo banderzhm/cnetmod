@@ -4,6 +4,7 @@ import std;
 import cnetmod.instrumentation.metric;
 import cnetmod.coro.task;
 import cnetmod.coro.cancel;
+import cnetmod.coro.generator;
 import cnetmod.coro.timer;
 import cnetmod.coro.circuit_breaker;
 import cnetmod.coro.spawn;
@@ -3937,6 +3938,130 @@ TEST(openai_non_stream_eof_invalidates_connection_and_next_call_reconnects)
     io->run();
     ASSERT_TRUE(first_invalidated);
     ASSERT_TRUE(second_succeeded);
+}
+
+TEST(openai_client_chat_chunks_and_responses_deltas_async_generator)
+{
+    cnetmod::net_init network;
+    auto io = cnetmod::make_io_context();
+    ASSERT_TRUE(io != nullptr);
+
+    auto listener = cnetmod::socket::create(
+        cnetmod::address_family::ipv4, cnetmod::socket_type::stream);
+    ASSERT_TRUE(listener.has_value());
+    ASSERT_TRUE(listener->apply_options({.reuse_address = true, .non_blocking = true}).has_value());
+    ASSERT_TRUE(listener->bind(
+        cnetmod::endpoint{cnetmod::ip_address::from_string("127.0.0.1").value(), 0}).has_value());
+    ASSERT_TRUE(listener->listen().has_value());
+    auto endpoint = listener->local_endpoint();
+    ASSERT_TRUE(endpoint.has_value());
+
+    std::vector<std::string> chat_tokens;
+    std::vector<std::string> response_tokens;
+    bool chat_closed_after_early_take = false;
+
+    auto server = [&]() -> cnetmod::task<void>
+    {
+        // Request 1: /v1/chat/completions SSE stream with 4 chunks
+        {
+            auto accepted = co_await cnetmod::async_accept(*io, *listener);
+            if (!accepted)
+                co_return;
+            std::string req(4096, '\0');
+            (void)co_await cnetmod::async_read(*io, *accepted,
+                cnetmod::mutable_buffer{req.data(), req.size()});
+            const std::string sse =
+                "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n"
+                "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n"
+                "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n"
+                "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\n\n"
+                "data: [DONE]\n\n";
+            const auto http_resp = std::format(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.size(), sse);
+            (void)co_await cnetmod::async_write_all(*io, *accepted,
+                cnetmod::const_buffer{http_resp.data(), http_resp.size()});
+        }
+        // Request 2: /v1/responses SSE stream
+        {
+            auto accepted = co_await cnetmod::async_accept(*io, *listener);
+            if (!accepted)
+                co_return;
+            std::string req(4096, '\0');
+            (void)co_await cnetmod::async_read(*io, *accepted,
+                cnetmod::mutable_buffer{req.data(), req.size()});
+            const std::string sse =
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\n"
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\" there\"}\n\n"
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[]}}\n\n";
+            const auto http_resp = std::format(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.size(), sse);
+            (void)co_await cnetmod::async_write_all(*io, *accepted,
+                cnetmod::const_buffer{http_resp.data(), http_resp.size()});
+        }
+    };
+
+    auto consumer = [&]() -> cnetmod::task<void>
+    {
+        openai::client api{*io};
+        const openai::connect_options options{
+            .api_base = std::format("http://127.0.0.1:{}/v1", endpoint->port()),
+            .api_key = "fixture",
+            .timeout_seconds = 2,
+        };
+        auto connected = co_await api.connect(options);
+        ASSERT_TRUE(connected.has_value());
+        if (!connected)
+        {
+            io->stop();
+            co_return;
+        }
+
+        // 1. chat_chunks() piped with filter + map + take(2) stops early & closes cleanly
+        {
+            openai::chat_request req{
+                .model = "fixture",
+                .messages = {openai::message::user("hi")}};
+            auto pipe = api.chat_chunks(std::move(req))
+                | cnetmod::filter([](const std::expected<openai::chat_chunk, std::string>& item) {
+                    return item.has_value() && !item->delta_content.empty();
+                })
+                | cnetmod::map([](std::expected<openai::chat_chunk, std::string> item) {
+                    return std::move(item->delta_content);
+                })
+                | cnetmod::take(2);
+            chat_tokens = co_await pipe.collect();
+        }
+        chat_closed_after_early_take = !api.is_connected();
+
+        // 2. responses_deltas() streams text deltas cleanly
+        {
+            openai::response_request req{
+                .model = "fixture",
+                .input = {openai::message::user("hi")}};
+            auto deltas = co_await api.responses_deltas(std::move(req)).collect();
+            for (auto& d : deltas)
+            {
+                ASSERT_TRUE(d.has_value());
+                if (d)
+                    response_tokens.push_back(std::move(*d));
+            }
+        }
+        io->stop();
+    };
+
+    cnetmod::spawn(*io, server());
+    cnetmod::spawn(*io, consumer());
+    io->run();
+
+    ASSERT_EQ(chat_tokens.size(), std::size_t{2});
+    ASSERT_EQ(chat_tokens[0], std::string{"Hello"});
+    ASSERT_EQ(chat_tokens[1], std::string{" world"});
+    ASSERT_TRUE(chat_closed_after_early_take);
+    ASSERT_EQ(response_tokens.size(), std::size_t{2});
+    ASSERT_EQ(response_tokens[0], std::string{"Hi"});
+    ASSERT_EQ(response_tokens[1], std::string{" there"});
 }
 #endif
 

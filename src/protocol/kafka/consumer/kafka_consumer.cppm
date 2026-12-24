@@ -4,6 +4,7 @@ export module cnetmod.protocol.kafka.kafka_consumer;
 import std;
 import cnetmod.coro.task;
 import cnetmod.coro.cancel;
+import cnetmod.coro.generator;
 import cnetmod.protocol.kafka.protocol_constants;
 import cnetmod.protocol.kafka.offset_manager;
 
@@ -70,6 +71,15 @@ public:
         -> task<result<void>>;
     auto poll(cancel_token* = nullptr)
         -> task<result<std::vector<consumed_record>>>;
+    /**
+     * @brief Pull-based C++23 async_generator over consumed Kafka records.
+     *
+     * Repeatedly calls poll() and lazily yields each consumed_record. Composes
+     * cleanly with pipe adapters (`| filter(...) | map(...) | take(n)`). Stops
+     * cleanly when cancelled, closed, or destroyed early.
+     */
+    auto records(cancel_token* = nullptr)
+        -> async_generator<result<consumed_record>>;
     [[nodiscard]] auto assignment() const -> std::vector<topic_partition>;
     auto commit(const consumed_record&, cancel_token* = nullptr)
         -> task<result<void>>;

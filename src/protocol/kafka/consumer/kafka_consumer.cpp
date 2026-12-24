@@ -48,6 +48,26 @@ auto consumer::poll(cancel_token* c)
     co_return co_await impl_->backend->poll(impl_->options.max_poll_records, c);
 }
 
+auto consumer::records(cancel_token* c)
+    -> async_generator<result<consumed_record>>
+{
+    while (!impl_->closing && (c == nullptr || !c->is_cancelled()))
+    {
+        auto batch = co_await poll(c);
+        if (!batch)
+        {
+            co_yield std::unexpected(batch.error());
+            co_return;
+        }
+        for (auto& record : *batch)
+        {
+            co_yield std::move(record);
+            if (impl_->closing || (c != nullptr && c->is_cancelled()))
+                co_return;
+        }
+    }
+}
+
 auto consumer::assignment() const -> std::vector<topic_partition>
 {
     return impl_->backend->assignment();

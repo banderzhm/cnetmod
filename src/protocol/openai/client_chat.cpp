@@ -17,6 +17,7 @@ import cnetmod.core.dns;
 import cnetmod.io.io_context;
 import cnetmod.coro.task;
 import cnetmod.coro.cancel;
+import cnetmod.coro.generator;
 import cnetmod.coro.timer;
 import cnetmod.executor.async_op;
 import cnetmod.protocol.http.semantics;
@@ -228,20 +229,30 @@ auto client::responses(response_request req)
     co_return response_result::from_json(body);
 }
 
-auto client::chat_stream(chat_request req, on_chunk_fn on_chunk)
-    -> task<std::expected<std::string, std::string>>
+auto client::chat_chunks(chat_request req)
+    -> async_generator<std::expected<chat_chunk, std::string>>
 {
-    cancel_token cancellation;
-    co_return co_await chat_stream(
-        std::move(req), std::move(on_chunk), cancellation);
+    return chat_chunks_impl(std::move(req), nullptr);
 }
 
-auto client::chat_stream(chat_request req, on_chunk_fn on_chunk,
-    cancel_token& cancellation)
-    -> task<std::expected<std::string, std::string>>
+auto client::chat_chunks(chat_request req, cancel_token& cancellation)
+    -> async_generator<std::expected<chat_chunk, std::string>>
 {
+    return chat_chunks_impl(std::move(req), &cancellation);
+}
+
+auto client::chat_chunks_impl(chat_request req, cancel_token* external_cancel)
+    -> async_generator<std::expected<chat_chunk, std::string>>
+{
+    cancel_token owned_cancel;
+    cancel_token& cancellation =
+        external_cancel != nullptr ? *external_cancel : owned_cancel;
+
     if (auto r = co_await ensure_connected(); !r)
-        co_return std::unexpected(r.error());
+    {
+        co_yield std::unexpected(r.error());
+        co_return;
+    }
 
     struct stream_connection_guard
     {
@@ -266,14 +277,20 @@ auto client::chat_stream(chat_request req, on_chunk_fn on_chunk,
     auto send_r = co_await with_timeout(ctx_, operation_timeout,
         send_http_request(http_req, cancellation), cancellation);
     if (!send_r)
-        co_return std::unexpected("stream write failed: " +
+    {
+        co_yield std::unexpected("stream write failed: " +
             send_r.error().message());
+        co_return;
+    }
 
     auto header_r = co_await with_timeout(ctx_, operation_timeout,
         read_response_header(cancellation), cancellation);
     if (!header_r)
-        co_return std::unexpected("stream header failed: " +
+    {
+        co_yield std::unexpected("stream header failed: " +
             header_r.error().message());
+        co_return;
+    }
 
     const auto& header = *header_r;
     if (header.status != 200)
@@ -281,14 +298,17 @@ auto client::chat_stream(chat_request req, on_chunk_fn on_chunk,
         auto err_body = co_await with_timeout(ctx_, operation_timeout,
             read_remaining_body(cancellation), cancellation);
         if (!err_body)
-            co_return std::unexpected("stream error body failed: " +
+        {
+            co_yield std::unexpected("stream error body failed: " +
                 err_body.error().message());
+            co_return;
+        }
         auto err = error_response::from_json(*err_body);
-        co_return std::unexpected(
+        co_yield std::unexpected(
             std::format("HTTP {}: {}", header.status, err.message));
+        co_return;
     }
 
-    std::string full_content;
     chunked_body_decoder decoder;
     sse_event_decoder events;
     std::size_t body_bytes = 0;
@@ -321,8 +341,11 @@ auto client::chat_stream(chat_request req, on_chunk_fn on_chunk,
                     std::chrono::seconds{opts_.timeout_seconds},
                     do_read_some(cancellation), cancellation);
                 if (!read_result)
-                    co_return std::unexpected("stream read failed: " +
+                {
+                    co_yield std::unexpected("stream read failed: " +
                         read_result.error().message());
+                    co_return;
+                }
                 bytes = std::move(*read_result);
             }
         }
@@ -331,7 +354,10 @@ auto client::chat_stream(chat_request req, on_chunk_fn on_chunk,
         {
             auto decoded = decoder.feed(bytes);
             if (!decoded)
-                co_return std::unexpected(decoded.error());
+            {
+                co_yield std::unexpected(decoded.error());
+                co_return;
+            }
             rbuf_.append(*decoded);
         }
         else
@@ -350,13 +376,10 @@ auto client::chat_stream(chat_request req, on_chunk_fn on_chunk,
             }
 
             auto chunk = chat_chunk::from_json(data);
-            if (!chunk.delta_content.empty())
-                full_content += chunk.delta_content;
-            if (on_chunk)
-                on_chunk(chunk);
             finish_observed =
                 finish_observed || !chunk.finish_reason.empty();
             usage_observed = usage_observed || chunk.token_usage.has_value();
+            co_yield std::move(chunk);
         }
 
         const bool framed_complete =
@@ -366,13 +389,34 @@ auto client::chat_stream(chat_request req, on_chunk_fn on_chunk,
         semantic_complete = semantic_complete ||
             (finish_observed && (!expect_usage || usage_observed));
         if (semantic_complete || framed_complete)
-        {
-            close();
-            co_return full_content;
-        }
+            co_return;
     }
+}
 
-    close();
+auto client::chat_stream(chat_request req, on_chunk_fn on_chunk)
+    -> task<std::expected<std::string, std::string>>
+{
+    cancel_token cancellation;
+    co_return co_await chat_stream(
+        std::move(req), std::move(on_chunk), cancellation);
+}
+
+auto client::chat_stream(chat_request req, on_chunk_fn on_chunk,
+    cancel_token& cancellation)
+    -> task<std::expected<std::string, std::string>>
+{
+    std::string full_content;
+    auto stream = chat_chunks(std::move(req), cancellation);
+    while (auto item = co_await stream.next())
+    {
+        if (!*item)
+            co_return std::unexpected(std::move(item->error()));
+        auto& chunk = **item;
+        if (!chunk.delta_content.empty())
+            full_content += chunk.delta_content;
+        if (on_chunk)
+            on_chunk(chunk);
+    }
     co_return full_content;
 }
 
@@ -388,147 +432,22 @@ auto client::chat_stream_async(chat_request req, async_chunk_fn on_chunk,
     cancel_token& cancellation)
     -> task<std::expected<std::string, std::string>>
 {
-    if (auto r = co_await ensure_connected(); !r)
-        co_return std::unexpected(r.error());
-
-    struct stream_connection_guard
-    {
-        client& owner;
-
-        ~stream_connection_guard()
-        {
-            owner.close();
-        }
-    } connection_guard{*this};
-
-    const bool expect_usage = requests_stream_usage(req);
-    req.stream = true;
-    auto body = req.to_json();
-
-    http::request http_req(http::http_method::POST,
-        build_path("/chat/completions"));
-    apply_common_headers(http_req, "text/event-stream");
-    http_req.set_body(std::move(body));
-
-    const auto operation_timeout = std::chrono::seconds{opts_.timeout_seconds};
-    auto send_r = co_await with_timeout(ctx_, operation_timeout,
-        send_http_request(http_req, cancellation), cancellation);
-    if (!send_r)
-        co_return std::unexpected("stream write failed: " +
-            send_r.error().message());
-
-    auto header_r = co_await with_timeout(ctx_, operation_timeout,
-        read_response_header(cancellation), cancellation);
-    if (!header_r)
-        co_return std::unexpected("stream header failed: " +
-            header_r.error().message());
-
-    const auto& header = *header_r;
-    if (header.status != 200)
-    {
-        auto err_body = co_await with_timeout(ctx_, operation_timeout,
-            read_remaining_body(cancellation), cancellation);
-        if (!err_body)
-            co_return std::unexpected("stream error body failed: " +
-                err_body.error().message());
-        auto err = error_response::from_json(*err_body);
-        co_return std::unexpected(
-            std::format("HTTP {}: {}", header.status, err.message));
-    }
-
     std::string full_content;
-    chunked_body_decoder decoder;
-    sse_event_decoder events;
-    std::size_t body_bytes = 0;
-    bool finish_observed = false;
-    bool usage_observed = false;
-    std::optional<std::string> pending_bytes{std::exchange(rbuf_, {})};
-
-    for (;;)
+    auto stream = chat_chunks(std::move(req), cancellation);
+    while (auto item = co_await stream.next())
     {
-        std::string bytes;
-        if (pending_bytes)
+        if (!*item)
+            co_return std::unexpected(std::move(item->error()));
+        auto& chunk = **item;
+        if (!chunk.delta_content.empty())
+            full_content += chunk.delta_content;
+        if (on_chunk)
         {
-            bytes = std::move(*pending_bytes);
-            pending_bytes.reset();
-        }
-        else
-        {
-            if (finish_observed && expect_usage && !usage_observed)
-            {
-                cancel_token usage_token;
-                auto read_result = co_await with_timeout(ctx_,
-                    std::chrono::seconds{1}, do_read_some(usage_token), usage_token);
-                if (!read_result)
-                    break;
-                bytes = std::move(*read_result);
-            }
-            else
-            {
-                auto read_result = co_await with_timeout(ctx_,
-                    std::chrono::seconds{opts_.timeout_seconds},
-                    do_read_some(cancellation), cancellation);
-                if (!read_result)
-                    co_return std::unexpected("stream read failed: " +
-                        read_result.error().message());
-                bytes = std::move(*read_result);
-            }
-        }
-
-        if (header.chunked)
-        {
-            auto decoded = decoder.feed(bytes);
-            if (!decoded)
-                co_return std::unexpected(decoded.error());
-            rbuf_.append(*decoded);
-        }
-        else
-        {
-            rbuf_.append(bytes);
-            body_bytes += bytes.size();
-        }
-
-        bool semantic_complete = false;
-        for (auto& data : events.feed(std::exchange(rbuf_, {})))
-        {
-            if (data == "[DONE]")
-            {
-                semantic_complete = true;
-                continue;
-            }
-
-            auto chunk = chat_chunk::from_json(data);
-            if (!chunk.delta_content.empty())
-                full_content += chunk.delta_content;
-
-            if (on_chunk)
-            {
-                const bool cont = co_await on_chunk(chunk);
-                if (!cont)
-                {
-                    close();
-                    co_return full_content;
-                }
-            }
-            finish_observed =
-                finish_observed || !chunk.finish_reason.empty();
-            usage_observed = usage_observed || chunk.token_usage.has_value();
-        }
-
-        const bool framed_complete =
-            (header.chunked && decoder.complete()) ||
-            (!header.chunked && header.content_length &&
-                body_bytes >= *header.content_length);
-        semantic_complete = semantic_complete ||
-            (finish_observed && (!expect_usage || usage_observed));
-        if (semantic_complete || framed_complete)
-        {
-            close();
-            co_return full_content;
+            const bool cont = co_await on_chunk(chunk);
+            if (!cont)
+                co_return full_content;
         }
     }
-
-    close();
     co_return full_content;
 }
 

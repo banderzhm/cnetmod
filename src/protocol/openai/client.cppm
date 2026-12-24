@@ -20,6 +20,7 @@ import cnetmod.core.dns;
 import cnetmod.io.io_context;
 import cnetmod.coro.task;
 import cnetmod.coro.cancel;
+import cnetmod.coro.generator;
 import cnetmod.executor.async_op;
 import cnetmod.protocol.http.semantics;
 #ifdef CNETMOD_HAS_SSL
@@ -85,6 +86,14 @@ public:
         cancel_token& cancellation)
         -> task<std::expected<response_result, std::string>>;
 
+    /// Pull-based C++23 async_generator over Responses API text deltas.
+    /// Stopping early (e.g. via `| take(n)` or breaking out of the loop) closes
+    /// the underlying HTTP stream cleanly.
+    auto responses_deltas(response_request req)
+        -> async_generator<std::expected<std::string, std::string>>;
+    auto responses_deltas(response_request req, cancel_token& cancellation)
+        -> async_generator<std::expected<std::string, std::string>>;
+
     // ── Streaming chat (SSE) ───────────────────────────────────────
 
     /// Streaming Chat Completions — SSE chunk-by-chunk callback, returns complete
@@ -118,6 +127,17 @@ public:
     auto chat_stream_async(chat_request req, async_chunk_fn on_chunk,
         cancel_token& cancellation)
         -> task<std::expected<std::string, std::string>>;
+
+    // ── Streaming chat (C++23 async_generator) ────────────────────
+
+    /// Pull-based C++23 async_generator over Chat Completions SSE chunks.
+    /// Composable with `| filter(...) | map(...) | take(n)`. Stopping early
+    /// automatically closes the underlying HTTP connection via RAII.
+    auto chat_chunks(chat_request req)
+        -> async_generator<std::expected<chat_chunk, std::string>>;
+
+    auto chat_chunks(chat_request req, cancel_token& cancellation)
+        -> async_generator<std::expected<chat_chunk, std::string>>;
 
     // ── Models API ─────────────────────────────────────
 
@@ -184,6 +204,11 @@ private:
     auto read_response_stream(const response_header& header,
         async_response_delta_fn& on_delta, cancel_token& cancellation)
         -> task<std::expected<response_result, std::string>>;
+
+    auto chat_chunks_impl(chat_request req, cancel_token* external_cancel)
+        -> async_generator<std::expected<chat_chunk, std::string>>;
+    auto responses_deltas_impl(response_request req, cancel_token* external_cancel)
+        -> async_generator<std::expected<std::string, std::string>>;
 
     // ── Transport layer ──
 
