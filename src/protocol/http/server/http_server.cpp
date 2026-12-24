@@ -847,6 +847,7 @@ struct server::recv_service_state
     {
         std::atomic<std::uint64_t> window_id{0};
         std::atomic<std::uint32_t> window_reqs{0};
+        std::atomic<std::uint32_t> prev_window_reqs{0};
         // Packed (window_id_lo32 << 32) | incoming_count so remote workers
         // never overwrite the target's window_id or window_reqs.
         std::atomic<std::uint64_t> incoming_packed{0};
@@ -892,8 +893,13 @@ struct server::recv_service_state
 
         auto& me = *shards[my_idx].load;
         std::uint32_t my_reqs{};
-        if (me.window_id.load(std::memory_order_relaxed) != now_win)
+        const auto prev_win = me.window_id.load(std::memory_order_relaxed);
+        if (prev_win != now_win)
         {
+            const auto completed_prev = (prev_win + 1U == now_win)
+                ? me.window_reqs.load(std::memory_order_relaxed)
+                : 0U;
+            me.prev_window_reqs.store(completed_prev, std::memory_order_relaxed);
             me.window_id.store(now_win, std::memory_order_relaxed);
             me.window_reqs.store(64U, std::memory_order_relaxed);
             my_reqs = 64U;
@@ -903,11 +909,12 @@ struct server::recv_service_state
             my_reqs = me.window_reqs.fetch_add(64U, std::memory_order_relaxed) + 64U;
         }
 
-        if (my_reqs < 128U)
+        if (my_reqs < 256U)
             return {nullptr, my_idx};
 
         // Power-of-K Choices: probe up to 8 siblings and pick the least-loaded
-        // candidate rather than the first one under threshold.
+        // candidate. Taking max(current, previous) window avoids false-positive
+        // migrations right after a sibling rolls over a 16ms window boundary.
         const auto probes = std::min<std::size_t>(count - 1U, 8U);
         std::size_t best_idx = count;
         std::uint32_t best_eff = std::numeric_limits<std::uint32_t>::max();
@@ -918,9 +925,17 @@ struct server::recv_service_state
                 probe_cursor = (probe_cursor + 1U) % count;
             const auto& sib = *shards[probe_cursor].load;
             const auto sib_win = sib.window_id.load(std::memory_order_relaxed);
-            const auto sib_reqs = (sib_win == now_win || sib_win + 1U == now_win)
-                ? sib.window_reqs.load(std::memory_order_relaxed)
-                : 0U;
+            std::uint32_t sib_reqs = 0U;
+            if (sib_win == now_win)
+            {
+                sib_reqs = std::max(
+                    sib.window_reqs.load(std::memory_order_relaxed),
+                    sib.prev_window_reqs.load(std::memory_order_relaxed));
+            }
+            else if (sib_win + 1U == now_win)
+            {
+                sib_reqs = sib.window_reqs.load(std::memory_order_relaxed);
+            }
             const auto packed = sib.incoming_packed.load(std::memory_order_relaxed);
             const auto sib_in = (static_cast<std::uint32_t>(packed >> 32U) == win32)
                 ? static_cast<std::uint32_t>(packed)
@@ -933,7 +948,7 @@ struct server::recv_service_state
             }
         }
 
-        if (best_idx < count && best_eff * 5U < my_reqs * 3U)
+        if (best_idx < count && best_eff * 3U < my_reqs)
         {
             auto& sib = *shards[best_idx].load;
             auto expected = sib.incoming_packed.load(std::memory_order_relaxed);
@@ -950,9 +965,6 @@ struct server::recv_service_state
                         expected, desired, std::memory_order_relaxed))
                     break;
             }
-            // Drain skewed bursts 4x faster (every 16 reqs) while imbalanced;
-            // balanced workers never enter here and stay on the 64-req cadence.
-            local_tick = 48U;
             return {shards[best_idx].owner, best_idx};
         }
         return {nullptr, my_idx};
