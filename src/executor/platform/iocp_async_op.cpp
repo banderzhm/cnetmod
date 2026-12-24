@@ -1327,6 +1327,7 @@ auto async_connect(io_context& ctx, socket& sock, const endpoint& ep)
 
     ::sockaddr_storage dest{};
     int dest_len = 0;
+    bool is_loopback = false;
     if (ep.address().is_v4())
     {
         auto& sa = reinterpret_cast<::sockaddr_in&>(dest);
@@ -1334,6 +1335,7 @@ auto async_connect(io_context& ctx, socket& sock, const endpoint& ep)
         sa.sin_port = ::htons(ep.port());
         sa.sin_addr = ep.address().to_v4().native();
         dest_len = sizeof(::sockaddr_in);
+        is_loopback = (ntohl(sa.sin_addr.s_addr) >> 24) == 127U;
     }
     else
     {
@@ -1342,6 +1344,15 @@ auto async_connect(io_context& ctx, socket& sock, const endpoint& ep)
         sa.sin6_port = ::htons(ep.port());
         sa.sin6_addr = ep.address().to_v6().native();
         dest_len = sizeof(::sockaddr_in6);
+        is_loopback = IN6_IS_ADDR_LOOPBACK(&sa.sin6_addr) != 0;
+    }
+    if (is_loopback)
+    {
+        constexpr DWORD sio_loopback_fast_path = _WSAIOW(IOC_VENDOR, 16);
+        int enabled = 1;
+        DWORD bytes_returned{};
+        (void)::WSAIoctl(sock.native_handle(), sio_loopback_fast_path,
+            &enabled, sizeof(enabled), nullptr, 0, &bytes_returned, nullptr, nullptr);
     }
 
     iocp_overlapped ov;
@@ -1394,6 +1405,7 @@ auto async_connect(io_context& ctx, socket& sock, const endpoint& ep,
 
     ::sockaddr_storage dest{};
     int dest_len = 0;
+    bool is_loopback = false;
     if (ep.address().is_v4())
     {
         auto& sa = reinterpret_cast<::sockaddr_in&>(dest);
@@ -1401,6 +1413,7 @@ auto async_connect(io_context& ctx, socket& sock, const endpoint& ep,
         sa.sin_port = ::htons(ep.port());
         sa.sin_addr = ep.address().to_v4().native();
         dest_len = sizeof(::sockaddr_in);
+        is_loopback = (ntohl(sa.sin_addr.s_addr) >> 24) == 127U;
     }
     else
     {
@@ -1409,6 +1422,15 @@ auto async_connect(io_context& ctx, socket& sock, const endpoint& ep,
         sa.sin6_port = ::htons(ep.port());
         sa.sin6_addr = ep.address().to_v6().native();
         dest_len = sizeof(::sockaddr_in6);
+        is_loopback = IN6_IS_ADDR_LOOPBACK(&sa.sin6_addr) != 0;
+    }
+    if (is_loopback)
+    {
+        constexpr DWORD sio_loopback_fast_path = _WSAIOW(IOC_VENDOR, 16);
+        int enabled = 1;
+        DWORD bytes_returned{};
+        (void)::WSAIoctl(sock.native_handle(), sio_loopback_fast_path,
+            &enabled, sizeof(enabled), nullptr, 0, &bytes_returned, nullptr, nullptr);
     }
 
     iocp_overlapped ov;

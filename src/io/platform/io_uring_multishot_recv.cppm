@@ -64,7 +64,28 @@ public:
     io_uring_multishot_recv(const io_uring_multishot_recv&) = delete;
     auto operator=(const io_uring_multishot_recv&) -> io_uring_multishot_recv& = delete;
 
-    auto async_next() -> task<std::expected<io_uring_received_buffer, std::error_code>>;
+    class next_awaitable
+    {
+    public:
+        explicit next_awaitable(io_uring_multishot_recv& owner) noexcept
+            : owner_(&owner) {}
+        next_awaitable(const next_awaitable&) = delete;
+        auto operator=(const next_awaitable&) -> next_awaitable& = delete;
+
+        [[nodiscard]] auto await_ready() noexcept -> bool;
+        void await_suspend(std::coroutine_handle<> handle) noexcept;
+        [[nodiscard]] auto await_resume() noexcept
+            -> std::expected<io_uring_received_buffer, std::error_code>;
+
+    private:
+        io_uring_multishot_recv* owner_;
+        uring_overlapped waiter_{};
+        std::expected<io_uring_received_buffer, std::error_code> immediate_{
+            std::unexpect, std::error_code{}};
+        bool has_immediate_{false};
+    };
+
+    [[nodiscard]] auto async_next() noexcept -> next_awaitable;
     auto async_stop() -> task<std::expected<void, std::error_code>>;
     /// Append completed receives that were queued before async_stop() settled.
     /// Call only after async_stop(); this consumes and releases every buffer.

@@ -224,28 +224,28 @@ void spawn_on(io_context& target, task<void> task)
 }
 
 server_context::server_context(unsigned worker_count, unsigned pool_threads,
-    thread_affinity_options affinity)
+    thread_affinity_options affinity, std::optional<io_context_options> io_options)
     : owned_pool_(std::make_unique<thread_pool>(
           pool_threads == 0 ? 1 : pool_threads)),
       pool_(owned_pool_.get()), affinity_(std::move(affinity))
 {
-    initialize_workers(worker_count);
+    initialize_workers(worker_count, io_options);
 }
 
 server_context::server_context(unsigned worker_count, thread_pool& pool,
-    thread_affinity_options affinity)
+    thread_affinity_options affinity, std::optional<io_context_options> io_options)
     : pool_(&pool), affinity_(std::move(affinity))
 {
-    initialize_workers(worker_count);
+    initialize_workers(worker_count, io_options);
 }
 
-void server_context::initialize_workers(unsigned worker_count)
+void server_context::initialize_workers(unsigned worker_count, std::optional<io_context_options> options)
 {
     worker_count = std::max(worker_count, 1U);
-    accept_io_ = make_io_context();
+    accept_io_ = options ? make_io_context(*options) : make_io_context();
     workers_.reserve(worker_count);
     for (unsigned index = 0; index < worker_count; ++index)
-        workers_.push_back(make_io_context());
+        workers_.push_back(options ? make_io_context(*options) : make_io_context());
 }
 
 server_context::~server_context()
@@ -298,9 +298,41 @@ void server_context::run()
         cpu_set_t eligible;
         CPU_ZERO(&eligible);
         if (::pthread_getaffinity_np(::pthread_self(), sizeof(eligible), &eligible) == 0)
+        {
+            std::vector<unsigned> allowed;
             for (unsigned i = 0; i < CPU_SETSIZE; ++i)
                 if (CPU_ISSET(i, &eligible))
-                    processors.push_back(i);
+                    allowed.push_back(i);
+
+            auto read_topology_id =
+                [](unsigned processor, std::string_view field) -> std::optional<unsigned>
+            {
+                std::ifstream input{std::format(
+                    "/sys/devices/system/cpu/cpu{}/topology/{}", processor, field)};
+                unsigned value{};
+                if (input >> value)
+                    return value;
+                return std::nullopt;
+            };
+
+            std::set<std::pair<unsigned, unsigned>> physical_cores;
+            std::vector<unsigned> primary_threads;
+            std::vector<unsigned> sibling_threads;
+            primary_threads.reserve(allowed.size());
+            sibling_threads.reserve(allowed.size());
+            for (const auto processor : allowed)
+            {
+                const auto package = read_topology_id(processor, "physical_package_id");
+                const auto core = read_topology_id(processor, "core_id");
+                if (!package || !core || physical_cores.emplace(*package, *core).second)
+                    primary_threads.push_back(processor);
+                else
+                    sibling_threads.push_back(processor);
+            }
+            primary_threads.insert(primary_threads.end(),
+                sibling_threads.begin(), sibling_threads.end());
+            processors = std::move(primary_threads);
+        }
 #elif defined(CNETMOD_PLATFORM_WINDOWS)
         GROUP_AFFINITY eligible{};
         if (::GetThreadGroupAffinity(::GetCurrentThread(), &eligible))

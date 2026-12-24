@@ -320,6 +320,44 @@ auto my_middleware() -> http::middleware_fn {
 srv.use(my_middleware());
 ```
 
+## 编译期类型注入提取器（C++23）
+
+导入 `cnetmod.protocol.http.extractors` 即可使用零样板、编译期类型检查的 HTTP Handler，支持自动路径/查询/请求头提取、类型化依赖注入（`state<T>`）以及带异常隔离的后台协程调度（`background`）：
+
+```cpp
+import std;
+import cnetmod.coro;
+import cnetmod.protocol.http;
+import cnetmod.protocol.http.extractors;
+
+namespace cn = cnetmod;
+using namespace cnetmod::http;
+
+router base;
+typed_router app{base};
+app.provide(post_repo);
+app.provide(redis_board);
+
+app.post("/posts/:id/like", [](
+    path<std::int64_t>     id,
+    state<post_repository> posts,
+    state<redis_board>     board,
+    background             bg
+) -> cn::task<json_response> {
+    co_await posts->increment_like(*id);
+    auto score = co_await board->zincrby("leaderboard", 1, *id);
+
+    bg.dispatch([posts, post_id = *id]() -> cn::task<void> {
+        co_await posts->publish_like_event(post_id);
+    });
+
+    co_return json_response::accepted(
+        std::format(R"({{"post_id":{},"likes":{}}})", *id, score));
+});
+```
+
+业务领域对象（如认证用户、租户上下文）可通过特化 `cnetmod::http::from_request<T>` 无缝接入提取器体系。
+
 ## 错误处理
 
 ```cpp

@@ -7,6 +7,7 @@ module;
 #include <fcntl.h>
 #include <liburing.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 module cnetmod.io.platform.io_uring;
@@ -15,15 +16,52 @@ import std;
 import cnetmod.core.log;
 
 namespace cnetmod {
+namespace {
+    // Keep SQPOLL pressure handling out of the common acquisition path.
+    [[gnu::cold, gnu::noinline]] auto acquire_sqpoll_capacity(
+        io_uring_context& context, ::io_uring& ring, std::error_code& error)
+        -> ::io_uring_sqe*
+    {
+        if (auto published = context.submit(); !published)
+        {
+            const auto value = published.error().value();
+            if (value != EINTR && value != EAGAIN && value != EBUSY)
+                return nullptr;
+        }
+        int result;
+        do
+            result = ::io_uring_sqring_wait(&ring);
+        while (result == -EINTR);
+        if (result < 0)
+        {
+            error = std::error_code(-result, std::generic_category());
+            return nullptr;
+        }
+        error.clear();
+        return ::io_uring_get_sqe(&ring);
+    }
+} // namespace
 
 io_uring_context::io_uring_context(unsigned queue_depth)
     : instance_id_(next_instance_id_.fetch_add(1, std::memory_order_relaxed))
 {
     queue_depth_ = queue_depth;
+    sqpoll_ = env_enabled("CNETMOD_IOURING_SQPOLL", false);
     submit_batch_size_ = submit_batch_size_from_env();
     cqe_tick_limit_ = cqe_tick_limit_from_env();
     if (::pipe2(pipe_fds_, O_NONBLOCK | O_CLOEXEC) < 0)
         throw std::system_error(errno, std::generic_category(), "pipe2 failed");
+}
+
+io_uring_context::io_uring_context(io_context_options options)
+    : io_uring_context(options.queue_depth)
+{
+    sqpoll_ = options.sqpoll;
+    sqpoll_idle_ms_ = options.sqpoll_idle_ms;
+    if (options.submit_batch_size > 0U)
+        submit_batch_size_ = std::min(options.submit_batch_size, max_submit_batch_size_);
+    if (options.cqe_tick_limit > 0U)
+        cqe_tick_limit_ = std::min(options.cqe_tick_limit, max_cqe_tick_limit_);
 }
 
 void io_uring_context::ensure_ring()
@@ -43,6 +81,18 @@ void io_uring_context::ensure_ring()
     };
 
     bool attempted = false;
+    if (sqpoll_)
+    {
+        ::io_uring_params params{};
+        params.flags = IORING_SETUP_CQSIZE | IORING_SETUP_SQPOLL;
+        params.cq_entries = queue_depth_ * 2;
+        params.sq_thread_idle = sqpoll_idle_ms_;
+        ret = ::io_uring_queue_init_params(queue_depth_, &ring_, &params);
+        if (ret < 0)
+            throw std::system_error(-ret, std::generic_category(),
+                "io_uring SQPOLL initialization failed");
+        attempted = true;
+    }
     #ifdef IORING_SETUP_COOP_TASKRUN
     const auto coop_taskrun =
         env_enabled("CNETMOD_IOURING_COOP_TASKRUN", true);
@@ -54,7 +104,7 @@ void io_uring_context::ensure_ring()
     // the creating task, so only enable it after this thread is established as
     // the context owner. Server worker loops enter through run_one_impl() and
     // retain the fast DEFER_TASKRUN path; pre-run submissions use COOP/basic.
-    if (running_in_this_thread() &&
+    if (!attempted && running_in_this_thread() &&
         env_enabled("CNETMOD_IOURING_DEFER_TASKRUN", true))
     {
         unsigned flags = IORING_SETUP_SINGLE_ISSUER |
@@ -204,6 +254,8 @@ auto io_uring_context::prepare_sqe() -> ::io_uring_sqe*
 {
     ensure_ring();
     auto* sqe = ::io_uring_get_sqe(&ring_);
+    if (!sqe && (ring_.flags & IORING_SETUP_SQPOLL)) [[unlikely]]
+        sqe = acquire_sqpoll_capacity(*this, ring_, submission_error_);
     if (sqe)
         ++pending_sqes_;
     return sqe;
@@ -326,8 +378,17 @@ void io_uring_context::drain_cancellations()
 
 void io_uring_context::wake()
 {
+    // SQPOLL publishes completions independently of owner-thread enters.
+    // Owner posts are dispatched after CQ work without a pipe round trip.
+    if (sqpoll_ && running_in_this_thread())
+    {
+        owner_wake_pending_ = true;
+        return;
+    }
     const char c = 1;
-    (void)::write(pipe_fds_[1], &c, 1);
+    auto written = ::write(pipe_fds_[1], &c, 1);
+    while (written < 0 && errno == EINTR)
+        written = ::write(pipe_fds_[1], &c, 1);
 }
 
 auto io_uring_context::submit_batch_size_from_env() noexcept -> unsigned
@@ -369,7 +430,11 @@ auto io_uring_context::submit_pending() -> std::expected<int, std::error_code>
     // This explicit submission includes raw get_sqe() entries. Raw acquisition
     // alone does not register them for automatic submission. Retain partially
     // submitted entries and failures once submission has been requested.
-    pending_sqes_ = ::io_uring_sq_ready(&ring_);
+    // SQPOLL owns published entries. Only unpublished userspace SQEs need
+    // another submit; counting the kernel backlog here prevents CQ waits.
+    pending_sqes_ = (ring_.flags & IORING_SETUP_SQPOLL)
+        ? ring_.sq.sqe_tail - ring_.sq.sqe_head
+        : ::io_uring_sq_ready(&ring_);
     if (ret < 0)
     {
         const auto error = std::error_code(-ret, std::generic_category());
@@ -380,13 +445,63 @@ auto io_uring_context::submit_pending() -> std::expected<int, std::error_code>
     return ret;
 }
 
+auto io_uring_context::monotonic_now_ns() noexcept -> std::uint64_t
+{
+    ::timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
+        static_cast<std::uint64_t>(ts.tv_nsec);
+}
+
+void io_uring_context::schedule_timer(std::uint64_t deadline_ns,
+    std::coroutine_handle<> handle)
+{
+    timers_.push_back({deadline_ns, handle});
+    std::push_heap(timers_.begin(), timers_.end(),
+        [](const uring_timer_entry& a, const uring_timer_entry& b) noexcept
+        {
+            return a.deadline_ns > b.deadline_ns;
+        });
+}
+
+auto io_uring_context::drain_expired_timers() noexcept -> std::size_t
+{
+    if (timers_.empty())
+        return 0;
+    const auto now = monotonic_now_ns();
+    std::size_t count = 0;
+    auto cmp = [](const uring_timer_entry& a, const uring_timer_entry& b) noexcept
+    {
+        return a.deadline_ns > b.deadline_ns;
+    };
+    while (!timers_.empty() && timers_.front().deadline_ns <= now)
+    {
+        std::pop_heap(timers_.begin(), timers_.end(), cmp);
+        const auto h = timers_.back().handle;
+        timers_.pop_back();
+        if (h)
+            h.resume();
+        ++count;
+    }
+    return count;
+}
+
 auto io_uring_context::run_one_impl(bool blocking) -> std::size_t
 {
     ensure_ring();
+    std::size_t handled = 0;
+    if (!timers_.empty())
+    {
+        const auto fired = drain_expired_timers();
+        if (fired > 0)
+        {
+            handled += fired;
+            blocking = false;
+        }
+    }
     if (cancel_head_)
         drain_cancellations();
-    if (pending_sqes_ > 0)
-        (void)submit_pending();
+    const bool had_wake_read = wake_read_pending_;
     if (!wake_read_pending_)
         submit_wake_read();
     const bool fatal_submission_error = submission_error_ &&
@@ -403,33 +518,89 @@ auto io_uring_context::run_one_impl(bool blocking) -> std::size_t
             submission_error_.message(), submission_error_.value()};
     // Blocking here after an unsuccessful submission could strand the only
     // operation capable of cancelling a blocked send. Keep retrying on ticks.
-    if (blocking && !fatal_submission_error && !cancel_head_ &&
-        pending_sqes_ == 0)
+    if (blocking && had_wake_read && !deferred_completion_head_ &&
+        !owner_wake_pending_ && !fatal_submission_error && !cancel_head_)
     {
-        ::io_uring_cqe* cqe = nullptr;
-        if (::io_uring_wait_cqe(&ring_, &cqe) < 0)
-            return 0;
-    }
-    else if (!blocking && !fatal_submission_error && defer_taskrun_enabled_)
-    {
-        // DEFER_TASKRUN rings do not necessarily publish completions until an
-        // io_uring_enter call gives the owner thread a chance to run deferred
-        // kernel work. Merely peeking the CQ can therefore spin forever after
-        // an earlier submission (connect, cancellation, exporter delivery,
-        // and similar state machines all rely on repeated poll()).
-        auto enter_flags = static_cast<unsigned>(IORING_ENTER_GETEVENTS);
-        auto enter_fd = ring_.ring_fd;
-#ifdef IORING_ENTER_REGISTERED_RING
-        if (ring_fd_registered_)
+        if (::io_uring_cq_ready(&ring_) > 0U)
         {
-            enter_fd = ring_.enter_ring_fd;
-            enter_flags |= IORING_ENTER_REGISTERED_RING;
+            if (pending_sqes_ > 0)
+                (void)submit_pending();
         }
+        else
+        {
+            // Merge pending SQE submission and CQE waiting into a single
+            // io_uring_enter syscall to halve kernel transitions on hot loops.
+            int ret = 0;
+            if (timers_.empty())
+            {
+                ret = ::io_uring_submit_and_wait(&ring_, 1U);
+            }
+            else
+            {
+                const auto now = monotonic_now_ns();
+                const auto next_deadline = timers_.front().deadline_ns;
+                const auto delta_ns = next_deadline > now
+                    ? next_deadline - now
+                    : 1ULL;
+                __kernel_timespec ts{};
+                ts.tv_sec = static_cast<__kernel_time64_t>(
+                    delta_ns / 1'000'000'000ULL);
+                ts.tv_nsec = static_cast<long long>(
+                    delta_ns % 1'000'000'000ULL);
+                ::io_uring_cqe* ignored_cqe = nullptr;
+#ifdef CNETMOD_HAS_IO_URING_SUBMIT_WAIT_TIMEOUT
+                ret = ::io_uring_submit_and_wait_timeout(
+                    &ring_, &ignored_cqe, 1U, &ts, nullptr);
+#else
+                if (pending_sqes_ > 0)
+                    ret = ::io_uring_submit(&ring_);
+                if (ret >= 0)
+                    ret = ::io_uring_wait_cqe_timeout(&ring_, &ignored_cqe, &ts);
 #endif
-        (void)::syscall(SYS_io_uring_enter, enter_fd, 0U, 0U,
-            enter_flags, nullptr, 0U);
+            }
+            pending_sqes_ = (ring_.flags & IORING_SETUP_SQPOLL)
+                ? ring_.sq.sqe_tail - ring_.sq.sqe_head
+                : ::io_uring_sq_ready(&ring_);
+            if (ret < 0)
+            {
+                const int err = -ret;
+                if (err == ETIME)
+                {
+                    submission_error_.clear();
+                    handled += drain_expired_timers();
+                    return handled;
+                }
+                if (err != EINTR && err != EAGAIN && err != EBUSY)
+                    submission_error_ = std::error_code(err, std::generic_category());
+                return handled;
+            }
+            submission_error_.clear();
+        }
     }
-    std::size_t handled = 0;
+    else
+    {
+        if (pending_sqes_ > 0)
+            (void)submit_pending();
+        if (!blocking && !fatal_submission_error && defer_taskrun_enabled_)
+        {
+            // DEFER_TASKRUN rings do not necessarily publish completions until an
+            // io_uring_enter call gives the owner thread a chance to run deferred
+            // kernel work. Merely peeking the CQ can therefore spin forever after
+            // an earlier submission (connect, cancellation, exporter delivery,
+            // and similar state machines all rely on repeated poll()).
+            auto enter_flags = static_cast<unsigned>(IORING_ENTER_GETEVENTS);
+            auto enter_fd = ring_.ring_fd;
+#ifdef IORING_ENTER_REGISTERED_RING
+            if (ring_fd_registered_)
+            {
+                enter_fd = ring_.enter_ring_fd;
+                enter_flags |= IORING_ENTER_REGISTERED_RING;
+            }
+#endif
+            (void)::syscall(SYS_io_uring_enter, enter_fd, 0U, 0U,
+                enter_flags, nullptr, 0U);
+        }
+    }
     unsigned reaped = 0;
     while (reaped < cqe_tick_limit_)
     {
@@ -467,7 +638,8 @@ auto io_uring_context::run_one_impl(bool blocking) -> std::size_t
                 {
                 }
                 submit_wake_read();
-                handled += drain_post_queue();
+                if (!sqpoll_)
+                    handled += drain_post_queue();
                 continue;
             }
             if (ov->completion)
@@ -481,8 +653,15 @@ auto io_uring_context::run_one_impl(bool blocking) -> std::size_t
             ++handled;
         }
     }
+    if (!timers_.empty())
+        handled += drain_expired_timers();
     if (deferred_completion_head_)
         handled += drain_deferred_completions();
+    if (sqpoll_)
+    {
+        owner_wake_pending_ = false;
+        handled += drain_post_queue();
+    }
     return handled;
 }
 

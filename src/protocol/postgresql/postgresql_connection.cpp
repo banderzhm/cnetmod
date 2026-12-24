@@ -511,47 +511,239 @@ auto client::query(std::string_view sql, cancel_token& cancellation) -> task<res
 
 auto client::execute(std::string_view sql) -> task<result_set>
 {
+    if (options_.statement_cache_capacity > 0U &&
+        sql.find(';') == std::string_view::npos &&
+        sql.size() >= 7U &&
+        ((sql[0] == 'S' || sql[0] == 's') &&
+         (sql[1] == 'E' || sql[1] == 'e') &&
+         (sql[2] == 'L' || sql[2] == 'l') &&
+         (sql[3] == 'E' || sql[3] == 'e') &&
+         (sql[4] == 'C' || sql[4] == 'c') &&
+         (sql[5] == 'T' || sql[5] == 't') &&
+         (sql[6] == ' ' || sql[6] == '\t' || sql[6] == '\n')))
+    {
+        return execute(with_params(sql, {}));
+    }
     return query(sql);
 }
 
 auto client::execute(parameterized_query parameters) -> task<result_set>
+{
+    co_return co_await execute_raw(std::move(parameters), {});
+}
+
+auto client::execute_raw(parameterized_query parameters, raw_row_sink sink) -> task<result_set>
 {
     if (!connected_)
         co_return make_error("not connected");
     if (operation_in_progress_.test_and_set(std::memory_order_acquire))
         co_return make_error("another PostgreSQL operation is already in progress");
     operation_guard guard{operation_in_progress_};
-    auto sql = normalized_sql(parameters.query);
-    if (detail::count_postgresql_parameters(sql) != parameters.args.size())
-        co_return make_error("PostgreSQL parameter count mismatch");
 
-    // A cached text is only bound and executed; the server reuses its parse
-    // and plan. A new text is parsed under a fresh name in the same flight,
-    // so the first execution still costs one round trip.
-    const auto cached = statement_cache_.find(sql);
+    // Fast path: transparent raw-SQL lookup avoids normalized_sql() allocation,
+    // 12-pass compatibility scanning, and parameter counting on every hit.
+    const auto cached = statement_cache_.find(parameters.query);
     const bool reuse = cached != statement_cache_.end();
+    std::string sql;
     std::string name;
+    std::size_t expected_params{};
     if (reuse)
-        name = cached->second;
-    else if (statement_cache_.size() < options_.statement_cache_capacity)
-        name = std::format("cnetmod_q{}", ++statement_counter_);
-    auto messages = detail::extended_query_messages(name, sql, parameters.args, !reuse);
+    {
+        expected_params = cached->second.param_count;
+        if (expected_params != parameters.args.size())
+            co_return make_error("PostgreSQL parameter count mismatch");
+        name = cached->second.name;
+    }
+    else
+    {
+        sql = normalized_sql(parameters.query);
+        expected_params = detail::count_postgresql_parameters(sql);
+        if (expected_params != parameters.args.size())
+            co_return make_error("PostgreSQL parameter count mismatch");
+        if (statement_cache_.size() < options_.statement_cache_capacity)
+            name = std::format("cnetmod_q{}", ++statement_counter_);
+    }
+
+    const cached_statement* cached_meta =
+        (reuse && cached != statement_cache_.end() && !cached->second.oids.empty())
+            ? &cached->second
+            : nullptr;
+    auto messages = detail::extended_query_messages(
+        name, sql, parameters.args, !reuse, cached_meta == nullptr);
     if (messages.size() > options_.maximum_message_size)
         co_return make_error("parameterized query exceeds maximum_message_size");
     if (!co_await write_all(messages))
         co_return make_error("failed to send parameterized query");
     parse_completed_ = false;
-    auto result = co_await collect_results();
+    auto result = co_await collect_results(nullptr, cached_meta, sink);
     if (!name.empty())
     {
         // 26000: the statement no longer exists (DEALLOCATE / DISCARD).
         // 0A000: its cached plan no longer matches the schema.
         if (reuse && (result.sql_state == "26000" || result.sql_state == "0A000"))
-            statement_cache_.erase(sql);
+            statement_cache_.erase(cached);
         else if (!reuse && parse_completed_)
-            statement_cache_.emplace(std::move(sql), std::move(name));
+        {
+            std::vector<std::uint32_t> oids;
+            oids.reserve(result.columns.size());
+            for (const auto& col : result.columns)
+                oids.push_back(col.native_type);
+            statement_cache_.emplace(std::string{parameters.query},
+                cached_statement{std::move(name), expected_params,
+                    std::move(oids), result.columns, result.rows.size()});
+        }
+        else if (reuse && cached != statement_cache_.end() &&
+            !result.is_err() && result.rows.size() > cached->second.row_hint)
+        {
+            cached->second.row_hint = result.rows.size();
+        }
     }
     co_return result;
+}
+
+auto client::execute_batch(std::span<const parameterized_query> queries,
+    std::span<const raw_row_sink> sinks)
+    -> task<std::vector<result_set>>
+{
+    std::vector<result_set> results;
+    if (queries.empty())
+        co_return results;
+    results.resize(queries.size());
+
+    if (!connected_)
+    {
+        for (auto& r : results)
+            r = make_error("not connected");
+        co_return results;
+    }
+    if (operation_in_progress_.test_and_set(std::memory_order_acquire))
+    {
+        for (auto& r : results)
+            r = make_error("another PostgreSQL operation is already in progress");
+        co_return results;
+    }
+    operation_guard guard{operation_in_progress_};
+
+    struct batch_item
+    {
+        std::string_view raw_sql;
+        std::string stmt_name;
+        std::size_t param_count{};
+        bool parsed_now{};
+        bool cached_before{};
+        const cached_statement* cached_meta{};
+    };
+
+    std::vector<batch_item> items;
+    items.reserve(queries.size());
+    std::unordered_map<std::string_view, cached_statement> pending_in_batch;
+    std::vector<std::uint8_t> combined;
+    combined.reserve(queries.size() * 64U);
+
+    for (std::size_t i = 0; i < queries.size(); ++i)
+    {
+        const auto& q = queries[i];
+        std::string sql;
+        std::string name;
+        std::size_t expected_params{};
+        bool parse_now = false;
+        bool cached_before = false;
+        const cached_statement* cached_meta = nullptr;
+
+        if (auto it = statement_cache_.find(q.query); it != statement_cache_.end())
+        {
+            name = it->second.name;
+            expected_params = it->second.param_count;
+            cached_before = true;
+            if (!it->second.oids.empty())
+                cached_meta = &it->second;
+        }
+        else if (auto pit = pending_in_batch.find(q.query); pit != pending_in_batch.end())
+        {
+            name = pit->second.name;
+            expected_params = pit->second.param_count;
+        }
+        else
+        {
+            sql = normalized_sql(q.query);
+            expected_params = detail::count_postgresql_parameters(sql);
+            parse_now = true;
+            if (statement_cache_.size() + pending_in_batch.size() < options_.statement_cache_capacity)
+            {
+                name = std::format("cnetmod_q{}", ++statement_counter_);
+                pending_in_batch.emplace(
+                    q.query, cached_statement{name, expected_params, {}, {}, 0U});
+            }
+        }
+
+        if (expected_params != q.args.size())
+        {
+            for (auto& r : results)
+                r = make_error("PostgreSQL parameter count mismatch");
+            co_return results;
+        }
+
+        const auto before_len = combined.size();
+        detail::append_extended_query_messages(
+            combined, name, sql, q.args, parse_now, cached_meta == nullptr);
+        if (combined.size() - before_len > options_.maximum_message_size)
+        {
+            for (auto& r : results)
+                r = make_error("parameterized query exceeds maximum_message_size");
+            co_return results;
+        }
+        items.push_back({q.query, std::move(name), expected_params,
+            parse_now, cached_before, cached_meta});
+    }
+
+    if (!co_await write_all(combined))
+    {
+        for (auto& r : results)
+            r = make_error("failed to send pipelined PostgreSQL batch");
+        co_return results;
+    }
+
+    for (std::size_t i = 0; i < queries.size(); ++i)
+    {
+        parse_completed_ = false;
+        const auto& item = items[i];
+        const raw_row_sink sink = i < sinks.size() ? sinks[i] : raw_row_sink{};
+        results[i] = co_await collect_results(nullptr, item.cached_meta, sink);
+        if (!item.stmt_name.empty())
+        {
+            if (item.cached_before &&
+                (results[i].sql_state == "26000" || results[i].sql_state == "0A000"))
+            {
+                if (auto it = statement_cache_.find(item.raw_sql); it != statement_cache_.end())
+                    statement_cache_.erase(it);
+            }
+            else if (item.parsed_now && parse_completed_)
+            {
+                std::vector<std::uint32_t> oids;
+                oids.reserve(results[i].columns.size());
+                for (const auto& col : results[i].columns)
+                    oids.push_back(col.native_type);
+                statement_cache_.emplace(std::string{item.raw_sql},
+                    cached_statement{item.stmt_name, item.param_count,
+                        std::move(oids), results[i].columns, results[i].rows.size()});
+            }
+            else if (item.cached_before && !results[i].is_err())
+            {
+                if (auto it = statement_cache_.find(item.raw_sql);
+                    it != statement_cache_.end() &&
+                    results[i].rows.size() > it->second.row_hint)
+                    it->second.row_hint = results[i].rows.size();
+            }
+        }
+        if (!connected_)
+        {
+            for (std::size_t j = i + 1; j < queries.size(); ++j)
+                results[j] = make_error("PostgreSQL connection lost during pipeline");
+            break;
+        }
+    }
+
+    co_return results;
 }
 
 auto client::prepare(std::string_view sql, std::string name)
@@ -1080,10 +1272,23 @@ auto client::cancel_current_operation() -> task<result_set>
 }
 
 template <typename Cancellation>
-auto client::collect_results(Cancellation cancellation) -> task<result_set>
+auto client::collect_results(Cancellation cancellation,
+    const cached_statement* cached_meta, raw_row_sink sink) -> task<result_set>
 {
     result_set result;
     std::vector<std::uint32_t> oids;
+    const std::vector<std::uint32_t>* active_oids = &oids;
+    if (cached_meta != nullptr && !cached_meta->oids.empty())
+    {
+        active_oids = &cached_meta->oids;
+        if (!sink)
+        {
+            result.columns = cached_meta->columns;
+            if (cached_meta->row_hint > 0U)
+                result.rows.reserve(cached_meta->row_hint);
+        }
+    }
+    std::size_t streamed_rows = 0U;
     std::optional<detail::backend_message> owned;
     for (;;)
     {
@@ -1112,6 +1317,7 @@ auto client::collect_results(Cancellation cancellation) -> task<result_set>
                 co_return make_error("PostgreSQL column limit exceeded");
             result.columns.clear();
             oids.clear();
+            active_oids = &oids;
             result.columns.reserve(count);
             oids.reserve(count);
             std::size_t position = 2;
@@ -1145,12 +1351,51 @@ auto client::collect_results(Cancellation cancellation) -> task<result_set>
         }
         else if (type == 'D')
         {
+            if (sink)
+            {
+                if (streamed_rows >= options_.maximum_row_count)
+                    co_return make_error("PostgreSQL row limit exceeded");
+                if (payload.size() < 2)
+                    co_return make_error("truncated DataRow");
+                const auto count = read_u16(payload.first(2));
+                if (count != active_oids->size())
+                    co_return make_error("DataRow column count mismatch");
+                std::size_t position = 2;
+                std::array<std::optional<std::string_view>, 16> stack_fields;
+                std::vector<std::optional<std::string_view>> heap_fields;
+                std::optional<std::string_view>* fields = stack_fields.data();
+                if (count > stack_fields.size())
+                {
+                    heap_fields.resize(count);
+                    fields = heap_fields.data();
+                }
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    if (position + 4 > payload.size())
+                        co_return make_error("truncated DataRow field length");
+                    const auto length = read_u32(payload.subspan(position, 4));
+                    position += 4;
+                    if (length == 0xffffffffU)
+                    {
+                        fields[i] = std::nullopt;
+                        continue;
+                    }
+                    if (length > payload.size() - position)
+                        co_return make_error("invalid DataRow field length");
+                    fields[i] = std::string_view(
+                        reinterpret_cast<const char*>(payload.data() + position), length);
+                    position += length;
+                }
+                sink(raw_row_view{fields, count});
+                ++streamed_rows;
+                continue;
+            }
             if (result.rows.size() >= options_.maximum_row_count)
                 co_return make_error("PostgreSQL row limit exceeded");
             if (payload.size() < 2)
                 co_return make_error("truncated DataRow");
             const auto count = read_u16(payload.first(2));
-            if (count != oids.size())
+            if (count != active_oids->size())
                 co_return make_error("DataRow column count mismatch");
             std::size_t position = 2;
             row values;
@@ -1169,13 +1414,15 @@ auto client::collect_results(Cancellation cancellation) -> task<result_set>
                 if (length > payload.size() - position)
                     co_return make_error("invalid DataRow field length");
                 std::string_view value(reinterpret_cast<const char*>(payload.data() + position), length);
-                values.push_back(detail::decode_text_field(oids[i], value));
+                values.push_back(detail::decode_text_field((*active_oids)[i], value));
                 position += length;
             }
             result.rows.push_back(std::move(values));
         }
         else if (type == 'C')
         {
+            if (sink)
+                continue;
             std::size_t position{};
             auto tag = read_cstring(payload, position);
             if (tag)

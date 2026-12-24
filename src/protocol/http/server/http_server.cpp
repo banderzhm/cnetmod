@@ -6,6 +6,7 @@ module;
 #if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING)
     #include <cstdlib>
     #include <liburing.h>
+    #include <sys/socket.h>
 #endif
 
 module cnetmod.protocol.http;
@@ -599,30 +600,46 @@ namespace detail {
         };
     }
 
-    auto take_h2_response(response& output, bool borrow_body = false)
-        -> v2::server_response
+    void fill_h2_response(response& output, v2::server_response& result,
+        bool borrow_body = false)
     {
-        v2::server_response result;
         result.status = static_cast<std::uint32_t>(output.status_code());
+        result.body_lease = output.take_borrowed_lease();
         result.shared_body = output.take_shared_body();
         result.body_source = output.take_body_source();
-        if (!result.shared_body && !result.body_source)
+        if (result.body_lease)
+        {
+            result.borrowed_body_text = output.borrowed_body();
+        }
+        else if (!result.shared_body && !result.body_source)
         {
             if (borrow_body)
                 result.borrowed_body_text = output.body();
             else
                 result.body_text = output.take_body();
         }
+        result.borrowed_preencoded_headers =
+            output.take_borrowed_preencoded_h2_headers();
         result.preencoded_headers = output.take_preencoded_h2_headers();
-        if (result.preencoded_headers)
+        if (result.borrowed_preencoded_headers || result.preencoded_headers)
         {
             // The cached block already carries the fixed status and fields.
             // Consume the builder's values without materializing strings.
             output.take_headers([](std::string, std::string) {});
             (void)output.take_trailers();
-            return result;
+            return;
         }
-        result.headers.reserve(output.header_count());
+        if (borrow_body)
+        {
+            if (const auto ct = output.simple_content_type_only(); !ct.empty())
+            {
+                result.borrowed_content_type = ct;
+                return;
+            }
+        }
+        const auto count = output.header_count();
+        if (count > result.inline_headers.size())
+            result.headers.reserve(count - result.inline_headers.size());
         output.take_headers(
             [&result](std::string name, std::string value)
             {
@@ -630,8 +647,12 @@ namespace detail {
                     if (character >= 'A' && character <= 'Z')
                         character = static_cast<char>(
                             character + ('a' - 'A'));
-                result.headers.push_back(
-                    {std::move(name), std::move(value)});
+                if (result.inline_header_count < result.inline_headers.size())
+                    result.inline_headers[result.inline_header_count++] =
+                        {std::move(name), std::move(value)};
+                else
+                    result.headers.push_back(
+                        {std::move(name), std::move(value)});
             });
         auto trailers = output.take_trailers();
         result.trailers.reserve(trailers.size());
@@ -643,6 +664,13 @@ namespace detail {
             result.trailers.push_back(
                 {std::move(name), std::move(value)});
         }
+    }
+
+    auto take_h2_response(response& output, bool borrow_body = false)
+        -> v2::server_response
+    {
+        v2::server_response result;
+        fill_h2_response(output, result, borrow_body);
         return result;
     }
 
@@ -815,16 +843,119 @@ struct server::recv_service_state
     defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
     defined(IORING_RECV_MULTISHOT) &&            \
     defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
+    struct alignas(64) worker_load
+    {
+        std::atomic<std::uint64_t> window_id{0};
+        std::atomic<std::uint32_t> window_reqs{0};
+        // Packed (window_id_lo32 << 32) | incoming_count so remote workers
+        // never overwrite the target's window_id or window_reqs.
+        std::atomic<std::uint64_t> incoming_packed{0};
+    };
+
     struct shard
     {
         io_context* owner{};
         std::weak_ptr<io_uring_recv_service> service;
+        std::unique_ptr<worker_load> load;
     };
 
     void add(io_context& owner)
     {
         if (dynamic_cast<io_uring_context*>(&owner))
-            shards.push_back({&owner, {}});
+            shards.push_back({&owner, {}, std::make_unique<worker_load>()});
+    }
+
+    [[nodiscard]] auto find_index(const io_context& owner) const noexcept
+        -> std::size_t
+    {
+        for (std::size_t i = 0; i < shards.size(); ++i)
+            if (shards[i].owner == &owner)
+                return i;
+        return shards.size();
+    }
+
+    /// Record completed requests for `my_idx` (amortized every 64 requests,
+    /// accelerating to every 16 while actively draining skew) and return the
+    /// least-loaded sibling worker when load skew is detected.
+    [[nodiscard]] auto maybe_pick_migration_target(
+        std::size_t my_idx, std::uint32_t& local_tick,
+        std::size_t& probe_cursor) noexcept -> std::pair<io_context*, std::size_t>
+    {
+        const auto count = shards.size();
+        if (count <= 1U || my_idx >= count || (++local_tick & 63U) != 0U)
+            return {nullptr, my_idx};
+
+        const auto now_win = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count()) >> 4U;
+        const auto win32 = static_cast<std::uint32_t>(now_win);
+
+        auto& me = *shards[my_idx].load;
+        std::uint32_t my_reqs{};
+        if (me.window_id.load(std::memory_order_relaxed) != now_win)
+        {
+            me.window_id.store(now_win, std::memory_order_relaxed);
+            me.window_reqs.store(64U, std::memory_order_relaxed);
+            my_reqs = 64U;
+        }
+        else
+        {
+            my_reqs = me.window_reqs.fetch_add(64U, std::memory_order_relaxed) + 64U;
+        }
+
+        if (my_reqs < 128U)
+            return {nullptr, my_idx};
+
+        // Power-of-K Choices: probe up to 8 siblings and pick the least-loaded
+        // candidate rather than the first one under threshold.
+        const auto probes = std::min<std::size_t>(count - 1U, 8U);
+        std::size_t best_idx = count;
+        std::uint32_t best_eff = std::numeric_limits<std::uint32_t>::max();
+        for (std::size_t p = 0; p < probes; ++p)
+        {
+            probe_cursor = (probe_cursor + 1U) % count;
+            if (probe_cursor == my_idx)
+                probe_cursor = (probe_cursor + 1U) % count;
+            const auto& sib = *shards[probe_cursor].load;
+            const auto sib_win = sib.window_id.load(std::memory_order_relaxed);
+            const auto sib_reqs = (sib_win == now_win || sib_win + 1U == now_win)
+                ? sib.window_reqs.load(std::memory_order_relaxed)
+                : 0U;
+            const auto packed = sib.incoming_packed.load(std::memory_order_relaxed);
+            const auto sib_in = (static_cast<std::uint32_t>(packed >> 32U) == win32)
+                ? static_cast<std::uint32_t>(packed)
+                : 0U;
+            const auto sib_eff = sib_reqs + sib_in * 64U;
+            if (sib_eff < best_eff)
+            {
+                best_eff = sib_eff;
+                best_idx = probe_cursor;
+            }
+        }
+
+        if (best_idx < count && best_eff * 5U < my_reqs * 3U)
+        {
+            auto& sib = *shards[best_idx].load;
+            auto expected = sib.incoming_packed.load(std::memory_order_relaxed);
+            for (int tries = 0; tries < 4; ++tries)
+            {
+                const auto cur_in =
+                    (static_cast<std::uint32_t>(expected >> 32U) == win32)
+                    ? static_cast<std::uint32_t>(expected)
+                    : 0U;
+                const auto desired =
+                    (static_cast<std::uint64_t>(win32) << 32U) |
+                    static_cast<std::uint64_t>(cur_in + 1U);
+                if (sib.incoming_packed.compare_exchange_weak(
+                        expected, desired, std::memory_order_relaxed))
+                    break;
+            }
+            // Drain skewed bursts 4x faster (every 16 reqs) while imbalanced;
+            // balanced workers never enter here and stay on the 64-req cadence.
+            local_tick = 48U;
+            return {shards[best_idx].owner, best_idx};
+        }
+        return {nullptr, my_idx};
     }
 
     [[nodiscard]] auto find(io_context& owner) noexcept
@@ -1471,7 +1602,8 @@ auto server::make_h2_sync_handler(io_context& io, socket& client)
         if (!middlewares_.empty() || request.body_stream)
             return std::nullopt;
 
-        if (h2_sync_adapter_)
+        if (h2_sync_adapter_ && h2_sync_filter_ &&
+            h2_sync_filter_(request.headers))
             if (auto response = h2_sync_adapter_(request, cancellation))
                 return response;
 
@@ -1525,6 +1657,76 @@ auto server::make_h2_sync_handler(io_context& io, socket& client)
     };
 }
 
+auto server::make_h2_sync_handler_into(io_context& io, socket& client)
+    -> v2::sync_server_handler_into
+{
+    auto output = std::make_shared<response>(status::ok,
+        http_version::http_2);
+    return [this, &io, &client, output = std::move(output)](
+               std::span<const v2::header_field> req_headers,
+               std::span<const std::byte> req_body,
+               cancel_token& cancellation,
+               v2::server_response& out_resp) -> bool
+    {
+        if (!middlewares_.empty())
+            return false;
+
+        if (h2_sync_adapter_ && h2_sync_filter_ &&
+            h2_sync_filter_(req_headers))
+            return false;
+
+        std::string_view method = "GET";
+        std::string_view uri = "/";
+        std::array<request_header_view, 32> headers{};
+        std::size_t header_count{};
+        for (const auto& field : req_headers)
+        {
+            if (field.name == ":method")
+                method = field.value;
+            else if (field.name == ":path")
+                uri = field.value;
+            else if (!field.name.starts_with(':'))
+            {
+                if (header_count == headers.size())
+                    return false;
+                headers[header_count++] = {field.name, field.value};
+            }
+        }
+        const auto query = uri.find('?');
+        const auto path = query == std::string_view::npos
+            ? uri
+            : uri.substr(0, query);
+        auto match = router_.match_borrowed(method, path);
+        if (!match || !match->route->sync_handler ||
+            match->route->request_stream)
+            return false;
+
+        output->reset(status::ok, http_version::http_2);
+        if (response_headers_.emit_server)
+            output->set_header("Server", "cnetmod");
+        if (response_headers_.emit_date)
+            output->set_cached_date_header(date_cache_.get());
+        if (match->route->prepared)
+        {
+            output->set_prepared(*match->route->prepared);
+            detail::fill_h2_response(*output, out_resp, true);
+            return true;
+        }
+        const auto body = std::string_view{
+            reinterpret_cast<const char*>(req_body.data()),
+            req_body.size()};
+        request_context context(io, client, method, uri,
+            std::span<const request_header_view>{headers.data(), header_count},
+            body, *output, std::move(match->params), {});
+        if (cancellation.is_cancelled())
+            context.cancel_pending_operations();
+        match->route->sync_handler(context);
+
+        detail::fill_h2_response(*output, out_resp, true);
+        return true;
+    };
+}
+
 auto server::make_h2_buffered_request_filter() -> v2::buffered_request_filter
 {
     const bool sync_routes = std::ranges::any_of(router_.entries_,
@@ -1549,8 +1751,7 @@ auto server::make_h2_buffered_request_filter() -> v2::buffered_request_filter
                 uri = field.value;
         }
         const auto path = uri.substr(0, uri.find('?'));
-        auto match = router_.match_borrowed(method, path);
-        return match && match->route->sync_handler && !match->route->request_stream;
+        return router_.is_sync_non_stream(method, path);
     };
 }
 
@@ -1576,6 +1777,13 @@ auto server::handle_h2(socket& client, io_context& io,
     v2::session session(io, client, make_h2_streaming_handler(io, client), {},
         std::move(reader), std::move(writer),
         make_h2_sync_handler(io, client), buffer_complete, std::move(filter));
+    session.set_sync_handler_into(make_h2_sync_handler_into(io, client));
+    session.set_gather_writer(
+        [&io, &client](std::span<const const_buffer> parts)
+            -> task<std::expected<void, std::error_code>>
+        {
+            co_return co_await async_write_gather_all(io, client, parts);
+        });
     co_await session.run(initial);
 }
 
@@ -1583,16 +1791,18 @@ auto server::handle_h2(socket& client, io_context& io,
 // HTTP/1.1 Cleartext Handler
 // =============================================================================
 
-auto server::handle_h1_clear(socket& client, io_context& io,
+auto server::handle_h1_clear(socket& client, io_context& initial_io,
     std::unique_ptr<std::array<std::byte, 8192>> initial_buffer,
     std::size_t initial_len,
     cancel_token& cancellation)
     -> task<void>
 {
+    io_context* cur_io = &initial_io;
     auto* initial_data = reinterpret_cast<const char*>(initial_buffer->data());
     bool keep_alive = true;
     response resp(status::ok);
     std::string pending_responses;
+    std::string migrated_data;
     request_parser parser;
     std::unique_ptr<std::array<std::byte, 8192>> fallback_buffer;
     bool parse_buffered_request = false;
@@ -1601,8 +1811,9 @@ auto server::handle_h1_clear(socket& client, io_context& io,
     defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
     defined(IORING_RECV_MULTISHOT) &&            \
     defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
+    std::size_t worker_idx = recv_services_->find_index(*cur_io);
     std::unique_ptr<io_uring_multishot_recv> recv_stream;
-    if (auto* service = recv_services_->find(io))
+    if (auto* service = recv_services_->find(*cur_io))
     {
         try
         {
@@ -1643,7 +1854,7 @@ auto server::handle_h1_clear(socket& client, io_context& io,
                 if (auto parsed = parser.consume_buffered(); !parsed)
                 {
                     if (!pending_responses.empty())
-                        (void)co_await async_write_all(io, client,
+                        (void)co_await async_write_all(*cur_io, client,
                             const_buffer{pending_responses.data(),
                                 pending_responses.size()},
                             cancellation);
@@ -1654,7 +1865,7 @@ auto server::handle_h1_clear(socket& client, io_context& io,
                 // valid preceding responses before waiting for more input.
                 if (!parser.ready() && !pending_responses.empty())
                 {
-                    auto pending = co_await async_write_all(io, client,
+                    auto pending = co_await async_write_all(*cur_io, client,
                         const_buffer{pending_responses.data(),
                             pending_responses.size()},
                         cancellation);
@@ -1677,6 +1888,14 @@ auto server::handle_h1_clear(socket& client, io_context& io,
                 initial_data = nullptr;
                 initial_len = 0;
                 initial_buffer.reset();
+            }
+            if (!migrated_data.empty())
+            {
+                auto consumed = parser.consume(
+                    migrated_data.data(), migrated_data.size());
+                migrated_data.clear();
+                if (!consumed)
+                    co_return;
             }
 
             auto receive_more = [&]() -> task<bool>
@@ -1716,7 +1935,7 @@ auto server::handle_h1_clear(socket& client, io_context& io,
                 if (!fallback_buffer)
                     fallback_buffer =
                         std::make_unique<std::array<std::byte, 8192>>();
-                auto rd = co_await async_read(io, client,
+                auto rd = co_await async_read(*cur_io, client,
                     mutable_buffer{fallback_buffer->data(),
                         fallback_buffer->size()},
                     cancellation);
@@ -1749,8 +1968,39 @@ auto server::handle_h1_clear(socket& client, io_context& io,
             };
 
             while (!parser.headers_ready())
+            {
+#if defined(CNETMOD_HAS_IO_URING) &&             \
+    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) &&            \
+    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
+                if (recv_stream)
+                {
+                    auto rd = co_await recv_stream->async_next();
+                    if (rd)
+                    {
+                        if (rd->size() == 0)
+                        {
+                            co_await stop_recv();
+                            co_return;
+                        }
+                        auto data = rd->data();
+                        auto consumed = parser.consume(
+                            static_cast<const char*>(data.data), data.size);
+                        rd->release();
+                        if (!consumed)
+                        {
+                            co_await stop_recv();
+                            co_return;
+                        }
+                        continue;
+                    }
+                    co_await stop_recv();
+                    recv_stream.reset();
+                }
+#endif
                 if (!(co_await receive_more()))
                     co_return;
+            }
 
             // Route matching
             auto uri = parser.uri();
@@ -1800,16 +2050,16 @@ auto server::handle_h1_clear(socket& client, io_context& io,
                 parser.preserve_headers();
                 auto body_stream = std::make_shared<request_body_stream>(
                     options.chunk_capacity, options.max_bytes);
-                request_context rctx(io, client, parser, resp, std::move(rp),
+                request_context rctx(*cur_io, client, parser, resp, std::move(rp),
                     body_stream);
                 rctx.set_stream_writer(
-                    [&io, &client, &pending_responses](std::string_view bytes,
+                    [cur_io, &client, &pending_responses](std::string_view bytes,
                         cancel_token& token)
                         -> task<std::expected<void, std::error_code>>
                     {
                         if (!pending_responses.empty())
                         {
-                            auto pending = co_await async_write_all(io, client,
+                            auto pending = co_await async_write_all(*cur_io, client,
                                 const_buffer{pending_responses.data(),
                                     pending_responses.size()},
                                 token);
@@ -1817,7 +2067,7 @@ auto server::handle_h1_clear(socket& client, io_context& io,
                                 co_return std::unexpected(pending.error());
                             pending_responses.clear();
                         }
-                        co_return co_await async_write_all(io, client,
+                        co_return co_await async_write_all(*cur_io, client,
                             const_buffer{bytes.data(), bytes.size()}, token);
                     });
                 auto pump_body = [&]() -> task<void>
@@ -1872,21 +2122,21 @@ auto server::handle_h1_clear(socket& client, io_context& io,
                 else
                 {
                     request_context rctx(
-                        io, client, parser, resp, std::move(rp));
+                        *cur_io, client, parser, resp, std::move(rp));
                     rctx.enable_connection_upgrade();
                     if (middlewares_.empty() && sync_route)
                         (*sync_route)(rctx);
                     else
                     {
                         rctx.set_stream_writer(
-                            [&io, &client, &pending_responses](
+                            [cur_io, &client, &pending_responses](
                                 std::string_view bytes, cancel_token& token)
                                 -> task<std::expected<void, std::error_code>>
                             {
                                 if (!pending_responses.empty())
                                 {
                                     auto pending = co_await async_write_all(
-                                        io, client,
+                                        *cur_io, client,
                                         const_buffer{pending_responses.data(),
                                             pending_responses.size()},
                                         token);
@@ -1895,7 +2145,7 @@ auto server::handle_h1_clear(socket& client, io_context& io,
                                             pending.error());
                                     pending_responses.clear();
                                 }
-                                co_return co_await async_write_all(io, client,
+                                co_return co_await async_write_all(*cur_io, client,
                                     const_buffer{bytes.data(), bytes.size()},
                                     token);
                             });
@@ -1943,14 +2193,14 @@ auto server::handle_h1_clear(socket& client, io_context& io,
             auto received = parser.take_buffered_data();
 #endif
                 resp.append_serialized_to(pending_responses);
-                auto written = co_await async_write_all(io, client,
+                auto written = co_await async_write_all(*cur_io, client,
                     const_buffer{pending_responses.data(),
                         pending_responses.size()},
                     cancellation);
                 if (!written)
                     co_return;
                 pending_responses.clear();
-                co_await connection_upgrade->handler(io, std::move(client),
+                co_await connection_upgrade->handler(*cur_io, std::move(client),
                     std::move(received),
                     std::move(connection_upgrade->headers));
                 co_return;
@@ -1960,7 +2210,7 @@ auto server::handle_h1_clear(socket& client, io_context& io,
             {
                 if (!pending_responses.empty())
                 {
-                    auto pending = co_await async_write_all(io, client,
+                    auto pending = co_await async_write_all(*cur_io, client,
                         const_buffer{pending_responses.data(),
                             pending_responses.size()},
                         cancellation);
@@ -1969,7 +2219,7 @@ auto server::handle_h1_clear(socket& client, io_context& io,
                     pending_responses.clear();
                 }
                 if (!(co_await send_body_source(
-                        io, client, resp, cancellation)))
+                        *cur_io, client, resp, cancellation)))
                     co_return;
             }
             // Check if chunked encoding is needed
@@ -1988,7 +2238,7 @@ auto server::handle_h1_clear(socket& client, io_context& io,
                 {
                     if (!pending_responses.empty())
                     {
-                        auto pending = co_await async_write_all(io, client,
+                        auto pending = co_await async_write_all(*cur_io, client,
                             const_buffer{pending_responses.data(),
                                 pending_responses.size()},
                             cancellation);
@@ -1997,7 +2247,21 @@ auto server::handle_h1_clear(socket& client, io_context& io,
                         pending_responses.clear();
                     }
                     // Send chunked response
-                    co_await send_chunked_response(io, client, resp, cancellation);
+                    co_await send_chunked_response(*cur_io, client, resp, cancellation);
+                }
+                else if (pending_responses.empty() && !parser.has_buffered_data() &&
+                    resp.body().size() >= 4096U)
+                {
+                    resp.append_serialized_headers_to(pending_responses);
+                    const auto body = resp.body();
+                    const std::array<const_buffer, 2> parts{{
+                        const_buffer{pending_responses.data(), pending_responses.size()},
+                        const_buffer{body.data(), body.size()},
+                    }};
+                    auto written = co_await async_write_gather_all(*cur_io, client, parts);
+                    pending_responses.clear();
+                    if (!written)
+                        co_return;
                 }
                 else
                 {
@@ -2033,14 +2297,77 @@ auto server::handle_h1_clear(socket& client, io_context& io,
                 // pending SEND. Avoid registering the connection-level token
                 // for every ordinary response; request-scoped and streaming
                 // writes retain their explicit cancellation path.
-                auto written = co_await async_write(io, client,
-                    const_buffer{pending_responses.data(),
-                        pending_responses.size()});
+                std::expected<std::size_t, std::error_code> written;
+#if defined(CNETMOD_HAS_IO_URING) &&             \
+    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) &&            \
+    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
+                if (recv_stream)
+                {
+                    struct uring_send_awaitable
+                    {
+                        io_uring_context& uring;
+                        int fd;
+                        const void* data;
+                        std::size_t size;
+                        uring_overlapped ov{};
+                        std::error_code immediate_err{};
+                        bool ready{false};
+
+                        auto await_ready() noexcept -> bool
+                        {
+                            auto* sqe = uring.prepare_sqe();
+                            if (!sqe)
+                            {
+                                immediate_err = std::make_error_code(
+                                    std::errc::no_buffer_space);
+                                ready = true;
+                                return true;
+                            }
+                            ::io_uring_prep_send(sqe, fd, data, size,
+                                MSG_NOSIGNAL);
+                            ::io_uring_sqe_set_data(sqe, &ov);
+                            if (auto r = uring.flush(); !r)
+                            {
+                                immediate_err = r.error();
+                                ready = true;
+                                return true;
+                            }
+                            return false;
+                        }
+                        void await_suspend(std::coroutine_handle<> h) noexcept
+                        {
+                            ov.coroutine = h;
+                        }
+                        auto await_resume() const noexcept
+                            -> std::expected<std::size_t, std::error_code>
+                        {
+                            if (ready)
+                                return std::unexpected(immediate_err);
+                            if (ov.result < 0)
+                                return std::unexpected(std::error_code(
+                                    -ov.result, std::generic_category()));
+                            return static_cast<std::size_t>(ov.result);
+                        }
+                    };
+                    written = co_await uring_send_awaitable{
+                        static_cast<io_uring_context&>(*cur_io),
+                        static_cast<int>(client.native_handle()),
+                        pending_responses.data(),
+                        pending_responses.size()};
+                }
+                else
+#endif
+                {
+                    written = co_await async_write(*cur_io, client,
+                        const_buffer{pending_responses.data(),
+                            pending_responses.size()});
+                }
                 if (!written)
                     co_return;
                 if (*written < pending_responses.size())
                 {
-                    auto remainder = co_await async_write_all(io, client,
+                    auto remainder = co_await async_write_all(*cur_io, client,
                         const_buffer{pending_responses.data() + *written,
                             pending_responses.size() - *written},
                         cancellation);
@@ -2049,6 +2376,42 @@ auto server::handle_h1_clear(socket& client, io_context& io,
                 }
                 pending_responses.clear();
             }
+
+#if defined(CNETMOD_HAS_IO_URING) &&             \
+    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) &&            \
+    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
+            if (keep_alive && recv_stream)
+            {
+                thread_local std::uint32_t worker_req_tick = 0;
+                thread_local std::size_t worker_probe_cursor = 0;
+                if (auto [target_io, target_idx] =
+                        recv_services_->maybe_pick_migration_target(
+                            worker_idx, worker_req_tick, worker_probe_cursor);
+                    target_io != nullptr)
+                {
+                    co_await stop_recv();
+                    if (recv_stream)
+                        recv_stream->append_buffered_data(migrated_data);
+                    recv_stream.reset();
+                    resp.reset();
+                    co_await post_awaitable{*target_io};
+                    cur_io = target_io;
+                    worker_idx = target_idx;
+                    if (auto* service = recv_services_->find(*cur_io))
+                    {
+                        try
+                        {
+                            recv_stream = service->make_receiver(client);
+                        }
+                        catch (...)
+                        {
+                            recv_stream.reset();
+                        }
+                    }
+                }
+            }
+#endif
         }
 #if defined(CNETMOD_HAS_IO_URING) &&             \
     defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
@@ -2097,6 +2460,7 @@ auto server::handle_h2_tls(socket& client, io_context& io, ssl_stream& ssl,
     v2::session session(io, client, make_h2_streaming_handler(io, client), {},
         std::move(reader), std::move(writer),
         make_h2_sync_handler(io, client), buffer_complete, std::move(filter));
+    session.set_sync_handler_into(make_h2_sync_handler_into(io, client));
     // Static responses are framed by reference and sealed straight from the
     // shared file cache instead of being copied into the frame buffer first.
     session.set_gather_writer(

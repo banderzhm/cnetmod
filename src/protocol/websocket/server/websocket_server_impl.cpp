@@ -217,6 +217,40 @@ auto accept_upgrade(http::request_context& request,
     return {};
 }
 
+auto accept_message_upgrade(http::request_context& request,
+    message_handler_fn handler, std::string_view subprotocol)
+    -> std::expected<void, std::error_code>
+{
+    if (!handler)
+        return std::unexpected(
+            std::make_error_code(std::errc::invalid_argument));
+    auto accept_key = validate_upgrade_request(request);
+    if (!accept_key)
+        return std::unexpected(accept_key.error());
+
+    auto& response = request.resp();
+    response.set_status(http::status::switching_protocols);
+    response.set_header("Upgrade", "websocket");
+    response.set_header("Connection", "Upgrade");
+    response.set_header("Sec-WebSocket-Accept", *accept_key);
+    if (!subprotocol.empty())
+        response.set_header("Sec-WebSocket-Protocol", subprotocol);
+
+    request.upgrade_connection(
+        [handler = std::move(handler)](
+            io_context& io, socket transport, std::string received) mutable
+            -> task<void>
+        {
+            connection conn(io);
+            conn.attach(std::move(transport), true,
+                std::as_bytes(std::span{received}));
+            (void)co_await conn.async_process_messages(std::move(handler));
+            if (conn.is_open())
+                (void)co_await conn.async_close();
+        });
+    return {};
+}
+
 server::server(io_context& ctx)
     : ctx_(ctx) {}
 

@@ -320,6 +320,44 @@ auto my_middleware() -> http::middleware_fn {
 srv.use(my_middleware());
 ```
 
+## Typed Extractors (C++23)
+
+Import `cnetmod.protocol.http.extractors` to write zero-boilerplate, compile-time checked handlers with automatic path/query/header parsing, dependency injection (`state<T>`), and exception-isolated background tasks (`background`):
+
+```cpp
+import std;
+import cnetmod.coro;
+import cnetmod.protocol.http;
+import cnetmod.protocol.http.extractors;
+
+namespace cn = cnetmod;
+using namespace cnetmod::http;
+
+router base;
+typed_router app{base};
+app.provide(post_repo);
+app.provide(redis_board);
+
+app.post("/posts/:id/like", [](
+    path<std::int64_t>     id,
+    state<post_repository> posts,
+    state<redis_board>     board,
+    background             bg
+) -> cn::task<json_response> {
+    co_await posts->increment_like(*id);
+    auto score = co_await board->zincrby("leaderboard", 1, *id);
+
+    bg.dispatch([posts, post_id = *id]() -> cn::task<void> {
+        co_await posts->publish_like_event(post_id);
+    });
+
+    co_return json_response::accepted(
+        std::format(R"({{"post_id":{},"likes":{}}})", *id, score));
+});
+```
+
+Custom domain extractors (e.g. authenticated users or tenant contexts) can specialize `cnetmod::http::from_request<T>`.
+
 ## Error Handling
 
 ```cpp

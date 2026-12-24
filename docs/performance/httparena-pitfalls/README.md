@@ -14,6 +14,7 @@
 | [HTTP/2、TLS 与压缩](http2-tls-compression.md) | HPACK、响应批处理、TLS 阈值、静态正文和 JSON 压缩 | 固定响应变快不代表动态响应会变快；压缩项目必须同时计算编码体积 |
 | [HTTP/3 与 QUIC](http3-quic.md) | QPACK、请求对象复用、STREAM 布局、worker 亲和性和静态文件 | QUIC 热路径对对象布局、调度和所有权变化非常敏感，局部少一次复制不一定减少整包成本 |
 | [Async 延迟路由](async-timers.md) | io_uring timeout、CQE 收割、提交批量和 worker 扩展 | 单 worker 已接近理论上限；盲目扩大批量或减少事件循环都会回退 |
+| [io_uring 提交架构](io-uring.md) | SQPOLL、ATTACH_WQ、IOPOLL 和接收 buffer ring | 已定位取消生命周期错误；带重连错误的旧结果不能判断 SQPOLL 优劣 |
 | [压测与判断方法](measurement.md) | 4/8/16 worker、配对顺序、温度、CPU/请求和跨项目门禁 | 单轮最好值和微基准不能决定保留；必须看配对中位数及关联场景 |
 
 榜首实现的源码结构和逐项对照结果见

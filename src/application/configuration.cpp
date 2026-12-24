@@ -2,6 +2,7 @@ module cnetmod.application.configuration;
 
 import std;
 import cnetmod.core.log;
+import cnetmod.io.io_context;
 import cnetmod.application.recovery_policy;
 #if defined(CNETMOD_HAS_YAML_CONFIGURATION)
 import cnetmod.application.yaml_configuration;
@@ -342,12 +343,35 @@ namespace {
     {
         constexpr std::string_view path = "application";
         require_known(item, path,
-            {"name", "install_signal_handlers", "io_threads", "cpu_threads"});
+            {"name", "install_signal_handlers", "io_threads", "cpu_threads",
+                "io_profile", "sqpoll", "sqpoll_idle_ms", "io_queue_depth"});
         assign(item, path, "name", result.name);
         assign(item, path, "install_signal_handlers",
             result.install_signal_handlers);
         assign(item, path, "io_threads", result.execution.io_threads);
         assign(item, path, "cpu_threads", result.execution.cpu_threads);
+        if (const auto* profile = cnetmod::json::find(item, "io_profile"))
+        {
+            constexpr std::string_view profile_path = "application.io_profile";
+            const auto value = string_value(*profile, profile_path);
+            if (cnetmod::json::find(item, "sqpoll"))
+                fail("application.sqpoll", "cannot be combined with io_profile");
+            if (value == "short_connections")
+                result.execution.io.sqpoll = false;
+            else if (value == "long_connections")
+                result.execution.io.sqpoll = true;
+            else if (value == "high_throughput")
+                result.execution.io = io_context_options::high_throughput();
+            else if (value == "low_latency")
+                result.execution.io = io_context_options::low_latency();
+            else
+                fail(std::string{profile_path},
+                    "expected short_connections, long_connections, high_throughput, or low_latency");
+        }
+        else
+            assign(item, path, "sqpoll", result.execution.io.sqpoll);
+        assign(item, path, "sqpoll_idle_ms", result.execution.io.sqpoll_idle_ms);
+        assign(item, path, "io_queue_depth", result.execution.io.queue_depth);
     }
 
     void apply_logging(application_configuration& result,
@@ -810,6 +834,10 @@ namespace {
             fail("application.cpu_threads", "expected a value in [1, 1024]");
         if (value.execution.io_threads == 0U || value.execution.io_threads > 1024U)
             fail("application.io_threads", "expected a value in [1, 1024]");
+        if (value.execution.io.queue_depth < 2 || value.execution.io.queue_depth > 32768)
+            fail("application.io_queue_depth", "expected a value in [2, 32768]");
+        if (value.execution.io.sqpoll_idle_ms == 0 || value.execution.io.sqpoll_idle_ms > 60000)
+            fail("application.sqpoll_idle_ms", "expected a value in [1, 60000]");
         if (value.http.address.empty())
             fail("http.address", "must not be empty");
         if (value.http.port == 0U)

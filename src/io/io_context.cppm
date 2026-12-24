@@ -155,6 +155,44 @@ export struct post_awaitable
     void await_resume() noexcept;
 };
 
+export struct io_context_options
+{
+    unsigned queue_depth = 256;
+    bool sqpoll = false;
+    unsigned sqpoll_idle_ms = 20;
+    /// Optional SQE submit batch threshold (0 = use env/default).
+    unsigned submit_batch_size = 0;
+    /// Optional CQE completions reaped per tick (0 = use env/default).
+    unsigned cqe_tick_limit = 0;
+
+    [[nodiscard]] static constexpr auto high_throughput() noexcept -> io_context_options
+    {
+        return io_context_options{
+            .queue_depth = 4096U,
+            .sqpoll = false,
+            .sqpoll_idle_ms = 20U,
+            .submit_batch_size = 64U,
+            .cqe_tick_limit = 1024U,
+        };
+    }
+
+    [[nodiscard]] static constexpr auto low_latency() noexcept -> io_context_options
+    {
+        return io_context_options{
+            .queue_depth = 1024U,
+            .sqpoll = false,
+            .sqpoll_idle_ms = 20U,
+            .submit_batch_size = 16U,
+            .cqe_tick_limit = 256U,
+        };
+    }
+
+    auto operator==(const io_context_options&) const -> bool = default;
+};
+
+export [[nodiscard]] auto make_io_context(io_context_options options)
+    -> std::unique_ptr<io_context>;
+
 /// Create platform default io_context
 export [[nodiscard]] auto make_io_context() -> std::unique_ptr<io_context>;
 

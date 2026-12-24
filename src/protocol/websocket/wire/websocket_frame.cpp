@@ -77,10 +77,15 @@ void append_frame_into(std::vector<std::byte>& frames, opcode op,
 {
     if (!mask && payload.size() <= 125)
     {
-        frames.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(op) |
-            (fin ? BHB0_FIN : 0)));
-        frames.push_back(static_cast<std::byte>(payload.size()));
-        frames.insert(frames.end(), payload.begin(), payload.end());
+        const auto start = frames.size();
+        const auto n = payload.size();
+        frames.resize(start + 2U + n);
+        auto* dst = frames.data() + start;
+        dst[0] = static_cast<std::byte>(static_cast<std::uint8_t>(op) |
+            (fin ? BHB0_FIN : 0));
+        dst[1] = static_cast<std::byte>(n);
+        if (n > 0U)
+            std::memcpy(dst + 2U, payload.data(), n);
         return;
     }
     std::size_t header_size = 2;

@@ -10,7 +10,9 @@ from h3_webtransport_aioquic_probe import WebTransportProbeProtocol
 
 class WebTransportProbeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        connection = QuicConnection(configuration=QuicConfiguration(is_client=True))
+        connection = QuicConnection(
+            configuration=QuicConfiguration(
+                is_client=True, max_datagram_frame_size=65536))
         self.protocol = WebTransportProbeProtocol(connection)
         self.stream = self.protocol.open_child_stream(4)
 

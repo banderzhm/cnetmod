@@ -152,11 +152,33 @@ auto main() -> int
     report("request_parser complete", complete);
     report("request_parser fragmented-31", fragmented);
     report("request_parser reused + indexed lookup", reused);
+    const auto long_header = make_request(1, 8192);
+    bool long_header_valid = true;
+    for (const std::size_t fragment_size : {1U, 31U, 4096U})
+    {
+        const auto fragmented_header = measure(2048, [&](std::size_t)
+            {
+                cnetmod::http::request_parser parser;
+                for (std::size_t offset = 0; offset < long_header.size();
+                     offset += fragment_size)
+                {
+                    const auto count = std::min(fragment_size, long_header.size() - offset);
+                    if (!parser.consume(long_header.data() + offset, count))
+                        return std::size_t{};
+                }
+                return parser.ready() && parser.get_header("X-Benchmark-0").size() == 8192
+                    ? long_header.size() : 0U;
+            });
+        report(std::format("request_parser long-header fragmented-{}", fragment_size),
+            fragmented_header);
+        long_header_valid = long_header_valid &&
+            fragmented_header.checksum == long_header.size() * 2048;
+    }
     logger::info{"isolated CRLF speedup: {:.2f}x",
         scalar.nanoseconds_per_operation / vectorized.nanoseconds_per_operation};
     logger::shutdown();
     return complete.checksum != 0 && fragmented.checksum != 0 &&
-            reused.checksum != 0
+            reused.checksum != 0 && long_header_valid
         ? 0
         : 1;
 }

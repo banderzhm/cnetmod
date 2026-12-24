@@ -379,6 +379,25 @@ TEST(request_child_cancellation_handles_completion_and_late_registration)
     ASSERT_TRUE(factory_lifetime.expired());
 }
 
+TEST(io_backend_options_are_validated_and_require_restart)
+{
+    application::application_configuration active;
+    auto candidate = active;
+    candidate.execution.io.queue_depth = 1;
+    ASSERT_FALSE(application::validate_configuration(candidate).has_value());
+    candidate.execution.io.queue_depth = 1024;
+    candidate.execution.io.sqpoll_idle_ms = 0;
+    ASSERT_FALSE(application::validate_configuration(candidate).has_value());
+    candidate.execution.io.sqpoll_idle_ms = 1;
+    candidate.execution.io.sqpoll = true;
+    ASSERT_TRUE(application::validate_configuration(candidate).has_value());
+    const auto change = application::reload_safe_configuration(active, candidate);
+    ASSERT_TRUE(change.has_value());
+    ASSERT_TRUE(change->restart_required);
+    ASSERT_FALSE(active.execution.io.sqpoll);
+    ASSERT_EQ(active.execution.io.queue_depth, 256U);
+}
+
 TEST(metric_aggregation_limits_are_validated_and_require_restart)
 {
     application::application_configuration active;
@@ -2662,6 +2681,9 @@ TEST(application_yaml_configuration_uses_the_json_validation_pipeline)
         std::ofstream output{path};
         output << R"(application:
   name: yaml-name
+  io_profile: short_connections
+  sqpoll_idle_ms: 5
+  io_queue_depth: 1024
 http:
   address: 127.0.0.1
   port: 18083
@@ -2699,10 +2721,55 @@ services:
     std::filesystem::remove(path);
     ASSERT_TRUE(host.has_value());
     ASSERT_EQ(host->configuration().name, "builder-name");
+    ASSERT_FALSE(host->configuration().execution.io.sqpoll);
+    ASSERT_EQ(host->configuration().execution.io.sqpoll_idle_ms, 5U);
+    ASSERT_EQ(host->configuration().execution.io.queue_depth, 1024U);
     ASSERT_EQ(host->configuration().http.port, std::uint16_t{18083});
     ASSERT_EQ(host->configuration().services.at("primary").instance, "cache");
     ASSERT_EQ(host->configuration().services.at("primary").properties.at("password").get<std::string>(),
         "yaml-secret");
+}
+
+TEST(application_yaml_io_profile_selects_backend_and_validates_conflicts)
+{
+    const auto path = std::filesystem::temp_directory_path() /
+        "cnetmod-application-io-profile-test.yaml";
+    const auto load = [&](std::string_view application_fields)
+    {
+        {
+            std::ofstream output{path};
+            output << "application:\n" << application_fields;
+        }
+        auto result = application::load_configuration(path);
+        std::filesystem::remove(path);
+        return result;
+    };
+
+    auto short_connections = load("  io_profile: short_connections\n");
+    const auto long_connections =
+        load("  io_profile: long_connections\n  sqpoll_idle_ms: 5\n");
+    ASSERT_TRUE(short_connections.has_value());
+    ASSERT_TRUE(long_connections.has_value());
+    if (!short_connections || !long_connections)
+        return;
+    ASSERT_FALSE(short_connections->execution.io.sqpoll);
+    ASSERT_TRUE(long_connections->execution.io.sqpoll);
+    ASSERT_EQ(long_connections->execution.io.sqpoll_idle_ms, 5U);
+    const auto reload = application::reload_safe_configuration(
+        *short_connections, *long_connections);
+    ASSERT_TRUE(reload.has_value());
+    ASSERT_TRUE(reload->restart_required);
+    ASSERT_FALSE(short_connections->execution.io.sqpoll);
+
+    const auto legacy = load("  sqpoll: true\n");
+    ASSERT_TRUE(legacy.has_value());
+    ASSERT_TRUE(legacy->execution.io.sqpoll);
+    const auto invalid = load("  io_profile: unknown\n");
+    ASSERT_FALSE(invalid.has_value());
+    ASSERT_EQ(invalid.error().path, "application.io_profile");
+    const auto conflict = load("  io_profile: short_connections\n  sqpoll: true\n");
+    ASSERT_FALSE(conflict.has_value());
+    ASSERT_EQ(conflict.error().path, "application.sqpoll");
 }
 #endif
 

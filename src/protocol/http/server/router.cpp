@@ -47,6 +47,102 @@ namespace detail {
         return out;
     }
 
+    struct stack_path_parts
+    {
+        std::array<std::string_view, 16> inline_storage{};
+        std::size_t inline_count{0};
+        std::vector<std::string_view> overflow;
+
+        void push(std::string_view sv)
+        {
+            if (overflow.empty() && inline_count < inline_storage.size())
+            {
+                inline_storage[inline_count++] = sv;
+                return;
+            }
+            if (overflow.empty())
+            {
+                overflow.reserve(inline_count + 4U);
+                overflow.insert(overflow.end(), inline_storage.begin(),
+                    inline_storage.begin() + static_cast<std::ptrdiff_t>(inline_count));
+            }
+            overflow.push_back(sv);
+        }
+
+        [[nodiscard]] auto view() const noexcept -> std::span<const std::string_view>
+        {
+            if (!overflow.empty())
+                return overflow;
+            return {inline_storage.data(), inline_count};
+        }
+    };
+
+    auto split_path_fast(std::string_view path) -> stack_path_parts
+    {
+        stack_path_parts out;
+        if (path.starts_with('/'))
+            path.remove_prefix(1);
+        while (!path.empty())
+        {
+            const auto slash = path.find('/');
+            if (slash == std::string_view::npos)
+            {
+                out.push(path);
+                break;
+            }
+            if (slash)
+                out.push(path.substr(0, slash));
+            path.remove_prefix(slash + 1);
+        }
+        return out;
+    }
+
+    auto segments_match_only(const std::vector<segment>& s,
+        std::span<const std::string_view> p) noexcept -> bool
+    {
+        std::size_t pi = 0;
+        for (const auto& x : s)
+        {
+            if (x.kind == segment_kind::wildcard)
+                return true;
+            if (pi >= p.size())
+                return false;
+            if (x.kind == segment_kind::exact && p[pi] != x.value)
+                return false;
+            ++pi;
+        }
+        return pi == p.size();
+    }
+
+    void extract_params(const std::vector<segment>& s,
+        std::span<const std::string_view> p, route_params& o)
+    {
+        std::size_t pi = 0;
+        for (const auto& x : s)
+        {
+            if (x.kind == segment_kind::wildcard)
+            {
+                std::string r;
+                std::size_t total = 0;
+                for (std::size_t j = pi; j < p.size(); ++j)
+                    total += p[j].size() + (j > pi ? 1U : 0U);
+                r.reserve(total);
+                for (; pi < p.size(); ++pi)
+                {
+                    if (!r.empty())
+                        r.push_back('/');
+                    r.append(p[pi]);
+                }
+                o.wildcard = std::move(r);
+                o.named[x.value] = o.wildcard;
+                return;
+            }
+            if (x.kind == segment_kind::param)
+                o.set_inline(x.value, p[pi]);
+            ++pi;
+        }
+    }
+
     auto split_path(std::string_view path) -> std::vector<std::string_view>
     {
         std::vector<std::string_view> out;
@@ -131,16 +227,20 @@ namespace detail {
         return out;
     }
 
-    auto canonical_from_parts(const std::vector<std::string_view>& parts)
+    auto canonical_from_parts(std::span<const std::string_view> parts)
         -> std::string
     {
         if (parts.empty())
             return "/";
+        std::size_t total = parts.size();
+        for (auto p : parts)
+            total += p.size();
         std::string out;
+        out.reserve(total);
         for (auto p : parts)
         {
             out.push_back('/');
-            out += p;
+            out.append(p);
         }
         return out;
     }
@@ -190,7 +290,12 @@ auto router::literal_bucket_equal::operator()(literal_bucket_view left,
 auto route_params::get(std::string_view key) const noexcept
     -> std::string_view
 {
-    auto it = named.find(std::string(key));
+    for (std::uint8_t i = 0; i < inline_count; ++i)
+        if (inline_named[i].key == key)
+            return inline_named[i].value;
+    if (named.empty()) [[likely]]
+        return {};
+    auto it = named.find(key);
     return it == named.end() ? std::string_view{} : std::string_view{it->second};
 }
 
@@ -1093,7 +1198,7 @@ auto router::try_match(const std::vector<detail::segment>& s,
                 return false;
         }
         else
-            o.named[x.value] = std::string(p[pi]);
+            o.set_inline(x.value, p[pi]);
         ++pi;
     }
     return pi == p.size();
@@ -1109,7 +1214,8 @@ auto router::match_borrowed(http_method m, std::string_view p) const
     };
     if (auto x = find_exact(m, p))
         return matched(*x, {});
-    auto parts = detail::split_path(p);
+    const auto split = detail::split_path_fast(p);
+    const auto parts = split.view();
     if (!detail::is_canonical_path(p))
     {
         auto canonical = detail::canonical_from_parts(parts);
@@ -1117,17 +1223,12 @@ auto router::match_borrowed(http_method m, std::string_view p) const
             return matched(*x, {});
     }
     const route_entry* best = nullptr;
-    route_params bp;
     auto consider = [&](std::size_t i)
     {
-        auto& e = entries_[i];
-        route_params x;
-        if (try_match(e.segments, parts, x) &&
-            (!best || detail::better_score(e.score, best->score)))
-        {
+        const auto& e = entries_[i];
+        if ((!best || detail::better_score(e.score, best->score)) &&
+            detail::segments_match_only(e.segments, parts))
             best = &e;
-            bp = std::move(x);
-        }
     };
     auto bucket = [&](std::optional<http_method> x, std::string_view first)
     {
@@ -1143,12 +1244,16 @@ auto router::match_borrowed(http_method m, std::string_view p) const
     }
     for (auto i : generic_indices_)
     {
-        auto& e = entries_[i];
+        const auto& e = entries_[i];
         if (!e.method || *e.method == m)
             consider(i);
     }
     if (best)
+    {
+        route_params bp;
+        detail::extract_params(best->segments, parts, bp);
         return matched(*best, std::move(bp));
+    }
     return {};
 }
 
@@ -1159,12 +1264,63 @@ auto router::match_borrowed(std::string_view m, std::string_view p) const
     return x ? match_borrowed(*x, p) : std::nullopt;
 }
 
+auto router::is_sync_non_stream(std::string_view m, std::string_view p) const noexcept
+    -> bool
+{
+    const auto method = string_to_method(m);
+    if (!method)
+        return false;
+    if (auto x = find_exact(*method, p))
+        return static_cast<bool>(x->sync_handler) && !x->request_stream;
+    const auto split = detail::split_path_fast(p);
+    const auto parts = split.view();
+    if (!detail::is_canonical_path(p))
+    {
+        auto canonical = detail::canonical_from_parts(parts);
+        if (auto x = find_exact(*method, canonical))
+            return static_cast<bool>(x->sync_handler) && !x->request_stream;
+    }
+    const route_entry* best = nullptr;
+    auto consider = [&](std::size_t i)
+    {
+        const auto& e = entries_[i];
+        if ((!best || detail::better_score(e.score, best->score)) &&
+            detail::segments_match_only(e.segments, parts))
+            best = &e;
+    };
+    auto bucket = [&](std::optional<http_method> x, std::string_view first)
+    {
+        auto it = first_literal_index_.find(literal_bucket_view{x, first});
+        if (it != first_literal_index_.end())
+            for (auto i : it->second)
+                consider(i);
+    };
+    if (!parts.empty())
+    {
+        bucket(*method, parts.front());
+        bucket({}, parts.front());
+    }
+    for (auto i : generic_indices_)
+    {
+        const auto& e = entries_[i];
+        if (!e.method || *e.method == *method)
+            consider(i);
+    }
+    return best != nullptr && static_cast<bool>(best->sync_handler) &&
+        !best->request_stream;
+}
+
 auto router::match(http_method m, std::string_view p) const
     -> std::optional<match_result>
 {
     auto matched = match_borrowed(m, p);
     if (!matched)
         return {};
+    for (std::uint8_t i = 0; i < matched->params.inline_count; ++i)
+        matched->params.named.emplace(
+            std::string(matched->params.inline_named[i].key),
+            std::string(matched->params.inline_named[i].value));
+    matched->params.inline_count = 0;
     const auto& route = *matched->route;
     return match_result{route.handler, route.sync_handler,
         std::move(matched->params), route.request_stream};

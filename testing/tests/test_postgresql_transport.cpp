@@ -191,12 +191,13 @@ TEST(postgresql_parameterized_queries_reuse_named_statements)
             }
             continue;
         }
-        // First: parsed under a name. Second: bound only. Third: still bound
-        // (the server reports it missing). Fourth: parsed again, new name.
+        // First: parsed + described under a name. Second: bound only (RowDescription
+        // cached, so Describe is skipped -> BES). Third: still bound (the server
+        // reports it missing). Fourth: parsed + described again, new name.
         ASSERT_EQ(flights[0].types, std::string{"PBDES"});
         ASSERT_FALSE(flights[0].parsed_name.empty());
-        ASSERT_EQ(flights[1].types, std::string{"BDES"});
-        ASSERT_EQ(flights[2].types, std::string{"BDES"});
+        ASSERT_EQ(flights[1].types, std::string{"BES"});
+        ASSERT_EQ(flights[2].types, std::string{"BES"});
         ASSERT_EQ(flights[3].types, std::string{"PBDES"});
         ASSERT_FALSE(flights[3].parsed_name.empty());
         ASSERT_TRUE(flights[3].parsed_name != flights[0].parsed_name);

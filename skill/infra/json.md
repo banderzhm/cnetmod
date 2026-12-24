@@ -83,6 +83,14 @@ string escapes, integers as written, doubles formatted by the backend, and
 types with a custom `document_traits::encode` still go through a `document`.
 Do not hand-write JSON strings for speed; this path is the fast one.
 
+When optimizing string encoding, keep all reads and writes within the input
+and reserved output. A speculative copy must not advance the writer until the
+whole string passes validation. Check escaped bytes, invalid UTF-8 and page
+boundaries as well as ordinary ASCII. For an independent scalar-string oracle,
+use `write_document(document, true)`: the document backend adds no whitespace
+to a scalar string. Compact document output shares the direct writer and is
+not an independent oracle. Tests must continue to use the framework facade.
+
 For a reusable response or connection buffer, use `write_to(output, value)`.
 It clears the logical contents but retains and reuses `output`'s capacity, and
 returns `expected<void, error_code>`. HTTP handlers can combine it with

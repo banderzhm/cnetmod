@@ -93,6 +93,10 @@ public:
         invalidate_prepared_h1();
         restore_generation_buffer();
         shared_body_.reset();
+        borrowed_body_ = {};
+        borrowed_lease_.reset();
+        borrowed_preencoded_h2_headers_ = nullptr;
+        borrowed_h1_headers_ = {};
         body_source_.reset();
         body_.clear();
         auto generated = std::invoke(generator, body_);
@@ -125,6 +129,10 @@ public:
             return transformed;
         }
         shared_body_.reset();
+        borrowed_body_ = {};
+        borrowed_lease_.reset();
+        borrowed_preencoded_h2_headers_ = nullptr;
+        borrowed_h1_headers_ = {};
         body_source_.reset();
         body_.swap(transformed_body_);
         body_is_transformed_ = true;
@@ -141,6 +149,26 @@ public:
     /// the same body and is installed separately.
     auto set_shared_body_preserve_headers(
         std::shared_ptr<const std::string> body) -> response&;
+
+    /// Borrow immutable content pinned by a worker-local RCU lease with zero
+    /// per-request copies and zero cross-core atomic refcount updates.
+    auto set_borrowed_body(std::string_view body, borrowed_lease lease)
+        -> response&;
+
+    /// Borrow immutable content without mutating header slots (paired with
+    /// pre-formatted H1 or pre-encoded H2 headers).
+    auto set_borrowed_body_preserve_headers(
+        std::string_view body, borrowed_lease lease) -> response&;
+
+    /// Attach a non-owning pre-encoded HTTP/1.1 header block (status line and
+    /// headers without the final CRLF) kept alive by the response's lease.
+    auto set_borrowed_h1_headers(std::string_view headers) noexcept
+        -> response&;
+
+    /// Attach a non-owning pre-encoded HTTP/2 HPACK header block kept alive by
+    /// the response's lease.
+    auto set_borrowed_preencoded_h2_headers(
+        const preencoded_header_block* block) noexcept -> response&;
 
     auto set_body_preserve_headers(std::string body) -> response&;
 
@@ -222,6 +250,16 @@ public:
     }
 
     [[nodiscard]] auto header_count() const noexcept -> std::size_t;
+    /// Fast path for HTTP/2: returns the Content-Type value view when this
+    /// response carries only Content-Type (and optional auto Content-Length)
+    /// with no Date cache, extra headers, or trailers.
+    [[nodiscard]] auto simple_content_type_only() const noexcept -> std::string_view
+    {
+        if (!has_cached_date_header_ && headers_.empty() && trailers_.empty() &&
+            (active_common_headers_ == 0x2U || active_common_headers_ == 0x3U))
+            return common_headers_[1].value;
+        return {};
+    }
     [[nodiscard]] auto take_trailers() noexcept -> header_map;
     [[nodiscard]] auto take_body() noexcept -> std::string;
     [[nodiscard]] auto shared_body() const noexcept
@@ -242,6 +280,14 @@ public:
         -> const std::shared_ptr<const preencoded_header_block>&;
     [[nodiscard]] auto take_preencoded_h2_headers() noexcept
         -> std::shared_ptr<const preencoded_header_block>;
+
+    [[nodiscard]] auto borrowed_body() const noexcept -> std::string_view;
+    [[nodiscard]] auto has_borrowed_lease() const noexcept -> bool;
+    [[nodiscard]] auto take_borrowed_lease() noexcept -> borrowed_lease;
+    [[nodiscard]] auto borrowed_preencoded_h2_headers() const noexcept
+        -> const preencoded_header_block*;
+    [[nodiscard]] auto take_borrowed_preencoded_h2_headers() noexcept
+        -> const preencoded_header_block*;
 
     [[nodiscard]] auto get_header(std::string_view key) const -> std::string_view;
 
@@ -285,7 +331,7 @@ private:
     [[nodiscard]] auto has_content_length() const noexcept -> bool;
     [[nodiscard]] auto is_streamed() const noexcept -> bool;
 
-    static constexpr std::size_t common_header_count = 10;
+    static constexpr std::size_t common_header_count = 12;
 
     struct common_header_value
     {
@@ -320,6 +366,10 @@ private:
     std::string transformed_body_;
     bool body_is_transformed_{};
     std::shared_ptr<const std::string> shared_body_;
+    std::string_view borrowed_body_;
+    borrowed_lease borrowed_lease_;
+    std::string_view borrowed_h1_headers_;
+    const preencoded_header_block* borrowed_preencoded_h2_headers_{};
     std::shared_ptr<response_body_source> body_source_;
     std::shared_ptr<const preencoded_header_block> preencoded_h2_headers_;
     std::shared_ptr<const std::string> prepared_h1_;

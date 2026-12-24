@@ -6,6 +6,7 @@ export module cnetmod.application.configuration;
 import std;
 import cnetmod.application.recovery_policy;
 import cnetmod.json;
+import cnetmod.io.io_context;
 import cnetmod.application.health_registry;
 import cnetmod.application.managed_service;
 import cnetmod.application.service_lifecycle;
@@ -90,6 +91,7 @@ export struct execution_configuration
     /// connection-affine multi-loop execution.
     unsigned io_threads = 1;
     unsigned cpu_threads = std::max(1U, std::thread::hardware_concurrency());
+    io_context_options io;
 
     auto operator==(const execution_configuration&) const -> bool = default;
 };

@@ -253,7 +253,7 @@ TEST(router_preserves_routes_with_more_than_two_parameters)
     auto m = r.match(http_method::GET,
         "/org/acme/region/east/team/platform/user/42");
     ASSERT_TRUE(m.has_value());
-    ASSERT_EQ(m->params.named.size(), std::size_t{4});
+    ASSERT_EQ(m->params.param_count(), std::size_t{4});
     ASSERT_EQ(m->params.get("tenant"), std::string_view("acme"));
     ASSERT_EQ(m->params.get("region"), std::string_view("east"));
     ASSERT_EQ(m->params.get("team"), std::string_view("platform"));

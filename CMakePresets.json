@@ -1,0 +1,204 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 4,
+    "minor": 0,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base-ninja",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "cacheVariables": {
+        "CNETMOD_DEPENDENCY_MODE": "system",
+        "CNETMOD_USE_CCACHE": "ON",
+        "CNETMOD_UNITY_THIRD_PARTY": "ON",
+        "CNETMOD_USE_REDUCED_BMI": "ON"
+      }
+    },
+    {
+      "name": "windows-ninja-release",
+      "displayName": "Windows VS 2026 (Ninja Release — Lean SDK)",
+      "inherits": "base-ninja",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "windows-ninja-debug",
+      "displayName": "Windows VS 2026 (Ninja Debug — Fast Dev)",
+      "inherits": "base-ninja",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CNETMOD_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "windows-ninja-full",
+      "displayName": "Windows VS 2026 (Ninja Release — Full Protocols & Tests)",
+      "inherits": "windows-ninja-release",
+      "cacheVariables": {
+        "CNETMOD_ENABLE_ALL_PROTOCOLS": "ON",
+        "CNETMOD_BUILD_TESTS": "ON",
+        "CNETMOD_BUILD_EXAMPLES": "ON",
+        "CNETMOD_BUILD_BENCH": "ON"
+      }
+    },
+    {
+      "name": "linux-clang-release",
+      "displayName": "Linux Clang + libc++ + mold (Ninja Release — Lean SDK)",
+      "inherits": "base-ninja",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++"
+      }
+    },
+    {
+      "name": "linux-clang-dev",
+      "displayName": "Linux Clang Fast Dev (Debug — HTTP/PG/Redis + Tests)",
+      "inherits": "linux-clang-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CNETMOD_ENABLE_ALL_PROTOCOLS": "OFF",
+        "CNETMOD_ENABLE_HTTP": "ON",
+        "CNETMOD_ENABLE_WEBSOCKET": "ON",
+        "CNETMOD_ENABLE_POSTGRESQL": "ON",
+        "CNETMOD_ENABLE_REDIS": "ON",
+        "CNETMOD_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "linux-clang-full",
+      "displayName": "Linux Clang Full Validation (Release — All Protocols & Tests)",
+      "inherits": "linux-clang-release",
+      "cacheVariables": {
+        "CNETMOD_ENABLE_ALL_PROTOCOLS": "ON",
+        "CNETMOD_BUILD_TESTS": "ON",
+        "CNETMOD_BUILD_EXAMPLES": "ON",
+        "CNETMOD_BUILD_BENCH": "ON"
+      }
+    },
+    {
+      "name": "macos-clang-release",
+      "displayName": "macOS Homebrew LLVM Clang (Ninja Release — Lean SDK)",
+      "inherits": "base-ninja",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++"
+      }
+    },
+    {
+      "name": "macos-clang-dev",
+      "displayName": "macOS Homebrew LLVM Clang Fast Dev (Debug — HTTP + Tests)",
+      "inherits": "macos-clang-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CNETMOD_ENABLE_ALL_PROTOCOLS": "OFF",
+        "CNETMOD_ENABLE_HTTP": "ON",
+        "CNETMOD_ENABLE_WEBSOCKET": "ON",
+        "CNETMOD_BUILD_TESTS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-ninja-release",
+      "configurePreset": "windows-ninja-release",
+      "targets": ["cnetmod_core"]
+    },
+    {
+      "name": "windows-ninja-debug",
+      "configurePreset": "windows-ninja-debug",
+      "targets": ["cnetmod_core"]
+    },
+    {
+      "name": "windows-ninja-full",
+      "configurePreset": "windows-ninja-full",
+      "targets": ["cnetmod_build_all"]
+    },
+    {
+      "name": "linux-clang-release",
+      "configurePreset": "linux-clang-release",
+      "targets": ["cnetmod_core"]
+    },
+    {
+      "name": "linux-clang-dev",
+      "configurePreset": "linux-clang-dev"
+    },
+    {
+      "name": "linux-clang-full",
+      "configurePreset": "linux-clang-full",
+      "targets": ["cnetmod_build_all"]
+    },
+    {
+      "name": "macos-clang-release",
+      "configurePreset": "macos-clang-release",
+      "targets": ["cnetmod_core"]
+    },
+    {
+      "name": "macos-clang-dev",
+      "configurePreset": "macos-clang-dev"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "windows-ninja-debug",
+      "configurePreset": "windows-ninja-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "windows-ninja-full",
+      "configurePreset": "windows-ninja-full",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-clang-dev",
+      "configurePreset": "linux-clang-dev",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-clang-full",
+      "configurePreset": "linux-clang-full",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "macos-clang-dev",
+      "configurePreset": "macos-clang-dev",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

@@ -21,6 +21,16 @@ public:
     [[nodiscard]] auto decode(std::span<const std::byte> block,
         std::vector<header_field>& output)
         -> std::expected<void, std::error_code>;
+    /// Decode or return a direct pointer into the connection-local decoded
+    /// block cache when `block` is a repeated stateless header block.
+    /// When `borrowed != nullptr`, `output` is untouched and `already_validated`
+    /// indicates whether `session::validate_headers` already passed on this block.
+    [[nodiscard]] auto decode_or_borrow(std::span<const std::byte> block,
+        std::vector<header_field>& output,
+        const std::vector<header_field>*& borrowed,
+        bool& already_validated)
+        -> std::expected<void, std::error_code>;
+    void mark_block_validated(std::span<const std::byte> block) noexcept;
     [[nodiscard]] auto encode(std::span<const header_field> fields)
         -> std::expected<std::vector<std::byte>, std::error_code>;
     [[nodiscard]] auto encode(std::span<const header_field> fields,
@@ -29,6 +39,9 @@ public:
 
     void set_dynamic_table_limit(std::size_t bytes);
     [[nodiscard]] auto dynamic_table_limit() const noexcept -> std::size_t;
+    /// Record an entry that was emitted with incremental indexing on a fast
+    /// path so subsequent slow-path encodes stay synchronized with the peer.
+    void record_indexed_field(std::string_view name, std::string_view value);
 
 private:
     template <typename Container>
@@ -55,10 +68,19 @@ private:
         bool exact) const -> std::uint32_t;
     void remember_decoded_block(std::span<const std::byte> block,
         std::span<const header_field> fields);
+    void clear_decoded_cache() noexcept;
+    struct cached_block_entry
+    {
+        std::uint64_t hash{};
+        std::vector<std::byte> block;
+        std::vector<header_field> fields;
+        bool validated{};
+    };
+    static constexpr std::size_t decoded_cache_slots = 64U;
     std::deque<entry> dynamic_table_;
     std::vector<std::byte> huffman_scratch_;
-    std::vector<std::byte> decoded_block_;
-    std::vector<header_field> decoded_fields_;
+    std::array<cached_block_entry, decoded_cache_slots> decoded_cache_{};
+    bool decoded_cache_any_{false};
     std::size_t dynamic_table_bytes_ = 0;
     std::size_t dynamic_table_limit_ = 4096;
 };

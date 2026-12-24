@@ -97,6 +97,24 @@ auto quic_send_frame::owned(std::vector<std::byte> bytes,
     return result;
 }
 
+auto quic_send_frame::inline_stream(std::span<const std::byte> header,
+    std::span<const std::byte> payload, std::uint64_t stream) noexcept
+    -> quic_send_frame
+{
+    if (header.size() > inline_capacity ||
+        payload.size() > inline_capacity - header.size())
+        std::terminate();
+    quic_send_frame result;
+    if (!header.empty())
+        std::memcpy(result.stream_header_.data(), header.data(), header.size());
+    if (!payload.empty())
+        std::memcpy(result.stream_header_.data() + header.size(),
+            payload.data(), payload.size());
+    result.stream_header_size_ = header.size() + payload.size();
+    result.stream_ = stream;
+    return result;
+}
+
 auto quic_send_frame::shared_stream(std::span<const std::byte> header,
     std::shared_ptr<const std::string> body, std::size_t body_offset,
     std::size_t body_size, std::uint64_t stream) -> quic_send_frame
@@ -126,9 +144,20 @@ auto quic_send_frame::shared_stream_with_prefix(
         body_size > std::numeric_limits<std::size_t>::max() - header.size() - prefix.size())
         std::terminate();
     quic_send_frame result;
-    result.owned_bytes_.reserve(header.size() + prefix.size());
-    result.owned_bytes_.insert(result.owned_bytes_.end(), header.begin(), header.end());
-    result.owned_bytes_.insert(result.owned_bytes_.end(), prefix.begin(), prefix.end());
+    if (header.size() + prefix.size() <= inline_capacity)
+    {
+        std::memcpy(result.stream_header_.data(), header.data(), header.size());
+        if (!prefix.empty())
+            std::memcpy(result.stream_header_.data() + header.size(),
+                prefix.data(), prefix.size());
+        result.stream_header_size_ = header.size() + prefix.size();
+    }
+    else
+    {
+        result.owned_bytes_.reserve(header.size() + prefix.size());
+        result.owned_bytes_.insert(result.owned_bytes_.end(), header.begin(), header.end());
+        result.owned_bytes_.insert(result.owned_bytes_.end(), prefix.begin(), prefix.end());
+    }
     result.shared_bytes_ = std::move(body);
     result.shared_offset_ = body_offset;
     result.shared_size_ = body_size;
@@ -144,7 +173,8 @@ auto quic_send_frame::empty() const noexcept -> bool
 auto quic_send_frame::size() const noexcept -> std::size_t
 {
     const auto owned_size = owned_bytes_.size();
-    return shared_bytes_ ? owned_size + stream_header_size_ + shared_size_ : owned_size;
+    return shared_bytes_ ? owned_size + stream_header_size_ + shared_size_
+                         : owned_size + stream_header_size_;
 }
 
 auto quic_send_frame::stream() const noexcept -> std::optional<std::uint64_t>
@@ -192,6 +222,13 @@ auto quic_send_frame::release_owned_bytes() noexcept -> std::vector<std::byte>
 {
     if (shared_bytes_)
         return {};
+    if (stream_header_size_ != 0U)
+    {
+        std::vector<std::byte> copy(stream_header_.begin(),
+            stream_header_.begin() + stream_header_size_);
+        stream_header_size_ = 0U;
+        return copy;
+    }
     return std::move(owned_bytes_);
 }
 
@@ -199,7 +236,11 @@ auto quic_send_frame::append_to(std::vector<std::byte>& output) const -> void
 {
     if (!shared_bytes_)
     {
-        output.insert(output.end(), owned_bytes_.begin(), owned_bytes_.end());
+        if (stream_header_size_ != 0U)
+            output.insert(output.end(), stream_header_.begin(),
+                stream_header_.begin() + stream_header_size_);
+        else
+            output.insert(output.end(), owned_bytes_.begin(), owned_bytes_.end());
         return;
     }
     if (!owned_bytes_.empty())
@@ -232,6 +273,12 @@ auto operator==(const quic_send_frame& lhs,
             lhs.shared_size_ == rhs.shared_size_ &&
             lhs.stream_ == rhs.stream_ &&
             lhs.stream_header_size_ == rhs.stream_header_size_ &&
+            std::equal(lhs.stream_header_.begin(),
+                lhs.stream_header_.begin() + lhs.stream_header_size_,
+                rhs.stream_header_.begin());
+    if (lhs.stream_header_size_ != 0U || rhs.stream_header_size_ != 0U)
+        return lhs.stream_header_size_ == rhs.stream_header_size_ &&
+            lhs.owned_bytes_ == rhs.owned_bytes_ &&
             std::equal(lhs.stream_header_.begin(),
                 lhs.stream_header_.begin() + lhs.stream_header_size_,
                 rhs.stream_header_.begin());
@@ -327,14 +374,26 @@ public:
             const auto prefix_count = std::min(count, prefix_left);
             if (prefix_count == count)
             {
-                std::vector<std::byte> encoded;
-                encoded.reserve(header_size + count);
-                encoded.insert(encoded.end(), header.begin(), header.begin() + header_size);
-                if (count != 0U)
-                    encoded.insert(encoded.end(), prefix.begin() + cursor,
-                        prefix.begin() + cursor + count);
-                // Match the existing owned-prefix fragment's wire strategy.
-                frame = quic_send_frame{std::move(encoded)};
+                if (header_size + count <= quic_send_frame::inline_capacity)
+                {
+                    frame = quic_send_frame::inline_stream(
+                        std::span{header}.first(header_size),
+                        count != 0U
+                            ? std::span<const std::byte>{prefix}.subspan(cursor, count)
+                            : std::span<const std::byte>{},
+                        stream);
+                }
+                else
+                {
+                    std::vector<std::byte> encoded;
+                    encoded.reserve(header_size + count);
+                    encoded.insert(encoded.end(), header.begin(), header.begin() + header_size);
+                    if (count != 0U)
+                        encoded.insert(encoded.end(), prefix.begin() + cursor,
+                            prefix.begin() + cursor + count);
+                    // Match the existing owned-prefix fragment's wire strategy.
+                    frame = quic_send_frame{std::move(encoded)};
+                }
             }
             else if (prefix_count != 0U)
             {

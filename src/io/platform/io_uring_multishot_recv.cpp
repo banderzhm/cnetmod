@@ -38,6 +38,15 @@ namespace {
         void await_resume() const noexcept {}
     };
 
+    // Keep the queued request out of the normal stop coroutine frame.
+    [[gnu::noinline]] auto cancel_receive_under_pressure(
+        io_uring_context& context, uring_overlapped& operation) -> task<void>
+    {
+        uring_cancel_request cancellation{.target = &operation};
+        context.enqueue_cancel(cancellation);
+        co_await recv_suspend{cancellation.operation};
+    }
+
     auto as_error(int result) -> std::error_code
     {
         return std::error_code(-result, std::generic_category());
@@ -196,35 +205,64 @@ auto io_uring_multishot_recv::start() -> std::expected<void, std::error_code>
     return {};
 }
 
-auto io_uring_multishot_recv::async_next()
-    -> task<std::expected<io_uring_received_buffer, std::error_code>>
+auto io_uring_multishot_recv::next_awaitable::await_ready() noexcept -> bool
 {
-    if (!ready_.empty())
+    if (!owner_->ready_.empty())
     {
-        const auto ready = ready_.front();
-        ready_.pop_front();
-        co_return io_uring_received_buffer{this, ready.buffer_id, ready.size};
+        const auto ready = owner_->ready_.front();
+        owner_->ready_.pop_front();
+        immediate_ = io_uring_received_buffer{owner_, ready.buffer_id, ready.size};
+        has_immediate_ = true;
+        return true;
     }
-    if (terminal_result_ < 0)
-        co_return std::unexpected(as_error(terminal_result_));
-    if (!active_)
+    if (owner_->terminal_result_ < 0)
     {
-        if (auto result = start(); !result)
-            co_return std::unexpected(result.error());
+        immediate_ = std::unexpected(as_error(owner_->terminal_result_));
+        has_immediate_ = true;
+        return true;
     }
-    if (next_waiter_)
-        co_return std::unexpected(std::make_error_code(std::errc::operation_in_progress));
+    if (!owner_->active_)
+    {
+        if (auto result = owner_->start(); !result)
+        {
+            immediate_ = std::unexpected(result.error());
+            has_immediate_ = true;
+            return true;
+        }
+    }
+    if (owner_->next_waiter_)
+    {
+        immediate_ = std::unexpected(
+            std::make_error_code(std::errc::operation_in_progress));
+        has_immediate_ = true;
+        return true;
+    }
+    return false;
+}
 
-    uring_overlapped waiter;
-    next_waiter_ = &waiter;
-    co_await recv_suspend{waiter};
+void io_uring_multishot_recv::next_awaitable::await_suspend(
+    std::coroutine_handle<> handle) noexcept
+{
+    waiter_.coroutine = handle;
+    owner_->next_waiter_ = &waiter_;
+}
 
-    if (waiter.result > 0)
-        co_return io_uring_received_buffer{this, waiter.buffer_id,
-            static_cast<std::size_t>(waiter.result)};
-    if (waiter.result == 0)
-        co_return io_uring_received_buffer{};
-    co_return std::unexpected(as_error(waiter.result));
+auto io_uring_multishot_recv::next_awaitable::await_resume() noexcept
+    -> std::expected<io_uring_received_buffer, std::error_code>
+{
+    if (has_immediate_)
+        return std::move(immediate_);
+    if (waiter_.result > 0)
+        return io_uring_received_buffer{owner_, waiter_.buffer_id,
+            static_cast<std::size_t>(waiter_.result)};
+    if (waiter_.result == 0)
+        return io_uring_received_buffer{};
+    return std::unexpected(as_error(waiter_.result));
+}
+
+auto io_uring_multishot_recv::async_next() noexcept -> next_awaitable
+{
+    return next_awaitable{*this};
 }
 
 auto io_uring_multishot_recv::async_stop()
@@ -234,15 +272,19 @@ auto io_uring_multishot_recv::async_stop()
         co_return std::expected<void, std::error_code>{};
 
     stopping_ = true;
-    uring_overlapped cancel;
-    auto* sqe = context_->prepare_sqe();
-    if (!sqe)
-        co_return std::unexpected(std::make_error_code(std::errc::no_buffer_space));
-    ::io_uring_prep_cancel(sqe, &operation_, 0);
-    ::io_uring_sqe_set_data(sqe, &cancel);
-    if (auto result = context_->flush(); !result)
-        co_return std::unexpected(result.error());
-    co_await recv_suspend{cancel};
+    if (auto* sqe = context_->prepare_sqe())
+    {
+        uring_overlapped cancellation;
+        ::io_uring_prep_cancel(sqe, &operation_, 0);
+        ::io_uring_sqe_set_data(sqe, &cancellation);
+        (void)context_->flush();
+        co_await recv_suspend{cancellation};
+    }
+    else
+    {
+        // SQ pressure must not let the caller destroy kernel-referenced state.
+        co_await cancel_receive_under_pressure(*context_, operation_);
+    }
 
     if (active_)
     {

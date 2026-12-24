@@ -23,6 +23,7 @@ namespace {
     constexpr std::uint8_t flag_priority = 0x20;
     constexpr std::uint32_t error_protocol = 0x1;
     constexpr std::uint32_t error_frame_size = 0x6;
+    constexpr std::uint32_t error_refused_stream = 0x7;
     constexpr std::size_t response_batch_bytes = 64U * 1024U;
     // DATA payloads at least this large are framed by reference when the
     // transport supports vectored writes; smaller ones are cheaper to copy.
@@ -157,6 +158,11 @@ void session::set_gather_writer(transport_gather_writer writer)
     gather_writer_ = std::move(writer);
 }
 
+void session::set_sync_handler_into(sync_server_handler_into handler)
+{
+    sync_handler_into_ = std::move(handler);
+}
+
 auto session::take_outbound() -> std::vector<std::byte>
 {
     if (outbound_borrowed_.empty())
@@ -200,7 +206,18 @@ void session::queue_borrowed_frame(frame_header header,
     header.length = static_cast<std::uint32_t>(payload.size());
     const auto encoded = encode_frame_header(header);
     outbound_.insert(outbound_.end(), encoded.begin(), encoded.end());
-    outbound_borrowed_.push_back({outbound_.size(), payload, owner});
+    outbound_borrowed_.push_back({outbound_.size(), payload, owner, {}});
+    outbound_borrowed_bytes_ += payload.size();
+}
+
+void session::queue_borrowed_frame(frame_header header,
+    std::span<const std::byte> payload,
+    cnetmod::http::borrowed_lease lease)
+{
+    header.length = static_cast<std::uint32_t>(payload.size());
+    const auto encoded = encode_frame_header(header);
+    outbound_.insert(outbound_.end(), encoded.begin(), encoded.end());
+    outbound_borrowed_.push_back({outbound_.size(), payload, {}, std::move(lease)});
     outbound_borrowed_bytes_ += payload.size();
 }
 
@@ -234,21 +251,56 @@ auto session::validate_headers(std::span<const header_field> fields) const
         for (const auto ch : field.name)
             if (ch >= 'A' && ch <= 'Z')
                 return std::make_error_code(std::errc::protocol_error);
-        if (field.name.starts_with(':'))
+        if (field.name[0] == ':')
         {
             if (regular_seen)
                 return std::make_error_code(std::errc::protocol_error);
-            method |= field.name == ":method";
-            scheme |= field.name == ":scheme";
-            path |= field.name == ":path";
+            if (field.name.size() >= 2)
+            {
+                switch (field.name[1])
+                {
+                case 'm':
+                    method |= field.name == ":method";
+                    break;
+                case 's':
+                    scheme |= field.name == ":scheme";
+                    break;
+                case 'p':
+                    path |= field.name == ":path";
+                    break;
+                default:
+                    break;
+                }
+            }
         }
         else
         {
             regular_seen = true;
-            if (field.name == "connection" || field.name == "keep-alive" ||
-                field.name == "proxy-connection" ||
-                field.name == "transfer-encoding" || field.name == "upgrade")
-                return std::make_error_code(std::errc::protocol_error);
+            switch (field.name[0])
+            {
+            case 'c':
+                if (field.name == "connection")
+                    return std::make_error_code(std::errc::protocol_error);
+                break;
+            case 'k':
+                if (field.name == "keep-alive")
+                    return std::make_error_code(std::errc::protocol_error);
+                break;
+            case 'p':
+                if (field.name == "proxy-connection")
+                    return std::make_error_code(std::errc::protocol_error);
+                break;
+            case 't':
+                if (field.name == "transfer-encoding")
+                    return std::make_error_code(std::errc::protocol_error);
+                break;
+            case 'u':
+                if (field.name == "upgrade")
+                    return std::make_error_code(std::errc::protocol_error);
+                break;
+            default:
+                break;
+            }
         }
     }
     return method && scheme && path
@@ -256,7 +308,7 @@ auto session::validate_headers(std::span<const header_field> fields) const
         : std::make_error_code(std::errc::protocol_error);
 }
 
-void session::queue_response(std::uint32_t stream_id, server_response response, bool detached)
+void session::queue_response(std::uint32_t stream_id, server_response& response, bool detached)
 {
     if (!detached && !streams_.contains(stream_id))
         return;
@@ -280,22 +332,105 @@ void session::queue_response(std::uint32_t stream_id, server_response response, 
         ? std::span<const std::byte>{response.body}
         : std::as_bytes(std::span{response.body_text});
     std::span<const std::byte> header_block;
-    const auto use_preencoded = response.preencoded_headers != nullptr &&
-        static_cast<int>(response.status) == response.preencoded_headers->status &&
+    const auto* preencoded = response.borrowed_preencoded_headers != nullptr
+        ? response.borrowed_preencoded_headers
+        : response.preencoded_headers.get();
+    const auto use_preencoded = preencoded != nullptr &&
+        static_cast<int>(response.status) == preencoded->status &&
+        response.inline_header_count == 0 &&
         response.headers.empty() && response.static_headers.empty() &&
         response.body_source == nullptr;
+    const std::string_view fast_ct = !response.borrowed_content_type.empty()
+        ? response.borrowed_content_type
+        : (response.inline_header_count == 1U &&
+           response.inline_headers[0].name == "content-type")
+            ? std::string_view{response.inline_headers[0].value}
+            : std::string_view{};
+    std::array<std::byte, 192> fast_header_block{};
     if (use_preencoded)
     {
         // A cached static response reuses its completely encoded header block,
         // skipping the status string, field vector and HPACK encoding.
-        header_block = response.preencoded_headers->block;
+        header_block = preencoded->block;
+    }
+    else if (response.status == 200U &&
+        !fast_ct.empty() && fast_ct.size() < 127U &&
+        response.headers.empty() && response.static_headers.fields().empty() &&
+        response.automatic_content_length)
+    {
+        // Stateless RFC 7541 §6.1 / §6.2.2 fast path for standard 200 OK
+        // responses with a single content-type header (e.g. JSON/HTML/text):
+        // encodes directly onto the stack without touching the dynamic table,
+        // response_headers_, or std::to_string().
+        std::size_t pos = 0;
+        fast_header_block[pos++] = std::byte{0x88}; // :status: 200 (static index 8)
+        if (fast_ct_indexed_valid_ && fast_ct_indexed_value_ == fast_ct)
+        {
+            // Dynamic table index 62 (1 byte!) — matches our single indexed entry.
+            fast_header_block[pos++] = std::byte{0xbe};
+        }
+        else if (!fast_ct_indexed_valid_ &&
+            encoder_.dynamic_table_limit() >= 32U + 12U + fast_ct.size())
+        {
+            // RFC 7541 §6.2.1: Literal Header Field with Incremental Indexing,
+            // 6-bit prefix, static index 31 (content-type) -> 0x40 | 31 = 0x5f.
+            fast_header_block[pos++] = std::byte{0x5f};
+            fast_header_block[pos++] = static_cast<std::byte>(fast_ct.size());
+            std::memcpy(fast_header_block.data() + pos, fast_ct.data(), fast_ct.size());
+            pos += fast_ct.size();
+            encoder_.record_indexed_field("content-type", fast_ct);
+            fast_ct_indexed_value_.assign(fast_ct);
+            fast_ct_indexed_valid_ = true;
+        }
+        else
+        {
+            fast_header_block[pos++] = std::byte{0x0f}; // content-type (static index 31 = 15 + 16)
+            fast_header_block[pos++] = std::byte{0x10};
+            fast_header_block[pos++] = static_cast<std::byte>(fast_ct.size());
+            std::memcpy(fast_header_block.data() + pos, fast_ct.data(), fast_ct.size());
+            pos += fast_ct.size();
+        }
+        if (!body.empty())
+        {
+            char len_buf[24];
+            const auto [end, ec] =
+                std::to_chars(len_buf, len_buf + sizeof(len_buf), body.size());
+            const auto len_digits = static_cast<std::size_t>(end - len_buf);
+            fast_header_block[pos++] = std::byte{0x0f}; // content-length (static index 28 = 15 + 13)
+            fast_header_block[pos++] = std::byte{0x0d};
+            fast_header_block[pos++] = static_cast<std::byte>(len_digits);
+            std::memcpy(fast_header_block.data() + pos, len_buf, len_digits);
+            pos += len_digits;
+        }
+        header_block = std::span<const std::byte>{fast_header_block.data(), pos};
     }
     else
     {
         response_headers_.clear();
-        response_headers_.reserve(response.headers.size() + response.static_headers.fields().size() + 2);
-        response_headers_.push_back({":status", std::to_string(response.status)});
+        response_headers_.reserve(response.inline_header_count + response.headers.size() +
+            response.static_headers.fields().size() + 3);
+        switch (response.status)
+        {
+        case 200:
+            response_headers_.push_back({":status", "200"});
+            break;
+        case 204:
+            response_headers_.push_back({":status", "204"});
+            break;
+        case 400:
+            response_headers_.push_back({":status", "400"});
+            break;
+        case 404:
+            response_headers_.push_back({":status", "404"});
+            break;
+        default:
+            response_headers_.push_back({":status", std::to_string(response.status)});
+            break;
+        }
         bool has_length = false;
+        if (!response.borrowed_content_type.empty())
+            response_headers_.push_back(
+                {"content-type", std::string(response.borrowed_content_type)});
         const auto append = [&](auto&& header)
         {
             if (header.name.starts_with(':') || header.name == "connection" ||
@@ -304,6 +439,8 @@ void session::queue_response(std::uint32_t stream_id, server_response response, 
             has_length |= header.name == "content-length";
             response_headers_.push_back(std::forward<decltype(header)>(header));
         };
+        for (std::uint8_t idx = 0; idx < response.inline_header_count; ++idx)
+            append(std::move(response.inline_headers[idx]));
         for (auto& header : response.headers)
             append(std::move(header));
         for (const auto& header : response.static_headers.fields())
@@ -311,6 +448,7 @@ void session::queue_response(std::uint32_t stream_id, server_response response, 
         if (response.automatic_content_length && !body.empty() && !has_length)
             response_headers_.push_back(
                 {"content-length", std::to_string(body.size())});
+        fast_ct_indexed_valid_ = false;
         auto encoded = encoder_.encode(response_headers_, encoded_headers_);
         if (!encoded)
             return;
@@ -328,7 +466,7 @@ void session::queue_response(std::uint32_t stream_id, server_response response, 
         streams_.erase(stream_id);
     else
     {
-        if (!response.borrowed_body_text.empty())
+        if (!response.borrowed_body_text.empty() && !response.body_lease)
         {
             response.body_text.assign(response.borrowed_body_text);
             response.borrowed_body_text = {};
@@ -375,9 +513,11 @@ auto session::queue_response_data(std::uint32_t stream_id, server_response& resp
         const frame_header data_header{.type = frame_type::data,
             .flags = static_cast<std::uint8_t>(offset + size == body.size() && !trailers ? flag_end_stream : 0),
             .stream_id = stream_id};
-        // Shared bodies (the static-file cache) outlive this response, so a
-        // vectored transport can send them by reference without a copy.
-        if (gather_writer_ && response.shared_body && size >= borrowed_frame_threshold)
+        // Shared/leased bodies (the static-file cache) outlive this response,
+        // so a vectored transport can send them by reference without a copy.
+        if (gather_writer_ && response.body_lease && size >= borrowed_frame_threshold)
+            queue_borrowed_frame(data_header, body.subspan(offset, size), response.body_lease.clone());
+        else if (gather_writer_ && response.shared_body && size >= borrowed_frame_threshold)
             queue_borrowed_frame(data_header, body.subspan(offset, size), response.shared_body);
         else
             queue_frame(data_header, body.subspan(offset, size));
@@ -558,7 +698,8 @@ auto session::write_response(std::uint32_t stream_id,
             co_return std::unexpected(
                 std::make_error_code(std::errc::invalid_argument));
         std::vector<header_field> headers;
-        headers.reserve(response.headers.size() + response.static_headers.fields().size() + 2);
+        headers.reserve(response.inline_header_count + response.headers.size() +
+            response.static_headers.fields().size() + 2);
         headers.push_back({":status", std::to_string(response.status)});
         bool has_length = false;
         const auto append = [&](auto&& header)
@@ -569,6 +710,8 @@ auto session::write_response(std::uint32_t stream_id,
             has_length |= header.name == "content-length";
             headers.push_back(std::forward<decltype(header)>(header));
         };
+        for (std::uint8_t idx = 0; idx < response.inline_header_count; ++idx)
+            append(std::move(response.inline_headers[idx]));
         for (auto& header : response.headers)
             append(std::move(header));
         for (const auto& header : response.static_headers.fields())
@@ -577,12 +720,14 @@ auto session::write_response(std::uint32_t stream_id,
         if (response.automatic_content_length && expected_length && !has_length)
             headers.push_back(
                 {"content-length", std::to_string(*expected_length)});
-        auto encoded = encoder_.encode(headers);
-        if (!encoded)
-            co_return std::unexpected(encoded.error());
         {
             co_await writer_mutex_.lock();
             cnetmod::async_lock_guard guard{writer_mutex_, std::adopt_lock};
+            if (!streams_.contains(stream_id))
+                co_return std::expected<void, std::error_code>{};
+            auto encoded = encoder_.encode(headers);
+            if (!encoded)
+                co_return std::unexpected(encoded.error());
             queue_frame({.type = frame_type::headers,
                             .flags = flag_end_headers,
                             .stream_id = stream_id},
@@ -867,9 +1012,66 @@ auto session::dispatch_ready() -> cnetmod::task<void>
                 });
             continue;
         }
+        if (borrowed_streaming_handler_ && pending.detached && sync_handler_into_)
+        {
+            cancel_token cancellation;
+            const auto& hdrs = pending.cached_headers
+                ? *pending.cached_headers
+                : pending.headers;
+            sync_response_.reset_fast();
+            if (sync_handler_into_(hdrs, {}, cancellation, sync_response_))
+            {
+                if (!pending.cached_headers)
+                    release_request_headers(std::move(pending.headers));
+                if (sync_response_.body_source)
+                {
+                    auto [entry, inserted] = streams_.try_emplace(stream_id, stream_id,
+                        static_cast<std::int32_t>(peer_.initial_window_size),
+                        static_cast<std::int32_t>(local_.initial_window_size),
+                        std::vector<header_field>{});
+                    if (inserted)
+                        (void)entry->second.receive_headers({}, true);
+                    if (!start_response_write(stream_id, std::move(sync_response_)))
+                        co_return;
+                    batch_started = std::chrono::steady_clock::now();
+                    batched_responses = 0;
+                    continue;
+                }
+                queue_response(stream_id, sync_response_, true);
+                ++batched_responses;
+                const bool size_limit_reached =
+                    pending_outbound_bytes() >= response_batch_bytes;
+                const bool time_limit_reached =
+                    batched_responses % response_batch_time_check_interval == 0 &&
+                    std::chrono::steady_clock::now() - batch_started >=
+                        response_batch_max_age;
+                if (size_limit_reached || time_limit_reached)
+                {
+                    if (!(co_await flush_batched_outbound()))
+                        co_return;
+                    batch_started = std::chrono::steady_clock::now();
+                    batched_responses = 0;
+                }
+                continue;
+            }
+            if (pending.cached_headers)
+            {
+                pending.headers = acquire_request_headers();
+                pending.headers.assign(
+                    pending.cached_headers->begin(), pending.cached_headers->end());
+                pending.cached_headers = nullptr;
+            }
+        }
         server_response response;
         if (borrowed_streaming_handler_)
         {
+            if (pending.cached_headers)
+            {
+                pending.headers = acquire_request_headers();
+                pending.headers.assign(
+                    pending.cached_headers->begin(), pending.cached_headers->end());
+                pending.cached_headers = nullptr;
+            }
             server_request request{
                 .stream_id = stream_id,
                 .headers = pending.detached
@@ -881,6 +1083,56 @@ auto session::dispatch_ready() -> cnetmod::task<void>
                 : std::nullopt;
             if (immediate)
                 response = std::move(*immediate);
+            else if (pending.detached)
+            {
+                // Only a handler that needs the async path gets persistent
+                // stream state. Keep reading other streams while it waits.
+                // Count children until they unwind, even after RST_STREAM.
+                if (active_header_handlers_ >= local_.max_concurrent_streams)
+                {
+                    std::array<std::byte, 4> error{
+                        std::byte{}, std::byte{}, std::byte{},
+                        static_cast<std::byte>(error_refused_stream)};
+                    queue_frame({.type = frame_type::rst_stream,
+                                    .stream_id = stream_id}, error);
+                    release_request_headers(std::move(request.headers));
+                    continue;
+                }
+                auto entry = streams_.try_emplace(stream_id, stream_id,
+                    static_cast<std::int32_t>(peer_.initial_window_size),
+                    static_cast<std::int32_t>(local_.initial_window_size),
+                    std::vector<header_field>{}).first;
+                (void)entry->second.receive_headers({}, true);
+                if (background_->run(
+                    [this, stream_id, request = std::move(request)](
+                        cnetmod::cancel_token& token) mutable
+                        -> cnetmod::task<std::expected<void, std::error_code>>
+                    {
+                        struct handler_slot
+                        {
+                            std::uint32_t& active;
+                            ~handler_slot() { --active; }
+                        } slot{active_header_handlers_};
+                        if (!streams_.contains(stream_id))
+                            co_return std::expected<void, std::error_code>{};
+                        try
+                        {
+                            auto output = co_await borrowed_streaming_handler_(request, token);
+                            release_request_headers(std::move(request.headers));
+                            co_return co_await write_response(stream_id, std::move(output), token);
+                        }
+                        catch (...)
+                        {
+                            // Wake the session reader so it can settle the group.
+                            socket_->shutdown_both();
+                            throw;
+                        }
+                    }))
+                    ++active_header_handlers_;
+                else
+                    streams_.erase(stream_id);
+                continue;
+            }
             else
                 response = co_await borrowed_streaming_handler_(
                     request, cancellation);
@@ -1122,16 +1374,41 @@ auto session::process_frame(frame_header header,
                     header_block_.end(), fragment.begin(), fragment.end());
                 encoded_headers = header_block_;
             }
-            auto decode_result = decoder_.decode(
-                encoded_headers, reusable_headers);
-            header_block_.clear();
+            const std::vector<header_field>* cached_ptr = nullptr;
+            bool already_validated = false;
+            auto decode_result = decoder_.decode_or_borrow(
+                encoded_headers, reusable_headers, cached_ptr, already_validated);
             if (!decode_result)
+            {
+                header_block_.clear();
                 return std::unexpected(decode_result.error());
+            }
+            if (cached_ptr != nullptr)
+            {
+                if (!already_validated)
+                {
+                    if (auto error = validate_headers(*cached_ptr); error)
+                    {
+                        header_block_.clear();
+                        return std::unexpected(error);
+                    }
+                    decoder_.mark_block_validated(encoded_headers);
+                }
+                header_block_.clear();
+                last_peer_stream_id_ = header.stream_id;
+                ready_requests_.push_back({header.stream_id, {}, true, cached_ptr});
+                return {};
+            }
             if (auto error = validate_headers(reusable_headers); error)
+            {
+                header_block_.clear();
                 return std::unexpected(error);
+            }
+            decoder_.mark_block_validated(encoded_headers);
+            header_block_.clear();
             last_peer_stream_id_ = header.stream_id;
             ready_requests_.push_back({header.stream_id,
-                std::move(reusable_headers), true});
+                std::move(reusable_headers), true, nullptr});
             return {};
         }
         auto [it, inserted] = streams_.try_emplace(
@@ -1286,46 +1563,49 @@ auto session::process_frame(frame_header header,
 
 auto session::run(std::span<const std::byte> initial) -> cnetmod::task<void>
 {
-    if (!initial.empty())
+    std::exception_ptr failure;
+    try
     {
-        if (auto result = receive(initial); !result)
+        bool running = true;
+        if (!initial.empty())
         {
-            (void)co_await flush_outbound();
-            co_await shutdown_streaming();
-            co_return;
-        }
-        co_await dispatch_ready();
-        if (!(co_await flush_batched_outbound()))
-        {
-            co_await shutdown_streaming();
-            co_return;
-        }
-    }
-    // The transport reader fills the returned range before receive() observes
-    // it; do not zero an otherwise opaque receive scratch buffer.
-    std::array<std::byte, 16 * 1024> buffer;
-    while (true)
-    {
-        auto read = co_await reader_({buffer.data(), buffer.size()});
-        if (!read || *read == 0)
-        {
-            if (read)
+            if (receive(initial))
+            {
+                co_await dispatch_ready();
+                running = (co_await flush_batched_outbound()).has_value();
+            }
+            else
+            {
                 (void)co_await flush_outbound();
-            co_await shutdown_streaming();
-            co_return;
+                running = false;
+            }
         }
-        if (auto result = receive(std::span{buffer.data(), *read}); !result)
+        // The transport fills the scratch buffer before receive() uses it.
+        std::array<std::byte, 16 * 1024> buffer;
+        while (running)
         {
-            (void)co_await flush_outbound();
-            co_await shutdown_streaming();
-            co_return;
-        }
-        co_await dispatch_ready();
-        if (!(co_await flush_batched_outbound()))
-        {
-            co_await shutdown_streaming();
-            co_return;
+            auto read = co_await reader_({buffer.data(), buffer.size()});
+            if (!read || *read == 0)
+            {
+                if (read)
+                    (void)co_await flush_outbound();
+                break;
+            }
+            if (!receive(std::span{buffer.data(), *read}))
+            {
+                (void)co_await flush_outbound();
+                break;
+            }
+            co_await dispatch_ready();
+            running = (co_await flush_batched_outbound()).has_value();
         }
     }
+    catch (...)
+    {
+        failure = std::current_exception();
+    }
+    co_await shutdown_streaming();
+    if (failure)
+        std::rethrow_exception(failure);
 }
 } // namespace cnetmod::http::v2

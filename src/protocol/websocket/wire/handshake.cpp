@@ -7,13 +7,39 @@ namespace cnetmod::ws {
 namespace {
     constexpr std::string_view ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-    auto ascii_lower(std::string_view value) -> std::string
+    constexpr auto to_lower_ascii(char c) noexcept -> char
     {
-        std::string out;
-        out.reserve(value.size());
-        for (auto c : value)
-            out += static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c);
-        return out;
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+    }
+
+    auto iequals_ascii(std::string_view a, std::string_view b) noexcept -> bool
+    {
+        if (a.size() != b.size())
+            return false;
+        for (std::size_t i = 0; i < a.size(); ++i)
+            if (to_lower_ascii(a[i]) != to_lower_ascii(b[i]))
+                return false;
+        return true;
+    }
+
+    auto icontains_ascii(std::string_view haystack, std::string_view needle) noexcept
+        -> bool
+    {
+        if (needle.empty())
+            return true;
+        if (haystack.size() < needle.size())
+            return false;
+        const auto limit = haystack.size() - needle.size();
+        for (std::size_t i = 0; i <= limit; ++i)
+        {
+            std::size_t j = 0;
+            while (j < needle.size() &&
+                to_lower_ascii(haystack[i + j]) == to_lower_ascii(needle[j]))
+                ++j;
+            if (j == needle.size())
+                return true;
+        }
+        return false;
     }
 } // namespace
 
@@ -29,6 +55,14 @@ auto generate_sec_key() -> std::string
 
 auto compute_accept_key(std::string_view sec_key) -> std::string
 {
+    if (sec_key.size() <= 32U)
+    {
+        char stack_buf[32U + ws_guid.size()];
+        std::memcpy(stack_buf, sec_key.data(), sec_key.size());
+        std::memcpy(stack_buf + sec_key.size(), ws_guid.data(), ws_guid.size());
+        return detail::base64_encode(
+            detail::sha1(std::string_view{stack_buf, sec_key.size() + ws_guid.size()}));
+    }
     std::string input;
     input.reserve(sec_key.size() + ws_guid.size());
     input += sec_key;
@@ -59,9 +93,8 @@ auto validate_upgrade_response(const http::response_parser& resp,
     -> std::expected<void, std::error_code>
 {
     if (resp.status_code() != 101 ||
-        ascii_lower(resp.get_header("Upgrade")) != "websocket" ||
-        ascii_lower(resp.get_header("Connection")).find("upgrade") ==
-            std::string::npos ||
+        !iequals_ascii(resp.get_header("Upgrade"), "websocket") ||
+        !icontains_ascii(resp.get_header("Connection"), "upgrade") ||
         resp.get_header("Sec-WebSocket-Accept") != expected_accept)
         return std::unexpected(make_error_code(ws_errc::handshake_failed));
     return {};
@@ -70,14 +103,14 @@ auto validate_upgrade_response(const http::response_parser& resp,
 auto validate_upgrade_request(const http::request_parser& req)
     -> std::expected<std::string, std::error_code>
 {
+    const auto sec_key = req.get_header("Sec-WebSocket-Key");
     if (req.method() != "GET" || req.version() != http::http_version::http_1_1 ||
-        ascii_lower(req.get_header("Upgrade")) != "websocket" ||
-        ascii_lower(req.get_header("Connection")).find("upgrade") ==
-            std::string::npos ||
-        req.get_header("Sec-WebSocket-Key").empty() ||
+        !iequals_ascii(req.get_header("Upgrade"), "websocket") ||
+        !icontains_ascii(req.get_header("Connection"), "upgrade") ||
+        sec_key.empty() ||
         req.get_header("Sec-WebSocket-Version") != "13")
         return std::unexpected(make_error_code(ws_errc::handshake_failed));
-    return compute_accept_key(req.get_header("Sec-WebSocket-Key"));
+    return compute_accept_key(sec_key);
 }
 
 auto validate_upgrade_request(const http::request_context& req)
@@ -86,14 +119,14 @@ auto validate_upgrade_request(const http::request_context& req)
     if (!req.can_upgrade_connection())
         return std::unexpected(
             std::make_error_code(std::errc::operation_not_supported));
+    const auto sec_key = req.get_header("Sec-WebSocket-Key");
     if (req.method() != "GET" ||
-        ascii_lower(req.get_header("Upgrade")) != "websocket" ||
-        ascii_lower(req.get_header("Connection")).find("upgrade") ==
-            std::string::npos ||
-        req.get_header("Sec-WebSocket-Key").empty() ||
+        !iequals_ascii(req.get_header("Upgrade"), "websocket") ||
+        !icontains_ascii(req.get_header("Connection"), "upgrade") ||
+        sec_key.empty() ||
         req.get_header("Sec-WebSocket-Version") != "13")
         return std::unexpected(make_error_code(ws_errc::handshake_failed));
-    return compute_accept_key(req.get_header("Sec-WebSocket-Key"));
+    return compute_accept_key(sec_key);
 }
 
 auto build_upgrade_response(std::string_view accept_key,

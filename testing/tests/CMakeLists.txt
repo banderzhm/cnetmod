@@ -44,6 +44,9 @@ set(TEST_SOURCES
     test_http_compress.cpp
     test_http_parser.cpp
     test_http_router.cpp
+    test_http_extractors.cpp
+    test_http_static_files_rcu.cpp
+    test_http_skew_migration.cpp
     test_http_reverse_proxy.cpp
     test_http_sse.cpp
     test_http_swagger.cpp
@@ -110,6 +113,10 @@ endif()
 
 if(CNETMOD_ENABLE_WEBSOCKET)
     list(APPEND TEST_SOURCES test_websocket_frame.cpp)
+endif()
+
+if(CNETMOD_ENABLE_POSTGRESQL)
+    list(APPEND TEST_SOURCES test_postgresql_pipeline.cpp)
 endif()
 
 # Filter out QUIC/HTTP3 tests if QUIC not available
@@ -383,6 +390,25 @@ if(MSVC AND TARGET test_openai)
     unset(_group)
     unset(_suffix)
     unset(_target)
+elseif(TARGET test_openai)
+    # Compile test_openai.cpp as 4 parallel OBJECT shards linked into the single
+    # test_openai binary so multi-core builds eliminate the ~12s single-TU tail
+    # without multiplying executables or link work.
+    target_compile_definitions(test_openai PRIVATE CNETMOD_OPENAI_TEST_SHARD=1)
+    foreach(_shard IN ITEMS 2 3 4)
+        add_library(test_openai_shard${_shard} OBJECT test_openai.cpp)
+        target_link_libraries(test_openai_shard${_shard} PRIVATE cnetmod_application)
+        target_include_directories(test_openai_shard${_shard} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR})
+        target_compile_definitions(test_openai_shard${_shard} PRIVATE
+            CNETMOD_OPENAI_TEST_SHARD=${_shard}
+            CNETMOD_OPENAI_NO_MAIN=1)
+        set_property(TARGET test_openai_shard${_shard} PROPERTY
+            CXX_MODULE_GENERATION_MODE "SEPARATE")
+        target_sources(test_openai PRIVATE
+            $<TARGET_OBJECTS:test_openai_shard${_shard}>)
+    endforeach()
+    unset(_shard)
 endif()
 
 # One dependency root lets Visual Studio evaluate the module graph once while
@@ -400,6 +426,7 @@ set(_cnetmod_http_arch_test_candidates
     test_http_compress
     test_http_parser
     test_http_router
+    test_http_extractors
     test_http_sse
     test_http_swagger
     test_http_utils

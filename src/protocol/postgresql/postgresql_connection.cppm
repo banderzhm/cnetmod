@@ -19,6 +19,17 @@ import cnetmod.core.ssl;
 
 export namespace cnetmod::postgresql {
 
+using raw_row_view = std::span<const std::optional<std::string_view>>;
+
+struct raw_row_sink
+{
+    void (*invoke)(void*, raw_row_view){};
+    void* ctx{};
+
+    [[nodiscard]] explicit operator bool() const noexcept { return invoke != nullptr; }
+    void operator()(raw_row_view row) const { invoke(ctx, row); }
+};
+
 class client
 {
 public:
@@ -54,6 +65,44 @@ public:
     auto query(std::string_view sql, cancel_token& cancellation) -> task<result_set>;
     auto execute(std::string_view sql) -> task<result_set>;
     auto execute(parameterized_query parameters) -> task<result_set>;
+    /// Execute a query and stream each DataRow directly from the receive buffer
+    /// as zero-copy string_view fields without allocating result_set::rows.
+    auto execute_raw(parameterized_query parameters, raw_row_sink sink) -> task<result_set>;
+    template <typename Fn>
+    auto execute_each(parameterized_query parameters, Fn& on_row) -> task<result_set>
+    {
+        raw_row_sink sink{
+            [](void* p, raw_row_view row) { (*static_cast<Fn*>(p))(row); },
+            &on_row};
+        return execute_raw(std::move(parameters), sink);
+    }
+    template <typename Fn>
+    auto execute_each(std::string_view sql, Fn& on_row) -> task<result_set>
+    {
+        return execute_each(with_params(sql, {}), on_row);
+    }
+    template <typename Fn>
+    requires (!std::is_lvalue_reference_v<Fn>)
+    auto execute_each(parameterized_query parameters, Fn&& on_row) -> task<result_set>
+    {
+        auto fn = std::forward<Fn>(on_row);
+        raw_row_sink sink{
+            [](void* p, raw_row_view row) { (*static_cast<decltype(&fn)>(p))(row); },
+            &fn};
+        co_return co_await execute_raw(std::move(parameters), sink);
+    }
+    template <typename Fn>
+    requires (!std::is_lvalue_reference_v<Fn>)
+    auto execute_each(std::string_view sql, Fn&& on_row) -> task<result_set>
+    {
+        return execute_each(with_params(sql, {}), std::forward<Fn>(on_row));
+    }
+    /// Execute a batch of parameterized queries in a single pipelined TCP write
+    /// (PostgreSQL v3 Extended Query Protocol). Each query is isolated by its
+    /// own Sync message so an error in query i never aborts query i+1.
+    auto execute_batch(std::span<const parameterized_query> queries,
+        std::span<const raw_row_sink> sinks = {})
+        -> task<std::vector<result_set>>;
     auto prepare(std::string_view sql, std::string name = {})
         -> task<std::expected<prepared_statement, std::string>>;
     auto execute(const prepared_statement&, std::span<const param_value> = {})
@@ -168,8 +217,19 @@ private:
     auto connect_impl(connection_options, Cancellation cancellation) -> task<result_set>;
     template <typename Cancellation>
     auto authenticate(Cancellation cancellation) -> task<result_set>;
+    struct cached_statement
+    {
+        std::string name;
+        std::size_t param_count{};
+        std::vector<std::uint32_t> oids;
+        std::vector<column_meta> columns;
+        std::size_t row_hint{};
+    };
+
     template <typename Cancellation = std::nullptr_t>
-    auto collect_results(Cancellation cancellation = nullptr) -> task<result_set>;
+    auto collect_results(Cancellation cancellation = nullptr,
+        const cached_statement* cached_meta = nullptr,
+        raw_row_sink sink = {}) -> task<result_set>;
     auto drain_until_ready() -> task<bool>;
     auto abort_streaming_portal(std::string_view portal) -> task<void>;
     auto deliver_batch(std::vector<row>& batch,
@@ -197,13 +257,33 @@ private:
     std::uint32_t process_id_{};
     std::uint32_t secret_key_{};
     std::uint64_t statement_counter_{};
-    /// Named statements this session has parsed, keyed by normalized SQL.
+
+    struct sv_hash
+    {
+        using is_transparent = void;
+        auto operator()(std::string_view value) const noexcept -> std::size_t
+        {
+            return std::hash<std::string_view>{}(value);
+        }
+    };
+
+    struct sv_equal
+    {
+        using is_transparent = void;
+        auto operator()(std::string_view lhs, std::string_view rhs) const noexcept -> bool
+        {
+            return lhs == rhs;
+        }
+    };
+
+    /// Named statements this session has parsed, keyed by raw SQL for zero-alloc
+    /// transparent lookup (skipping normalized_sql() and parameter counting on hits).
     /// Cleared with the session; see connection_options::statement_cache_capacity.
-    std::unordered_map<std::string, std::string> statement_cache_;
+    std::unordered_map<std::string, cached_statement, sv_hash, sv_equal> statement_cache_;
     /// Set by collect_results when the server confirmed a Parse.
     bool parse_completed_{};
     std::atomic_flag operation_in_progress_{};
-    std::array<std::uint8_t, 8192> receive_buffer_{};
+    std::array<std::uint8_t, 65536> receive_buffer_{};
     std::size_t receive_begin_{};
     std::size_t receive_end_{};
 #ifdef CNETMOD_HAS_SSL

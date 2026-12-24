@@ -72,6 +72,7 @@ response::response(int status_code, http_version version)
 auto response::set_status(int code) noexcept -> response&
 {
     invalidate_prepared_h1();
+    borrowed_h1_headers_ = {};
     status_code_ = code;
     return *this;
 }
@@ -79,6 +80,7 @@ auto response::set_status(int code) noexcept -> response&
 auto response::set_status_message(std::string_view msg) -> response&
 {
     invalidate_prepared_h1();
+    borrowed_h1_headers_ = {};
     status_msg_ = std::string(msg);
     return *this;
 }
@@ -86,6 +88,7 @@ auto response::set_status_message(std::string_view msg) -> response&
 auto response::set_version(http_version version) noexcept -> response&
 {
     invalidate_prepared_h1();
+    borrowed_h1_headers_ = {};
     version_ = version;
     return *this;
 }
@@ -216,6 +219,9 @@ auto response::set_body(std::string_view body) -> response&
     invalidate_prepared_h1();
     restore_generation_buffer();
     shared_body_.reset();
+    borrowed_body_ = {};
+    borrowed_lease_.reset();
+    borrowed_preencoded_h2_headers_ = nullptr;
     body_source_.reset();
     body_.assign(body);
     refresh_content_length();
@@ -236,6 +242,9 @@ auto response::set_body(std::string body) -> response&
     invalidate_prepared_h1();
     restore_generation_buffer();
     shared_body_.reset();
+    borrowed_body_ = {};
+    borrowed_lease_.reset();
+    borrowed_preencoded_h2_headers_ = nullptr;
     body_source_.reset();
     body_ = std::move(body);
     refresh_content_length();
@@ -248,6 +257,9 @@ auto response::set_shared_body(std::shared_ptr<const std::string> body)
     invalidate_prepared_h1();
     restore_generation_buffer();
     body_.clear();
+    borrowed_body_ = {};
+    borrowed_lease_.reset();
+    borrowed_preencoded_h2_headers_ = nullptr;
     body_source_.reset();
     shared_body_ = std::move(body);
     std::array<char, 24> length{};
@@ -265,8 +277,57 @@ auto response::set_shared_body_preserve_headers(
     invalidate_prepared_h1();
     restore_generation_buffer();
     body_.clear();
+    borrowed_body_ = {};
+    borrowed_lease_.reset();
+    borrowed_preencoded_h2_headers_ = nullptr;
     body_source_.reset();
     shared_body_ = std::move(body);
+    return *this;
+}
+
+auto response::set_borrowed_body(std::string_view body, borrowed_lease lease)
+    -> response&
+{
+    invalidate_prepared_h1();
+    restore_generation_buffer();
+    body_.clear();
+    shared_body_.reset();
+    body_source_.reset();
+    borrowed_body_ = body;
+    borrowed_lease_ = std::move(lease);
+    std::array<char, 24> length{};
+    const auto [end, error] = std::to_chars(
+        length.data(), length.data() + length.size(), borrowed_body_.size());
+    if (error == std::errc{})
+        set_common_header(0, {length.data(), end});
+    return *this;
+}
+
+auto response::set_borrowed_body_preserve_headers(
+    std::string_view body, borrowed_lease lease) -> response&
+{
+    invalidate_prepared_h1();
+    restore_generation_buffer();
+    body_.clear();
+    shared_body_.reset();
+    body_source_.reset();
+    borrowed_body_ = body;
+    borrowed_lease_ = std::move(lease);
+    return *this;
+}
+
+auto response::set_borrowed_h1_headers(std::string_view headers) noexcept
+    -> response&
+{
+    prepared_h1_valid_ = false;
+    borrowed_h1_headers_ = headers;
+    return *this;
+}
+
+auto response::set_borrowed_preencoded_h2_headers(
+    const preencoded_header_block* block) noexcept -> response&
+{
+    borrowed_preencoded_h2_headers_ = block;
     return *this;
 }
 
@@ -275,6 +336,9 @@ auto response::set_body_preserve_headers(std::string body) -> response&
     invalidate_prepared_h1();
     restore_generation_buffer();
     shared_body_.reset();
+    borrowed_body_ = {};
+    borrowed_lease_.reset();
+    borrowed_preencoded_h2_headers_ = nullptr;
     body_source_.reset();
     body_ = std::move(body);
     return *this;
@@ -287,6 +351,9 @@ auto response::set_body_source(std::shared_ptr<response_body_source> source)
     restore_generation_buffer();
     body_.clear();
     shared_body_.reset();
+    borrowed_body_ = {};
+    borrowed_lease_.reset();
+    borrowed_preencoded_h2_headers_ = nullptr;
     body_source_ = std::move(source);
     remove_header("Content-Length");
     if (body_source_ && body_source_->content_length())
@@ -303,6 +370,9 @@ auto response::set_prepared(const prepared_response& value) -> response&
     restore_generation_buffer();
     status_code_ = value.status_code_;
     body_.clear();
+    borrowed_body_ = {};
+    borrowed_lease_.reset();
+    borrowed_preencoded_h2_headers_ = nullptr;
     body_source_.reset();
     shared_body_ = value.body_;
     set_common_header(0U, value.content_length_);
@@ -318,12 +388,16 @@ auto response::set_prepared(const prepared_response& value) -> response&
 
 void response::reset(int status_code, http_version version) noexcept
 {
-    invalidate_prepared_h1();
-    restore_generation_buffer();
+    if (prepared_h1_valid_ || prepared_h1_)
+        invalidate_prepared_h1();
+    if (body_is_transformed_)
+        restore_generation_buffer();
     status_code_ = status_code;
-    status_msg_.clear();
+    if (!status_msg_.empty())
+        status_msg_.clear();
     version_ = version;
-    headers_.clear();
+    if (!headers_.empty())
+        headers_.clear();
     auto active = active_common_headers_;
     while (active != 0)
     {
@@ -334,12 +408,23 @@ void response::reset(int status_code, http_version version) noexcept
         active &= static_cast<std::uint16_t>(active - 1U);
     }
     active_common_headers_ = 0;
-    invalidate_headers_snapshot();
-    trailers_.clear();
-    body_.clear();
-    shared_body_.reset();
-    body_source_.reset();
-    preencoded_h2_headers_.reset();
+    if (headers_snapshot_valid_ || !headers_snapshot_.empty())
+        invalidate_headers_snapshot();
+    if (!trailers_.empty())
+        trailers_.clear();
+    if (!body_.empty())
+        body_.clear();
+    if (shared_body_)
+        shared_body_.reset();
+    borrowed_body_ = {};
+    if (borrowed_lease_)
+        borrowed_lease_.reset();
+    borrowed_h1_headers_ = {};
+    borrowed_preencoded_h2_headers_ = nullptr;
+    if (body_source_)
+        body_source_.reset();
+    if (preencoded_h2_headers_)
+        preencoded_h2_headers_.reset();
     has_cached_date_header_ = false;
 }
 
@@ -398,6 +483,8 @@ auto response::trailers() const noexcept -> const header_map&
 
 auto response::body() const noexcept -> std::string_view
 {
+    if (borrowed_lease_)
+        return borrowed_body_;
     return shared_body_ ? std::string_view{*shared_body_}
                         : std::string_view{body_};
 }
@@ -473,6 +560,33 @@ auto response::take_preencoded_h2_headers() noexcept
     return std::exchange(preencoded_h2_headers_, {});
 }
 
+auto response::borrowed_body() const noexcept -> std::string_view
+{
+    return borrowed_body_;
+}
+
+auto response::has_borrowed_lease() const noexcept -> bool
+{
+    return static_cast<bool>(borrowed_lease_);
+}
+
+auto response::take_borrowed_lease() noexcept -> borrowed_lease
+{
+    return std::exchange(borrowed_lease_, {});
+}
+
+auto response::borrowed_preencoded_h2_headers() const noexcept
+    -> const preencoded_header_block*
+{
+    return borrowed_preencoded_h2_headers_;
+}
+
+auto response::take_borrowed_preencoded_h2_headers() noexcept
+    -> const preencoded_header_block*
+{
+    return std::exchange(borrowed_preencoded_h2_headers_, nullptr);
+}
+
 auto response::get_header(std::string_view key) const -> std::string_view
 {
     if (const auto slot = common_header_slot(key))
@@ -482,18 +596,41 @@ auto response::get_header(std::string_view key) const -> std::string_view
             return header.value;
         if (*slot == 6 && has_cached_date_header_)
             return {cached_date_header_.data(), cached_date_header_.size()};
-        return {};
     }
     if (header_equal(key, "Date") && has_cached_date_header_)
         return {cached_date_header_.data(), cached_date_header_.size()};
     auto it = headers_.find(key);
-    return it != headers_.end() ? std::string_view(it->second)
-                                : std::string_view{};
+    if (it != headers_.end())
+        return std::string_view(it->second);
+    if (!borrowed_h1_headers_.empty())
+    {
+        std::size_t pos = borrowed_h1_headers_.find("\r\n");
+        while (pos != std::string_view::npos && pos + 2U < borrowed_h1_headers_.size())
+        {
+            const std::size_t line_start = pos + 2U;
+            const std::size_t line_end = borrowed_h1_headers_.find("\r\n", line_start);
+            const auto line = line_end == std::string_view::npos
+                ? borrowed_h1_headers_.substr(line_start)
+                : borrowed_h1_headers_.substr(line_start, line_end - line_start);
+            const auto colon = line.find(':');
+            if (colon != std::string_view::npos &&
+                header_equal(line.substr(0, colon), key))
+            {
+                auto val = line.substr(colon + 1U);
+                while (!val.empty() && (val.front() == ' ' || val.front() == '\t'))
+                    val.remove_prefix(1U);
+                return val;
+            }
+            pos = line_end;
+        }
+    }
+    return {};
 }
 
 auto response::has_content_length() const noexcept -> bool
 {
-    return (active_common_headers_ & (1U << 0U)) != 0U;
+    return (active_common_headers_ & (1U << 0U)) != 0U ||
+        !borrowed_h1_headers_.empty();
 }
 
 auto response::is_streamed() const noexcept -> bool
@@ -512,7 +649,7 @@ auto response::serialize(header_order order) const -> std::string
 
 void response::set_cached_date_header(std::array<char, 29U> value) noexcept
 {
-    invalidate_prepared_h1();
+    prepared_h1_valid_ = false;
     cached_date_header_ = value;
     has_cached_date_header_ = true;
     common_headers_[6].present = false;
@@ -549,6 +686,51 @@ void response::append_serialized_to(std::string& output) const
 void response::append_serialized_headers_to(std::string& output,
     std::size_t reserve_extra, header_order order) const
 {
+    if (!borrowed_h1_headers_.empty() && order == header_order::storage &&
+        version_ == http_version::http_1_1 && status_code_ == 200 &&
+        status_msg_.empty())
+    {
+        std::size_t extra_size =
+            (has_cached_date_header_ ? (8U + cached_date_header_.size()) : 0U) + 2U;
+        auto active = active_common_headers_;
+        while (active != 0)
+        {
+            const auto slot = static_cast<std::size_t>(std::countr_zero(active));
+            extra_size += common_header_name(slot).size() +
+                common_headers_[slot].value.size() + 4U;
+            active &= static_cast<std::uint16_t>(active - 1U);
+        }
+        for (const auto& [name, value] : headers_)
+            extra_size += name.size() + value.size() + 4U;
+        output.reserve(output.size() + borrowed_h1_headers_.size() +
+            extra_size + reserve_extra);
+        output.append(borrowed_h1_headers_);
+        if (has_cached_date_header_)
+        {
+            output.append("Date: ", 6U);
+            output.append(cached_date_header_.data(), cached_date_header_.size());
+            output.append("\r\n", 2U);
+        }
+        active = active_common_headers_;
+        while (active != 0)
+        {
+            const auto slot = static_cast<std::size_t>(std::countr_zero(active));
+            output.append(common_header_name(slot));
+            output.append(": ", 2U);
+            output.append(common_headers_[slot].value);
+            output.append("\r\n", 2U);
+            active &= static_cast<std::uint16_t>(active - 1U);
+        }
+        for (const auto& [name, value] : headers_)
+        {
+            output.append(name);
+            output.append(": ", 2U);
+            output.append(value);
+            output.append("\r\n", 2U);
+        }
+        output.append("\r\n", 2U);
+        return;
+    }
     const auto reserve_size = 64U + reserve_extra +
         (has_cached_date_header_ ? cached_date_header_.size() + 8U : 0U) +
         std::accumulate(headers_.begin(), headers_.end(), std::size_t{},
@@ -587,7 +769,7 @@ void response::append_serialized_headers_to(std::string& output,
             return;
         }
         constexpr std::array<std::size_t, common_header_count> ordered_slots{
-            8, 2, 0, 1, 6, 7, 9, 4, 3, 5};
+            8, 2, 10, 0, 1, 6, 7, 9, 4, 3, 11, 5};
         const case_insensitive_less less;
         auto extension = headers_.begin();
         for (const auto slot : ordered_slots)
@@ -713,8 +895,11 @@ auto response::common_header_slot(std::string_view key) noexcept
     switch (key.size())
     {
     case 4:
-        return header_equal(key, "Date") ? std::optional<std::size_t>{6}
-                                         : std::nullopt;
+        if (header_equal(key, "Date"))
+            return std::optional<std::size_t>{6};
+        if (header_equal(key, "Vary"))
+            return std::optional<std::size_t>{11};
+        return std::nullopt;
     case 5:
         return header_equal(key, "Allow") ? std::optional<std::size_t>{8}
                                           : std::nullopt;
@@ -742,6 +927,10 @@ auto response::common_header_slot(std::string_view key) noexcept
         return header_equal(key, "Content-Length")
             ? std::optional<std::size_t>{0}
             : std::nullopt;
+    case 16:
+        return header_equal(key, "Content-Encoding")
+            ? std::optional<std::size_t>{10}
+            : std::nullopt;
     case 17:
         return header_equal(key, "Transfer-Encoding")
             ? std::optional<std::size_t>{3}
@@ -757,7 +946,8 @@ auto response::common_header_name(std::size_t slot) noexcept
 {
     constexpr std::array<std::string_view, common_header_count> names{
         "Content-Length", "Content-Type", "Connection", "Transfer-Encoding",
-        "Server", "X-Streamed", "Date", "Location", "Allow", "Retry-After"};
+        "Server", "X-Streamed", "Date", "Location", "Allow", "Retry-After",
+        "Content-Encoding", "Vary"};
     return names[slot];
 }
 

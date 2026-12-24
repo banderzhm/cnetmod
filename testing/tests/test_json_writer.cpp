@@ -2,6 +2,10 @@
 
 #include "test_framework.hpp"
 #include <cnetmod/json.hpp>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 import std;
 import cnetmod.json;
@@ -282,6 +286,139 @@ TEST(json_writer_escapes_every_position_like_a_byte_reference)
         ASSERT_TRUE(written.has_value());
         ASSERT_EQ(*written, reference(text));
     }
+}
+
+TEST(json_writer_short_strings_match_backend_for_every_byte)
+{
+    for (std::size_t length = 1; length <= 32; ++length)
+    {
+        for (std::size_t position = 0; position < length; ++position)
+        {
+            for (unsigned int byte = 0; byte < 256; ++byte)
+            {
+                std::string text(length, 'a');
+                text[position] = static_cast<char>(byte);
+                const auto document = cnetmod::json::to_document(text);
+                ASSERT_TRUE(document.has_value());
+                // Pretty-printing a scalar string uses the independent
+                // document backend and adds no whitespace to the result.
+                const auto expected = cnetmod::json::write_document(*document, true);
+                const auto written = cnetmod::json::write(text);
+                ASSERT_EQ(written.has_value(), expected.has_value());
+                if (expected)
+                    ASSERT_EQ(*written, *expected);
+                else
+                    ASSERT_EQ(written.error(), cnetmod::json::make_error_code(
+                        cnetmod::json::errc::serialization_failed));
+            }
+        }
+    }
+}
+
+#if defined(__linux__)
+TEST(json_writer_reads_short_strings_only_inside_guarded_pages)
+{
+    const auto page_size = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+    const auto mapping_size = page_size * 3;
+    auto* mapping = ::mmap(nullptr, mapping_size, PROT_NONE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_TRUE(mapping != MAP_FAILED);
+    const auto release = [mapping_size](void* address)
+    {
+        ::munmap(address, mapping_size);
+    };
+    std::unique_ptr<void, decltype(release)> storage{mapping, release};
+    auto* page = static_cast<char*>(mapping) + page_size;
+    ASSERT_EQ(::mprotect(page, page_size, PROT_READ | PROT_WRITE), 0);
+    for (std::size_t length = 0; length <= 65; ++length)
+    {
+        for (auto* data : {page, page + page_size - length})
+        {
+            const std::string expected(length, 'a');
+            std::memcpy(data, expected.data(), length);
+            const auto written = cnetmod::json::write(std::string_view{data, length});
+            ASSERT_TRUE(written.has_value());
+            const auto document = cnetmod::json::to_document(expected);
+            ASSERT_TRUE(document.has_value());
+            const auto reference = cnetmod::json::write_document(*document, true);
+            ASSERT_TRUE(reference.has_value());
+            ASSERT_EQ(*written, *reference);
+            if (length != 0)
+            {
+                data[length - 1] = '\n';
+                const auto escaped = cnetmod::json::write(std::string_view{data, length});
+                ASSERT_TRUE(escaped.has_value());
+                const auto escaped_document = cnetmod::json::to_document(
+                    std::string(data, length));
+                ASSERT_TRUE(escaped_document.has_value());
+                const auto escaped_reference = cnetmod::json::write_document(
+                    *escaped_document, true);
+                ASSERT_TRUE(escaped_reference.has_value());
+                ASSERT_EQ(*escaped, *escaped_reference);
+            }
+        }
+    }
+}
+#endif
+
+
+namespace writer_test {
+struct rating_projection
+{
+    std::int64_t multiplier{1};
+    auto operator()(const item& source) const -> rating
+    {
+        return {source.id * multiplier, source.total.value_or(0)};
+    }
+};
+struct lazy_ratings
+{
+    std::ranges::transform_view<std::span<const item>, rating_projection> items;
+};
+struct owned_ratings
+{
+    std::vector<rating> items;
+};
+} // namespace writer_test
+CNETMOD_JSON(writer_test::lazy_ratings, CNETMOD_JSON_FIELD(items))
+CNETMOD_JSON(writer_test::owned_ratings, CNETMOD_JSON_FIELD(items))
+
+TEST(json_writer_consumes_const_lazy_dto_values_without_materializing_a_fixed_array)
+{
+    auto source = sample().items;
+    source.resize(100, source.front());
+    const writer_test::lazy_ratings view{
+        std::span<const writer_test::item>{source} |
+        std::views::transform(writer_test::rating_projection{3})};
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        writer_test::owned_ratings owned;
+        for (const auto& row : source)
+            owned.items.push_back({row.id * 3, row.total.value_or(0)});
+        const auto expected = cnetmod::json::write(owned);
+        const auto actual = cnetmod::json::write(view);
+        ASSERT_TRUE(expected.has_value());
+        ASSERT_TRUE(actual.has_value());
+        ASSERT_EQ(*actual, *expected);
+        std::string output;
+        ASSERT_TRUE(cnetmod::json::write_to(output, view).has_value());
+        ASSERT_EQ(output, *expected);
+        const auto document = cnetmod::json::to_document(view);
+        const auto expected_document = cnetmod::json::to_document(owned);
+        ASSERT_TRUE(document.has_value());
+        ASSERT_TRUE(expected_document.has_value());
+        ASSERT_TRUE(*document == *expected_document);
+        source[0].id = 73;
+        source[99].total = -100;
+    }
+    const writer_test::lazy_ratings empty{
+        std::span<const writer_test::item>{} |
+        std::views::transform(writer_test::rating_projection{})};
+    const auto actual = cnetmod::json::write(empty);
+    const auto expected = cnetmod::json::write(writer_test::owned_ratings{});
+    ASSERT_TRUE(actual.has_value());
+    ASSERT_TRUE(expected.has_value());
+    ASSERT_EQ(*actual, *expected);
 }
 
 RUN_TESTS()

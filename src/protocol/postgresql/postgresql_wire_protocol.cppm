@@ -54,8 +54,12 @@ auto saslprep(std::string_view input) -> std::expected<std::string, std::string>
 auto scram_initial_response(std::string_view mechanism, std::string_view data)
     -> std::vector<std::uint8_t>;
 auto scram_response(std::string_view data) -> std::vector<std::uint8_t>;
+void append_extended_query_messages(std::vector<std::uint8_t>& out,
+    std::string_view statement_name, std::string_view sql,
+    std::span<const param_value> params, bool parse, bool describe = true);
 auto extended_query_messages(std::string_view statement_name,
-    std::string_view sql, std::span<const param_value> params, bool parse)
+    std::string_view sql, std::span<const param_value> params, bool parse,
+    bool describe = true)
     -> std::vector<std::uint8_t>;
 auto prepare_statement_messages(std::string_view statement_name,
     std::string_view sql) -> std::vector<std::uint8_t>;

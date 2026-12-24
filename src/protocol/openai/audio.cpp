@@ -3,60 +3,41 @@
 module;
 
 #include <cnetmod/config.hpp>
-#include "../../utils/detail/simdjson_depth.hpp"
 
 module cnetmod.protocol.openai;
 
 import std;
+import :foundation;
 import :audio;
+import cnetmod.json;
 
 namespace cnetmod::openai {
 
 auto tts_request::to_json() const -> std::string
 {
-    simdjson::builder::string_builder builder;
-    builder.start_object();
-    builder.append_key_value("input", std::string_view{input});
-    builder.append_comma();
-    builder.append_key_value("model", std::string_view{model});
+    json value{{"model", model}, {"input", input}, {"voice", voice}};
     if (response_format != "mp3")
-    {
-        builder.append_comma();
-        builder.append_key_value("response_format", std::string_view{response_format});
-    }
+        value["response_format"] = response_format;
     if (speed != 1.0)
-    {
-        builder.append_comma();
-        if (std::isfinite(speed))
-            builder.append_key_value("speed", speed);
-        else
-            builder.append_key_value("speed", nullptr);
-    }
-    builder.append_comma();
-    builder.append_key_value("voice", std::string_view{voice});
-    builder.end_object();
-    std::string_view output;
-    if (builder.view().get(output) || !builder.validate_unicode())
-        return "{}";
-    return std::string{output};
+        value["speed"] = speed;
+    return cnetmod::json::write_document(value).value_or("{}");
 }
 
 auto transcription_response::from_json(std::string_view text_data)
     -> transcription_response
 {
-    using cnetmod::detail::find_last_json_field;
-    simdjson::dom::parser parser;
-    simdjson::dom::element value;
-    if (!cnetmod::detail::parse_bounded_json(parser, text_data, value))
-        return {.text = std::string{text_data}};
-
     transcription_response result;
-    std::string_view field;
-    if (!find_last_json_field(value, "text").get_string().get(field))
-        result.text = field;
-    if (!find_last_json_field(value, "language").get_string().get(field))
-        result.language = field;
-    (void)find_last_json_field(value, "duration").get_double().get(result.duration);
+    auto parsed = cnetmod::json::parse_document(text_data);
+    if (!parsed)
+    {
+        result.text = std::string(text_data);
+        return result;
+    }
+    const auto& value = *parsed;
+    result.text = cnetmod::json::value_or(value, "text", std::string{});
+    result.language = cnetmod::json::value_or(
+        value, "language", std::string{});
+    result.duration = cnetmod::json::value_or(value, "duration", 0.0);
     return result;
 }
 

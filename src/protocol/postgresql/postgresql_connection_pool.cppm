@@ -17,6 +17,8 @@ struct connection_pool_options
     std::size_t minimum_connections = 1;
     std::size_t maximum_connections = 16;
     std::chrono::milliseconds acquire_timeout{5000};
+    /// Maximum queries coalesced into a single pipelined TCP write per connection.
+    std::size_t max_pipeline_batch = 16;
 };
 
 class connection_pool;
@@ -60,6 +62,43 @@ public:
     auto acquire() -> task<std::expected<pooled_connection, std::error_code>>;
     auto acquire(cancel_token& cancellation)
         -> task<std::expected<pooled_connection, std::error_code>>;
+    /// Execute a query through the pool with automatic Extended-Query pipelining:
+    /// concurrent queries on the same io_context coalesce into a single TCP write
+    /// per pooled connection instead of serializing 1-by-1 on acquire().
+    auto execute(parameterized_query query) -> task<result_set>;
+    auto execute(std::string_view sql) -> task<result_set>;
+    /// Execute a query through the pool with automatic Extended-Query pipelining
+    /// and zero-copy streaming row delivery directly from the receive buffer.
+    auto execute_raw(parameterized_query query, raw_row_sink sink) -> task<result_set>;
+    template <typename Fn>
+    auto execute_each(parameterized_query query, Fn& on_row) -> task<result_set>
+    {
+        raw_row_sink sink{
+            [](void* p, raw_row_view row) { (*static_cast<Fn*>(p))(row); },
+            &on_row};
+        return execute_raw(std::move(query), sink);
+    }
+    template <typename Fn>
+    auto execute_each(std::string_view sql, Fn& on_row) -> task<result_set>
+    {
+        return execute_each(with_params(sql, {}), on_row);
+    }
+    template <typename Fn>
+    requires (!std::is_lvalue_reference_v<Fn>)
+    auto execute_each(parameterized_query query, Fn&& on_row) -> task<result_set>
+    {
+        auto fn = std::forward<Fn>(on_row);
+        raw_row_sink sink{
+            [](void* p, raw_row_view row) { (*static_cast<decltype(&fn)>(p))(row); },
+            &fn};
+        co_return co_await execute_raw(std::move(query), sink);
+    }
+    template <typename Fn>
+    requires (!std::is_lvalue_reference_v<Fn>)
+    auto execute_each(std::string_view sql, Fn&& on_row) -> task<result_set>
+    {
+        return execute_each(with_params(sql, {}), std::forward<Fn>(on_row));
+    }
     /**
      * @brief Serializes shutdown callers until transport cleanup completes.
      * All close tasks must remain alive and be awaited to completion.
@@ -112,14 +151,25 @@ private:
         post_node cancellation_notification{};
     };
 
+    struct pipeline_request
+    {
+        parameterized_query query;
+        raw_row_sink sink{};
+        result_set* result{};
+        std::coroutine_handle<> handle{};
+    };
+
     io_context& context_;
     connection_pool_options options_;
+    std::deque<pipeline_request*> pipeline_queue_;
+    std::size_t active_pipeline_runners_{};
     // The pool state is a coroutine-only critical section.  A lease never
     // holds this lock while the caller performs database I/O: it protects only
     // slot assignment, FIFO waiter ownership, and shutdown transitions.
     async_mutex state_mutex_;
     async_mutex close_mutex_;
     std::deque<slot> slots_;
+    std::priority_queue<std::size_t, std::vector<std::size_t>, std::greater<>> idle_slots_;
     std::deque<waiter*> waiters_;
     bool closing_{};
     std::size_t active_waiters_{};
@@ -131,6 +181,8 @@ private:
     std::atomic<std::size_t> waiter_snapshot_{};
     void refresh_snapshots_locked() noexcept;
     void refresh_slot_snapshot_locked(std::size_t) noexcept;
+    [[nodiscard]] auto pop_idle_slot_locked() noexcept -> std::optional<std::size_t>;
+    void push_idle_slot_locked(std::size_t) noexcept;
     template <bool Cancellable>
     auto close_impl(cancel_token* cancellation)
         -> task<std::conditional_t<Cancellable, std::expected<void, std::error_code>, void>>;

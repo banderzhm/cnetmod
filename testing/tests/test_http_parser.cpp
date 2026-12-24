@@ -600,4 +600,100 @@ TEST(upgrade_parser_preserves_binary_tail)
     ASSERT_EQ(response.get_header("Upgrade"), std::string_view{"websocket"});
 }
 
+TEST(request_parser_header_scan_boundaries_and_fragments)
+{
+    for (std::size_t name_size = 1; name_size <= 130; ++name_size)
+    {
+        const std::string name(name_size, 'X');
+        const std::string value(130 - name_size, 'v');
+        const auto raw = "GET /" + std::string(name_size % 32, 'p') +
+            " HTTP/1.1\r\n" + name + ": \t" + value +
+            ":tail\t \r\nHost: localhost\r\n\r\n";
+        for (std::size_t split = 0; split <= raw.size(); ++split)
+        {
+            request_parser parser(1);
+            ASSERT_TRUE(parser.consume(raw.data(), split).has_value());
+            ASSERT_TRUE(parser.consume(raw.data() + split,
+                raw.size() - split).has_value());
+            ASSERT_TRUE(parser.ready());
+            ASSERT_EQ(parser.get_header(name), value + ":tail");
+            ASSERT_EQ(parser.get_header("Host"), std::string_view("localhost"));
+        }
+    }
+}
+
+TEST(request_parser_header_scan_stops_before_following_colon)
+{
+    for (std::size_t size = 1; size <= 130; ++size)
+    {
+        request_parser parser;
+        const auto raw = "GET / HTTP/1.1\r\n" + std::string(size, 'X') +
+            "\r\nHost: localhost\r\n\r\n";
+        const auto result = parser.consume(raw.data(), raw.size());
+        ASSERT_FALSE(result.has_value());
+        ASSERT_EQ(result.error(), make_error_code(http_errc::invalid_header));
+    }
+}
+
+TEST(request_parser_header_scan_preserves_pipeline_and_lone_returns)
+{
+    for (std::size_t size = 0; size <= 130; ++size)
+    {
+        request_parser parser;
+        const auto value = std::string(size, 'v') + "\r:value";
+        const auto raw = "GET /first HTTP/1.1\r\nX-Test: " + value +
+            "\r\n\r\nGET /second HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        ASSERT_TRUE(parser.consume(raw.data(), raw.size()).has_value());
+        ASSERT_TRUE(parser.ready());
+        ASSERT_EQ(parser.get_header("X-Test"), value);
+        ASSERT_TRUE(parser.reset_for_next_message());
+        ASSERT_TRUE(parser.consume_buffered().has_value());
+        ASSERT_TRUE(parser.ready());
+        ASSERT_EQ(parser.uri(), std::string_view("/second"));
+        ASSERT_EQ(parser.get_header("Host"), std::string_view("localhost"));
+    }
+}
+
+TEST(request_parser_fragment_scan_resets_between_messages)
+{
+    request_parser parser;
+    const std::string partial = "GET /" + std::string(100, 'p');
+    ASSERT_TRUE(parser.consume(partial.data(), partial.size()).has_value());
+    ASSERT_FALSE(parser.ready());
+    ASSERT_TRUE(parser.consume(nullptr, 0).has_value());
+    parser.reset();
+    const std::string uri = "/" + std::string(8192, 'p');
+    const std::string value(4096, 'v');
+    const auto raw = "GET " + uri + " HTTP/1.1\r\nX-Test: " + value + "\r\n\r\n";
+    for (const char& byte : raw)
+        ASSERT_TRUE(parser.consume(&byte, 1).has_value());
+    ASSERT_TRUE(parser.ready());
+    ASSERT_EQ(parser.uri(), uri);
+    ASSERT_EQ(parser.get_header("X-Test"), value);
+    ASSERT_TRUE(parser.consume(nullptr, 0).has_value());
+}
+
+TEST(response_parser_fragment_scan_survives_compaction_and_reset)
+{
+    response_parser parser;
+    const std::string partial = "HTTP/1.1 200 " + std::string(100, 'p');
+    ASSERT_TRUE(parser.consume(partial.data(), partial.size()).has_value());
+    parser.reset();
+    const std::string reason(8192, 'r');
+    const std::string value(4096, 'v');
+    const auto status_line = "HTTP/1.1 200 " + reason + "\r\n";
+    const auto raw = status_line + "X-Test: " + value +
+        "\r\nContent-Length: 1\r\n\r\nx";
+    // Leave a partly scanned header after a prefix large enough to compact.
+    const auto first_size = status_line.size() + 100;
+    ASSERT_TRUE(parser.consume(raw.data(), first_size).has_value());
+    ASSERT_TRUE(parser.consume(nullptr, 0).has_value());
+    for (std::size_t index = first_size; index < raw.size(); ++index)
+        ASSERT_TRUE(parser.consume(raw.data() + index, 1).has_value());
+    ASSERT_TRUE(parser.ready());
+    ASSERT_EQ(parser.status_message(), reason);
+    ASSERT_EQ(parser.get_header("X-Test"), value);
+    ASSERT_EQ(parser.body(), std::string_view("x"));
+}
+
 RUN_TESTS()

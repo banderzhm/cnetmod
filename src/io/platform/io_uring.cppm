@@ -36,6 +36,7 @@ export class io_uring_context : public io_context
 {
 public:
     explicit io_uring_context(unsigned queue_depth = 256);
+    explicit io_uring_context(io_context_options options);
     ~io_uring_context() override;
 
     void run() override;
@@ -78,6 +79,11 @@ public:
     /// fully dispatched. Owner-thread only; unlike post_node_raw this does not
     /// write the wake pipe.
     void defer_completion(post_node& continuation) noexcept;
+    /// Schedule a userspace timer on this owning io_uring worker loop without
+    /// submitting a kernel IORING_OP_TIMEOUT SQE/CQE. Owner-thread only.
+    void schedule_timer(std::uint64_t deadline_ns, std::coroutine_handle<> handle);
+    /// Current CLOCK_MONOTONIC timestamp in nanoseconds (vDSO fast path).
+    [[nodiscard]] static auto monotonic_now_ns() noexcept -> std::uint64_t;
 
 protected:
     void wake() override;
@@ -100,6 +106,14 @@ private:
     void submit_wake_read();
     void drain_cancellations();
     auto drain_deferred_completions() noexcept -> std::size_t;
+    auto drain_expired_timers() noexcept -> std::size_t;
+
+    struct uring_timer_entry
+    {
+        std::uint64_t deadline_ns{};
+        std::coroutine_handle<> handle{};
+    };
+    std::vector<uring_timer_entry> timers_;
 
     ::io_uring ring_{};
     std::atomic<bool> stopped_{false};
@@ -109,8 +123,12 @@ private:
     unsigned queue_depth_ = 256;
     int pipe_fds_[2] = {-1, -1};
     char pipe_buf_ = 0;
+    // Startup settings fit before the aligned completion state.
+    bool sqpoll_ = false;
+    unsigned sqpoll_idle_ms_ = 20;
     uring_overlapped wake_ov_{};
     bool wake_read_pending_ = false;
+    bool owner_wake_pending_ = false;
     unsigned pending_sqes_ = 0;
     std::error_code submission_error_{};
     uring_cancel_request* cancel_head_{};

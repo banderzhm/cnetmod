@@ -2290,3 +2290,2322 @@ and syscall summaries are under `/home/cnetmod-chunked-response-20261109`.
 baseline are sufficient to reconstruct the correct three-write reference.
 Temporary test targets and host diagnostic files were removed after verification.
 Host power and proxy settings stayed at their pre-run values.
+
+## 2026-11-27 — HTTP/1.1 request header materialization
+
+With `942583a3` as the baseline, a Windows MSVC Release parser experiment
+skipped parsing an empty Content-Length. It was reverted after the short GET,
+POST, WebSocket handshake and fragmented request samples slowed by 5–11%.
+Unpinned same-binary controls varied enough to preclude causal attribution.
+
+A second candidate uses the existing heterogeneous `flat_map::try_emplace`
+when materializing owning headers. A miss searches once and constructs the
+owning strings, while a duplicate uses the original combined value path.
+HTTP types, parser and router tests passed. On one fixed measurement thread,
+the median paired latency changed by −14.69% for owning headers and −6.95%
+for duplicate headers. The corresponding A/A changes were −2.58% and
+−0.93%. Chunked and fragmented parser samples slowed by 1.69% and 1.75%.
+
+The HTTP server comparison used Windows IOCP, `oha`, 64 persistent loopback
+connections and three ordered pairs per row. The table shows median paired
+changes in requests per second and server CPU time per request. The A/B run
+served 38,790,305 successful requests with zero errors.
+
+| Workers | Owning headers A/B RPS / CPU | Header view A/B RPS / CPU | Header view A/A RPS |
+|---:|---:|---:|---:|
+| 4 | +2.16% / −1.60% | −0.48% / +0.66% | +1.49% |
+| 8 | +2.77% / −2.82% | −1.99% / +0.78% | −3.14% |
+| 16 | +2.31% / −1.04% | −0.81% / −0.12% | −2.66% |
+
+The Windows controls exceed the 1% regression threshold. The candidate
+remains a local experiment pending the Ubuntu epoll and io_uring gates. Use
+separate Release builds with `CNETMOD_HAS_IO_URING=OFF` for epoll and native
+liburing detection for io_uring. Verify actual syscall use outside measured
+rounds. Test the candidate against the same baseline within each backend.
+Record backend-to-backend results separately from the code change.
+
+The local WSL inventory contains Arch distributions only. The CLI stopped
+responding, `wsl --shutdown` timed out, and the administrator restart left
+`WslService` in `STOP_PENDING`. No Ubuntu samples were collected.
+
+Raw scripts, binaries, per-run JSON and the candidate patch are archived at
+`E:/json-mig-verify/http-header-materialization-pinned`. Earlier parser runs
+are under `http-framing` and `http-header-materialization` in the same root.
+
+### Ubuntu follow-up and io_uring profile
+
+WSL recovered. Both backends were built sequentially in
+`/home/cnetmod-ubuntu-http/build`, using the existing Ubuntu 24.04.5 image,
+Clang 23.1.4, libc++, ThinLTO, mimalloc and Linux 6.18.54.1 WSL2. The
+io_uring build used Ubuntu's liburing 2.5. Process file descriptors verified
+the selected backend. The build directory was reused across all variants.
+
+The owning-header candidate regressed 2.75% on epoll at 4 workers and 2.57%
+on io_uring at 8 workers. Server CPU time per request rose 2.73% and 2.56%,
+respectively. Same-binary throughput controls differed by +0.03% and −0.02%
+in those rows. The candidate was reverted. The remaining backend comparison
+was stopped when work returned to optimizing io_uring.
+
+At 8 workers, `perf cpu-clock` sampled HTTP and WebSocket churn with zero
+lost samples. The largest sample location was `_raw_spin_unlock_irqrestore`
+(25.42% and 28.11%), with the HTTP stack predominantly under the TCP
+receive/wakeup path. IRQ-disabled intervals can accumulate at IRQ restore,
+so these shares do not measure spinlock instruction cost. WebSocket also
+showed allocation samples, including `aligned_alloc` in receive coroutine
+paths. The next candidate starts the private WebSocket receive buffer empty.
+Complete plaintext frames can use provided buffers and skip a private 1 KiB
+allocation. Existing `prepare()` calls still allocate storage for pending
+bytes, fragmented frames and single-shot reads. No reactor flags changed.
+
+The existing WebSocket frame test passed in Release. The experiment uses
+the same two binaries across 4/8/16 workers, compares only io_uring, and
+includes same-binary controls. Frozen executables, raw logs and compressed
+profiles are under `/home/cnetmod-ubuntu-http/results`.
+
+The HttpArena WebSocket validator passed all 21 cases across the three
+worker counts. Short-connection load completed 27 scored samples with no
+reported connect, read or timeout errors. Throughput and CPU per response
+are the medians of the paired percentage changes.
+
+| Workers | Candidate throughput | Candidate CPU/response | Baseline A/A throughput |
+|---:|---:|---:|---:|
+| 4 | −6.68% | +5.17% | −9.57% |
+| 8 | −7.94% | +8.35% | −14.06% |
+| 16 | −27.22% | +37.41% | −18.45% |
+
+The baseline variance makes these point estimates unsuitable as the effect
+of the allocation change. At 16 workers, the candidate nevertheless fell
+below both baseline measurements in every block. The change was reverted.
+The related ordinary-WebSocket and HTTP churn screens were stopped after
+that decision. No part of this experiment was integrated or scored on the
+leaderboard.
+
+## 2026-11-27 — Request-path review and HTTP/2 multiplexing
+
+The review followed accept, I/O submission, protocol dispatch, handler
+execution, response write, and connection retirement. The highest-value
+change was an architectural difference between HTTP/2 request shapes.
+
+| Path | Observed structure | Decision |
+|---|---|---|
+| Accept and io_uring | Workers own their acceptor and reactor. Each admitted connection still schedules a task and can wake that same worker. | Measure per-accept batch notifications before changing dispatch fairness. |
+| HTTP/1.1 | The cleartext entry reads into an 8 KiB protocol-detection buffer, then feeds the initial bytes into parser-owned storage. | Keep the fragmented HTTP/2 preface contract and move ownership only if the entire receive flow can share it. Prior initial-buffer experiments regressed. |
+| HTTP/2 | HEADERS with END_STREAM avoid persistent stream allocation, including requests whose handlers later suspend. Those async handlers were awaited in the connection reader. Requests with buffered DATA already had a child-task path. | Schedule detached async requests as connection-owned children. Keep completed synchronous requests on their existing inline path. |
+| HTTP/3 and QUIC | Sharded UDP ingress processes datagrams in batches. A complete synchronous request can run inline; asynchronous or incomplete streams are handed to a connection-owned task. | Preserve the current owner and batch boundaries. |
+| WebSocket | HTTP upgrade hands buffered bytes to the connection, and provided receive buffers survive until their borrowed writes complete. | Treat HTTP-to-WebSocket handoff and receive retirement as one lifecycle when changing them. |
+| Gateway | The proxy already leases an upstream connection and transfers response ownership. Connection acquisition and the upstream exchange have distinct deadlines. | Fix downstream multiplexing first. Measure lease wait and upstream service time separately before merging those stages. |
+
+HTTP/2 now records stream state only when an async header-only child needs
+it, bounds those children by the advertised stream limit, and releases a
+slot when the child unwinds. The response writer checks that the stream is
+still open before emitting streaming headers. HPACK encoding now runs in
+the same critical section as frame enqueue so another stream cannot publish
+dependent headers first. All reader exits settle connection-owned tasks.
+
+The existing python-h2 interop suite sends a delayed stream and a fast
+stream on the same connection. The same test fixture is compiled for
+baseline and candidate. The baseline completes stream 1 before stream 3;
+the candidate completes stream 3 before stream 1.
+
+Ubuntu 24.04.5 on WSL2, Clang 23.1.4 Release with ThinLTO and io_uring.
+Three rotated A/B/A blocks per row. The delayed test used 16 connections,
+32 streams per connection and 4,096 requests per sample with a 10 ms handler
+wait. The synchronous profile used 256 connections and 32 streams per
+connection with a one-second warmup and four measured seconds.
+
+| Workers | Delayed RPS, baseline → candidate | Sync throughput A/B | Sync throughput A/A |
+|---:|---:|---:|---:|
+| 4 | 1,580 → 46,369 | +4.70% | +4.01% |
+| 8 | 1,581 → 46,652 | −4.55% | −14.19% |
+| 16 | 1,583 → 46,829 | −7.16% | +3.18% |
+
+The delayed result approaches the configured concurrency ceiling. Its
+same-binary control differed by at most 0.10% across the three row medians.
+The synchronous results are paired medians, with substantial variation
+between control runs. The 8- and 16-worker rows do not clear the acceptance
+gate. This is a verified multiplexing improvement and a local candidate.
+No release or leaderboard change is inferred. All 54 measured runs reported
+zero failed, errored or timed-out requests. HTTP/1.1 mixed short connections,
+WebSocket short connections and the seven-case WebSocket validator passed
+the focused 8-worker smoke checks. H3 and the Gateway stack were reviewed in
+source and were outside this measurement.
+
+The only build directory was `/home/cnetmod-ubuntu-http/build` (223 MiB at
+the end of the run). Final logs and checksums are in its sibling `results`
+directory under `h2-verified`.
+
+### Acceptance decision
+
+The maintainer accepted the measured `h2-fast` tradeoff for this change.
+An asynchronous handler waiting on one stream should let other streams
+on the same connection proceed. The regression test and delayed workload
+verify that behavior. The table retains the synchronous results and their
+controls. At four workers the absolute medians were 5,356,984 and 5,112,272
+req/s. The reported +4.70% is the median of the three within-block changes,
+while the same-binary control moved +4.01%. Treat that row as inconclusive
+for a synchronous throughput gain.
+
+Keep the multiplexing change locally. This decision applies to its measured
+`h2-fast` tradeoff. The existing acceptance criteria still apply to other
+changes and profiles.
+
+## 2026-11-09 H4 — HTTP/1 header SIMD evaluation
+
+### Conditions and correctness
+
+The source baseline is `1852b45d`. Reuse the Clang 23.1.3 Release build with
+`x86-64-v3`, ThinLTO, mold and mimalloc. Binaries execute from
+`/tmp/cnetmod-header-scan-20261109` on WSL's native filesystem. Only one load
+generator runs at a time. An isolated network namespace keeps loopback traffic
+away from the host proxy. Server masks are CPUs 0–3, 0–7 and 0–15 for 4/8/16
+workers; generator CPUs are 16–31. Host power settings are untouched.
+
+The request parser previously searched for CRLF and then searched the header
+line for its first colon. Candidates share a vector load between these searches.
+They preserve existing header validation, whitespace handling, lone-CR handling,
+message ownership and framing. Incomplete lines need no colon result, so the
+tail search is skipped until CRLF exists. Loads are bounded by received bytes.
+
+Add three regression tests covering header lengths 1–130, all two-part input
+splits, varying request-line alignment, a missing colon followed by a valid
+header, additional colons in values, lone CR bytes and pipelined requests.
+The first candidate passed parser (33), response (30), router (31) and SSE (15)
+tests. Later candidates rerun the expanded parser tests before measurement.
+
+### Rejected per-line AVX2 candidate
+
+The existing complete-parser benchmark alternates 8 headers with 24-byte values
+and 32 headers with 72-byte values. Each parse case runs 400,000 iterations.
+Three paired processes alternate baseline/candidate order on CPU 0. Median
+paired elapsed-time changes were -17.03% for complete parsing, -2.56% for
+31-byte fragments and -17.83% for a reused parser with indexed lookups.
+All result checksums matched.
+
+The official mixed GET/Content-Length POST/chunked POST templates use 512
+connections, 16 generator threads and 8-second measured intervals following
+warmup. Three paired rounds produced the following throughput changes.
+
+| Workers | Pair 1 | Pair 2 | Pair 3 | Paired median |
+|---:|---:|---:|---:|---:|
+| 4 | -0.07% | -1.76% | +3.19% | -0.07% |
+| 8 | -14.30% | -3.55% | -1.56% | -3.55% |
+| 16 | -2.40% | -24.78% | -5.60% | -5.60% |
+
+Reject this candidate under the cross-worker gate. The local parsing benefit
+does not establish an end-to-end benefit. Large process-to-process variation
+also prevents attributing the full regression magnitude to AVX2.
+
+### Rejected per-line 128-bit candidate
+
+Keep the same `x86-64-v3` compiler contract and change only the scanner to SSE2
+intrinsics. The measured file has no `-mno-avx2` override. Local paired medians
+were -8.98% complete parsing, +0.27% fragmented parsing and -10.23% reused
+parsing time. Mixed-request throughput medians were +0.49%, -0.84% and +2.94%
+at 4/8/16 workers.
+
+The independent eight-worker repeat failed the gate. All three pairs were
+-34.80%, -62.83% and -1.80%, with a six-process range of 169%. Binary hashes
+matched the first comparison. Preserve these samples and reject the candidate;
+the magnitude cannot be treated as a stable ISA effect.
+
+The official seven-target JSON/TLS rotation used wrk with 4,096 connections,
+eight generator threads, two seconds warmup and six measured seconds.
+Three-pair throughput medians were +22.97%, +2.43% and +3.52% at 4/8/16 workers,
+with CPU/request medians -18.72%, -2.46% and -3.41%. These observations cannot
+override the failed mixed-request repeat. Every measured wrk run had no socket
+errors or non-success response reports.
+
+### Block bitmap candidate
+
+Per-line vector scans can repeatedly load bytes belonging to following headers.
+The third candidate retains CR/colon masks for a whole vector block across
+header lines. Its state lives only inside one `consume()` call and borrows the
+stable parser input. Subsequent receives build a fresh scanner. This candidate
+uses AVX2 under the existing compiler contract, SSE2 on baseline x86 and the
+existing generic searches elsewhere. Boundary and fragmentation tests pass.
+Its end-to-end measurements follow.
+
+| Workers | Mixed-request RPS median | JSON/TLS RPS median | JSON/TLS CPU/request median |
+|---:|---:|---:|---:|
+| 4 | -0.19% | -6.82% | +7.29% |
+| 8 | +0.50% | +4.47% | -4.17% |
+| 16 | +3.20% | +5.77% | -3.71% |
+
+The four-worker TLS pairs were -6.82%, +24.68% and -48.09%. The eight-worker
+mixed-request pairs were +0.50%, -1.36% and +45.56%. Preserve the complete
+matrix, including these large deviations. Reject the block candidate because
+it also failed the cross-profile gate. All three explicit SIMD implementations
+were removed. No CPU target option, ISA requirement or leaderboard projection
+was added. This closes H4 as a rejected experiment.
+
+Raw scripts, immutable binaries, source snapshots, checksums, test output and
+all measurement rounds are in `/home/cnetmod-header-scan-20261109`. Directories
+`first`, `avx2`, `sse2`, `http1`, `http1-sse2`, `http1-sse2-repeat8` and `tls`
+retain the superseded comparisons without filtering out slow rounds.
+The `block`, `http1-block`, `tls-block` and `sources` directories hold the third
+candidate. Each SIMD candidate passed its boundary tests before timing.
+
+## 2026-11-09 H5 — Incremental request/response line scanning
+
+### Implementation and regression coverage
+
+During H4 review, incomplete request lines and header lines were found to scan
+their complete retained prefix on every receive. A long field arriving in small
+fragments therefore repeatedly searches the same bytes. The response parser
+has the same behavior for status lines and headers.
+
+Add one scan offset to each parser and a shared implementation-only CRLF
+helper. After an incomplete search, keep the final byte as overlap for a split
+CRLF. After finding a complete line, clear the offset. Message reset clears it
+as well. The offset is relative to the unread line, so response-buffer
+compaction preserves it. Keep the existing libc search and CPU target contract.
+Each receive searches newly appended bytes plus at most one previous byte.
+
+Two more regression tests cover bytewise long request/status lines, long
+headers, reset during an incomplete line and response compaction with a partly
+scanned header. Empty receives are included. The expanded parser suite has 35
+tests. Public method signatures and header/body ownership are unchanged.
+Each parser gains one `std::size_t` field.
+
+### Rejected measurement and corrected build
+
+The first extended benchmark comparison produced identical binary hashes.
+Restoring source with `Copy-Item` had retained an older timestamp, so Ninja did
+not rebuild the candidate. This was an A/A comparison and all its numbers are
+excluded. Its logs are retained in `invalid-aa`.
+
+Refresh the implementation and module-interface timestamps, rebuild both the
+library and consumers, and verify distinct hashes before the corrected run.
+The extended baseline benchmark hash is
+`b1927e6d13e73022cf43b814496b5c80a5820aa011b3ad8228207ba696b7cf48`.
+The corrected candidate benchmark hash is
+`4789f0f559437dd439330fca8cd41935031ba42ba759c40823eb72de7a825402`.
+The baseline includes the same extended benchmark source with the original
+parser implementation.
+
+### Local parsing measurements
+
+Use the same H4 compiler, allocator, CPU mask and alternating process order.
+The long-header benchmark has one 8KiB extension value and 2,048 requests per
+fragment size. Every request must complete and preserve the full field value.
+All expected checksums match.
+
+| Fragment bytes | Baseline ns/request, rounds 1/2/3 | Candidate ns/request, rounds 1/2/3 |
+|---:|---|---|
+| 1 | 218010 / 219327 / 218440 | 62853 / 62953 / 62086 |
+| 31 | 7255 / 7310 / 7319 | 2213 / 2205 / 2187 |
+| 4096 | 299 / 302 / 362 | 245 / 249 / 245 |
+
+The one-byte fragment case improves about 71% in all three pairs. The 31-byte
+case improves about 70%. These measurements concern a long, fragmented header;
+they do not predict HttpArena's ordinary request throughput. Existing short
+field benchmark paired medians are about -3.7% complete parsing time, +0.75%
+for 31-byte fragments and +0.90% reused parsing time.
+
+The raw directory is `/home/cnetmod-header-scan-20261109`. The `incremental`
+directory contains the valid local comparison. Network comparisons, final
+correctness checks and disposition follow below.
+
+### End-to-end comparisons and compact cursor
+
+The first cursor implementation failed the retention gate despite its
+fragmented-header improvement. A second version stores a bounded `uint16_t`
+cursor beside the parser's trailing flags. A compile-time check constrains
+`max_header_size` to the cursor's range, and oversized incomplete inputs clamp
+the saved offset before returning the existing header-limit error.
+
+A separate layout check compares the original class declarations to the new
+classes under the same standard library. Both versions measure 400 bytes for
+the request parser and 144 bytes for the response parser on this x64 build.
+The compact implementation therefore adds no parser-object storage here.
+This is a layout observation, without a claim that layout caused earlier
+timing differences.
+
+| Cursor version | Workers | Mixed-request RPS median | JSON/TLS RPS median |
+|---|---:|---:|---:|
+| size_t | 4 | -0.01% | +11.02% |
+| size_t | 8 | -2.86% | +2.45% |
+| size_t | 16 | -1.56% | -7.06% |
+| Compact uint16_t | 4 | -3.43% | -10.47% |
+| Compact uint16_t | 8 | +6.43% | +5.69% |
+| Compact uint16_t | 16 | -3.12% | -10.59% |
+
+Each table entry includes all three paired rounds. The raw process variation
+is large. For example, compact-cursor four-worker TLS pairs are +59.21%,
+-24.11% and -10.47%. These numbers describe the observed comparisons and
+cannot establish that the cursor caused changes of this magnitude.
+Both cursor implementations nevertheless failed the declared retention gate.
+
+Remove both implementations and restore the original parser source and module
+interface. This closes H5 as a rejected experiment. Retain the five added
+regression tests, the extended long-header benchmark and these records.
+H4/H5 produce no retained framework speedup or projected leaderboard change.
+The raw source snapshots and candidate binaries remain available for review.
+
+The compact benchmark hash is
+`875bee120194c7ad6f1d639e860eb1366a2c5f8905c2fe0df4840a7ee1c80632`.
+Directories `http1-incremental`, `tls-incremental`, `packed`, `http1-packed` and
+`tls-packed` retain the two complete network comparisons. The final benchmark
+exit check requires the exact expected checksum for every long-header case.
+
+### Final restoration checks
+
+After restoring the original implementation, rebuild the normal adapters and
+all focused test executables. All 111 tests pass across parser (35), response
+(30), router (31) and SSE (15). The stream-write executable passes its
+partial-write, backpressure, cancellation and closed-peer checks. The extended
+benchmark also completes with every expected long-header checksum.
+
+The restored adapters pass the 4/8/16-worker h2c, H2 TLS and H3 smoke matrix
+with 90,000 successful requests, 21 official WebSocket checks and six gRPC
+plaintext/TLS checks. These are correctness checks on the restored code.
+They are not performance results for a retained candidate.
+
+The gcannon comparisons save CPU/request and latency output, with system
+memory snapshots rather than per-process RSS. The wrk comparisons also save
+process RSS and p99; wrk does not provide p99.9 here. No rejected experiment
+is treated as a complete release performance report.
+
+Temporary adapter CMake additions are removed after testing. Normal adapter
+configuration is restored. Skill guidance now requires cross-profile parser
+checks, explicit A/A labeling and verification that the intended source was
+rebuilt. Regenerate `AGENTS.md` and pass its synchronization check. No changes
+from H4/H5 were committed or pushed.
+
+The restored normal server matches the original baseline byte for byte. Both
+hash to `45333cab1622ab6409dfe4106046d6b6c1329542630ad4d2fe3a3da828772bec`.
+
+## 2026-11-16 J4 — JSON short-string encoding
+
+### Source and measured hotspot
+
+Continue in the existing performance worktree at `1852b45d`, matching the
+source tree on remote develop. Preserve all uncommitted H4/H5 records and
+tests. The main checkout contains unrelated work on another branch.
+
+The adapter remains pinned to HttpArena `2802675ec6a52cb256fd4c6e47f2869e31ecfe04`.
+On 2026-11-16, upstream HEAD is
+`35e43f2278dee562a6c8f4418cc3be9eb9b313fd`. The dataset, JSON-H2C URI list,
+JSON/TLS rotation and first gzip request have identical Git blob hashes in
+both revisions.
+
+An initial floating-point hypothesis was excluded after reading the adapter's
+DTOs and official dataset. Prices, totals and ratings use integers here.
+The JSON-H2C profile recorded 9,552 cpu-clock samples with none lost. The
+largest userspace leaf was `json::detail::append_string`, at 13.56% self CPU.
+The complete perf tool has ELF and DWARF support. Hardware instruction events
+are unavailable in this WSL kernel.
+
+### Candidate and boundary checks
+
+For ordinary ASCII strings up to 16 bytes, combine validation and copying with
+fixed-width, bounded loads and overlapping tail words. The writer advances
+only after validation succeeds. Longer values validate before a bulk copy.
+Escaping and UTF-8 rejection continue through the existing implementation.
+The change is private to `src/utils/json/json.cpp`, with no ISA selection,
+new public API or per-thread cache.
+
+Two earlier local candidates were removed before network measurement. The
+first added a stable 1.39% cost to the nine-byte UTF-8 microbenchmark. Removing
+the extra entry branch resolved that case, but copying prefixes speculatively
+for long strings increased the 64-byte escaped/UTF-8 cases. Limit the fused
+copy to short strings to avoid that extra work.
+
+The final local candidate passes ten writer tests and five template tests.
+New coverage compares every byte value at every position for lengths 1–32
+against `nlohmann::json::dump()`, including matching rejection errors. A Linux
+guarded-page test exercises lengths 0–65 at both boundaries of the accessible
+page. Existing randomized Unicode and escaping checks also pass.
+
+The full-content-hash microbenchmark serializes 32 strings per request. Its
+three alternating baseline/candidate runs show ordinary-string elapsed-time
+changes of -38.37%, -30.80%, -20.50% and -19.86% at lengths 2, 5, 9 and 13.
+All 18 length/content medians remain below 1% regression. The long-string
+measurements stay close to their baseline and are not claimed as gains.
+
+### Network method and first completed comparison
+
+Use Clang 23.1.3 Release, x86-64-v3, ThinLTO, mold and mimalloc. Execute from
+`/tmp/cnetmod-json-strings-20261116` in an isolated Linux network namespace.
+Server masks use the first 4/8/16 vCPUs; generators use CPUs 16–31. No power
+or proxy settings are changed. Only one generator runs at a time.
+
+First save the ordinary same-binary paired calibration. The comparisons then
+use three balanced four-run blocks, ABBA / BAAB / ABBA. Each process receives
+one second of warmup and four measured seconds. A/A assigns both labels to
+the same original executable. A/B checks that the binaries differ before
+starting. Compare the two A and two B measurements within each block, retain
+every block and record CPU/request, RSS and available latency/error output.
+Every process also compares all seven response bodies to the original.
+
+The first completed four-worker JSON-H2C A/A block changes are +0.67%, +3.55%
+and -3.13%. The corresponding A/B blocks are +5.97%, +13.87% and +10.67%,
+with a throughput median +10.67% and CPU/request median -9.39%. All requests
+succeed and response bytes match. These are local observations; the control
+samples are not a statistical confidence bound or a published score.
+
+Profiling and initial calibration are under
+`/home/cnetmod-json-floats-20261116`. The implemented string experiment, source
+snapshots, immutable binaries, full-content microbenchmarks, boundary tests,
+balanced runs and reporting scripts are under
+`/home/cnetmod-json-strings-20261116`. Further completed checks and disposition
+are appended below.
+
+### Completed initial network matrix
+
+Each entry below is the median of three balanced four-process blocks, with
+two runs per label. CPU changes use server CPU seconds divided by completed
+requests. A/A is the same original executable under both labels; its largest
+absolute block movement is diagnostic variation, not a confidence interval.
+
+| Profile / driver | Workers | A/A median RPS | Largest absolute A/A block | A/B median RPS | A/B median CPU/request |
+|---|---:|---:|---:|---:|---:|
+| JSON-H2C / h2load | 4 | +0.67% | 3.55% | +10.67% | -9.39% |
+| JSON-H2C / h2load | 8 | +2.20% | 7.57% | +6.37% | -5.89% |
+| JSON-H2C / h2load | 16 | -3.05% | 6.89% | +3.80% | -3.90% |
+| JSON/TLS / official wrk Lua rotation | 4 | -14.43% | 21.10% | +18.29% | -15.80% |
+| JSON/TLS / official wrk Lua rotation | 8 | +0.20% | 12.93% | -0.96% | +1.35% |
+| JSON/TLS / official wrk Lua rotation | 16 | +2.45% | 16.14% | -5.31% | +1.74% |
+| Compressed JSON / corrected gcannon | 4 | -2.45% | 5.91% | -2.58% | +2.80% |
+| Compressed JSON / corrected gcannon | 8 | +4.75% | 5.74% | +2.71% | -2.61% |
+| Compressed JSON / corrected gcannon | 16 | -1.31% | 11.76% | +4.28% | -4.26% |
+
+All nine JSON-H2C A/B blocks improve, but the eight-/sixteen-worker changes
+overlap the observed control variation. Four-worker H2C has the clearest
+separation in this sample. The TLS and compression rows do not establish a
+cross-profile pass; retain their unfavorable rows as well as the favorable
+ones. No figure here updates a published score or projected rank.
+
+### Compression driver diagnosis
+
+The unmodified gcannon executable at `11c802b` reports read errors against the
+original server too. One original-server run completed 625,239 responses with
+12 read errors. Instrumented traces show an old CQE byte count paired with
+buffer contents already replaced by a shorter response. liburing's
+`io_uring_buf_ring_add()` indexes `tail + buf_offset`; gcannon's single-buffer
+return advances the tail and also increments the relative offset. Fix only
+that return offset to zero in a separate local driver copy. Leave its batch
+initialization unchanged. The first diagnostic rerun completes 640,203
+responses with no errors, and all 72 processes of the corrected compression
+matrix complete without read errors or unexpected status codes.
+
+The framework's own `io_uring_buffer_ring::release()` already uses offset
+zero. Do not change the server to compensate for the driver's overwritten
+buffers. Preserve the failed original runs and identify the corrected driver
+in every report. The raw templates offer `gzip, br`; these runs negotiate
+Brotli, and the per-process oracle now uses that exact offer and checks `br`.
+The earlier gzip-only oracle and errored driver runs are diagnostic records,
+not accepted performance results.
+
+### Correctness gates completed on the candidate
+
+The Release build passes 126 tests: writer 10, template 5, parser 35,
+response 30, router 31 and SSE 15. Stream-write checks also pass partial
+writes, backpressure, cancellation and closed peers. The writer test's
+independent scalar oracle uses `write_document(document, true)`, through the
+framework facade. Compact document serialization shares the optimized writer
+and is not an independent oracle. The JSON abstraction check passes.
+
+At 4/8/16 workers the h2c, H2 TLS and H3 matrix completes 90,000 successful
+requests; all 21 official WebSocket checks and six gRPC/TLS checks pass.
+The candidate server's SHA-256 is
+`c2914baee0a7477840ab918e9138a90bf33f543ff6dce7065dfe213f65f678f2`;
+the original is
+`45333cab1622ab6409dfe4106046d6b6c1329542630ad4d2fe3a3da828772bec`.
+The rebuilt server matches the immutable candidate used in the comparisons.
+
+### Additional diagnosis and final disposition
+
+To separate TLS connection establishment from the measured interval, an
+additional diagnostic uses h2load in HTTP/1.1 mode with 4,096 clients, eight
+driver threads, the same seven URI cases, two seconds of connection warmup and
+six measured seconds. Server CPU is sampled from the first main-phase marker
+through driver completion. Phase timestamps are retained; completed intervals
+span about six seconds. This changes the load generator, so it is not a
+replacement for the official wrk profile.
+
+At four workers its A/A throughput median is +10.49%, with a largest control
+block of +24.93%; its A/B median is -13.56%. At eight workers the completed A/A
+median is +3.92%, with a largest block of +9.83%. Sixteen-worker A/A has two
+completed blocks (-1.90% and +5.27%) when diagnostics are stopped. No
+eight-/sixteen-worker A/B median is available. Preserve the unfinished row as
+interrupted, not as a server failure. An earlier harness assertion counted
+only seven end markers because h2load's concurrent stdout interleaved text;
+that attempt is archived under `invalid-tls-marker-accounting` and excluded
+from CPU comparisons. No framework code was changed for it.
+
+These controls do not support a one-percent network decision. Nevertheless,
+the existing acceptance contract rejects a candidate whose related-profile
+medians exceed that regression threshold; uncertainty does not turn it into
+a pass. **Reject J4 and restore `src/utils/json/json.cpp` to `1852b45d`.**
+Keep the independent oracle and guard-page tests. Stop further load after the
+decision, including the queued compression and official-TLS repeats. Do not
+select favorable repetitions or advance a projected rank. The candidate
+source and binaries remain archived for review.
+
+An independent blocking-socket reader then verifies 7,000 Brotli responses
+from each immutable binary across alternating short and long JSON bodies:
+exact Content-Length, exact encoded body and no trailing bytes. All 14,000
+responses pass. This corroborates the driver diagnosis without using its
+provided buffers or HTTP parser.
+
+The additional Gateway smoke uses the existing nginx HTTP/3 image with a
+small local configuration, a real HTTP/1.1 upstream, HTTP/2 TLS and HTTP/3
+frontends, and the stable compression cache enabled. At each of 4/8/16 backend
+workers, all seven compressed bodies match the direct backend; 10,000 H2 and
+10,000 H3 requests succeed (60,000 total). This is a correctness smoke, not the
+official scored Gateway load. The first harness attempt mounted a read-only
+configuration that the image's worker-tuning entrypoint tried to rewrite;
+invoke nginx directly with the matching explicit worker count instead. Also
+stop the proxy before replacing its backend so test teardown does not create
+upstream-close errors. Retain initial harness diagnostics separately. The
+final run has two expected early readiness probes before the backend starts;
+the measured request logs have no failures or unexpected statuses.
+
+Temporary diagnostic processes and the nginx container are stopped. Restore
+the adapter's original CMake file byte for byte, touch its timestamp and
+regenerate its normal targets. Rebuild and rerun the focused suites against
+the restored production implementation before closing the worktree check.
+No commit, merge, push or official issue/comment is performed in this task.
+
+Closure check: the restored production implementation passes the same 126
+tests and stream-write checks. Its rebuilt server SHA-256 is exactly the
+original `45333cab1622ab6409dfe4106046d6b6c1329542630ad4d2fe3a3da828772bec`.
+The original adapter CMake file has no Git diff, its temporary backup is
+removed, and normal server/H3 targets regenerate and build successfully.
+`generate_agents.py --check`, `check_json_boundary.py` and `git diff --check`
+pass. No benchmark process or test proxy container remains. J4 is closed;
+the production JSON implementation has no retained change.
+
+## 2026-11-16 D1 — HTTP/2 asynchronous handler ownership
+
+### Evidence and candidate boundary
+
+After closing J4, inspect the other leaves in the existing 9,552-sample
+JSON-H2C profile. Compression middleware callable clone and destruction appear
+as separate CPU leaves (0.86% and 0.59%), alongside allocator work. The adapter
+captures the compression middleware in its asynchronous JSON route. Reading
+`router::match()` confirms that it copies both registered callables into the
+owning result. H1 and the H2 synchronous adapter already use the internal
+borrowed result.
+
+Change only the H2 asynchronous adapter to use `match_borrowed()` and small
+`std::cref` wrappers. The registered handler remains owned by the router. Route
+registration must finish before serving, as already required for H1. Preserve
+the public owning `router::match()` API, route parameters, metadata, body-stream
+limits, fallback handlers and middleware execution. No new public API,
+configuration switch, request cache or response shortcut is introduced.
+
+Extend the existing H2 server exercise with a handler holding a large copy
+observer, both with and without middleware. Reset its observer after route
+registration. The handler suspends via `post_awaitable`, then verifies endpoint
+metadata is still available. Both cases complete with zero handler copies.
+The Release suites pass 124 tests: H2 stream 13, router 31, parser 35,
+response 30 and SSE 15. The stream suite also covers shutdown with pending
+reads/writes and protocol flow-control behavior.
+
+### Measurement setup
+
+Use the same Clang 23.1.3 Release, x86-64-v3, ThinLTO, mold and mimalloc
+configuration. Only one generator runs; execute immutable binaries from
+`/tmp/cnetmod-h2-dispatch-20261116` in an isolated loopback network namespace.
+Use 4/8/16 server workers on CPU prefixes and generators on CPUs 16–31.
+Start with the official seven-case JSON-H2C URI list, 256 connections, 32
+streams, eight h2load threads, one warmup second and four measured seconds.
+Use ABBA / BAAB / ABBA blocks, saving all three blocks and matching A/A
+controls, response bytes, CPU/request, RSS and driver errors.
+
+Original SHA-256:
+`45333cab1622ab6409dfe4106046d6b6c1329542630ad4d2fe3a3da828772bec`.
+Candidate SHA-256:
+`de170568af2d110b8cce2db378e7977067774837bab91784d8ca10ea0b5f2feb`.
+Sources, scripts, focused logs and raw measurements are archived under
+`/home/cnetmod-h2-dispatch-20261116`. The disposition is recorded below after
+the performance gates; the copy-count result alone is not a throughput claim.
+
+### Initial 256-connection result and expanded gate
+
+| Workers | A/A median RPS | Largest absolute A/A block | A/B median RPS | A/B median CPU/request |
+|---:|---:|---:|---:|---:|
+| 4 | -0.54% | 2.85% | +3.38% | -3.45% |
+| 8 | -3.81% | 5.96% | +4.61% | -4.68% |
+| 16 | +0.61% | 7.92% | +1.78% | -1.93% |
+
+All three worker medians improve, but the eight-/sixteen-worker gains overlap
+control variation. Save them as local observations, not a published gain.
+The 256-connection JSON exercise is diagnostic: the official JSON-H2C rows
+use 1,024 and 4,096 connections. It does not replace either official row.
+
+The expanded matrix therefore starts with those two connection counts, then
+the static-H2 rows at 256/1,024 and baseline H2 TLS/cleartext controls. For
+each case, use three single-pair rounds ordered AB / BA / AB at every worker
+count, plus matching same-binary controls, the unchanged four-second duration
+and one-second warmup. These are separate samples from the initial four-run
+blocks; do not pool them. Static checks additionally compare all 20 identity
+response bodies. Stop the candidate if any completed related-profile RPS
+median regresses beyond the retention threshold. Keep every attempted row.
+
+### Reject the wrapper variant; remove the wrapper itself
+
+The completed 1,024-connection A/B medians are -2.20%, +2.12% and -5.44%
+at 4/8/16 workers. CPU/request changes are +2.25%, -2.26% and +5.20%.
+The sixteen-worker A/B blocks are all negative (-5.44%, -2.13%, -5.89%).
+Reject this variant and stop the expanded queue before starting another
+profile. Its favorable 256-connection diagnostic does not overrule this gate.
+Controls remain noisy, so do not claim that wrapper overhead explains the
+whole difference.
+
+Inspection confirms that the temporary `std::function` reference wrappers
+still introduce type-erased call/cleanup machinery. A second candidate
+removes these wrappers too: the H2 adapter holds direct pointers to registered
+handlers and owns a fallback function only for unmatched requests. The private
+`execute_chain()` takes a `const handler_fn&`, since it invokes rather than
+reassigns the handler. H1 callers remain valid without adapters. Public module
+APIs and class layout remain unchanged.
+
+Keep the first variant's source and executable under `v1/`; retain all its raw
+logs at the original experiment root. Measure the direct-pointer candidate
+separately under `/home/cnetmod-h2-dispatch-direct-20261116`, starting with the
+1,024-connection gate. Its baseline is explicitly the original
+`45333cab...772bec`, not the rejected wrapper executable. Verify the full hash
+before every matrix. No compiler or performance process runs concurrently.
+
+The direct-pointer variant passes the same 124 focused tests, including the
+renamed synchronous/asynchronous dispatch exercise and both zero-copy-count
+cases. Its executable hash is
+`68b05cd71baff3e1e112d6a8873e23e03ca12fd734cdfdc6bba5df5abc024035`.
+The original remains `45333cab...772bec`; assert that full original hash in
+the new runner before using it as a baseline.
+
+For this variant use the original balanced four-run blocks, ABBA / BAAB /
+ABBA, starting directly at 1,024 connections. The first variant's shorter
+three single-pair sequence has two AB pairs and one BA pair. Its sixteen-worker
+A/A rows favor whichever process ran first, so that sequence does not cancel
+within-pair drift. Keep its measurements and rejection, but do not use those
+negative medians to infer the exact cost of a reference wrapper. The new
+matrix has equal first/last exposure within every block and is reported
+separately. Run an A/A control for its primary gate; if that gate passes,
+expand A/B to 4,096 JSON connections, static-H2 at 256/1,024, and the H2
+TLS/cleartext baseline controls. No additional same-binary precision is
+claimed for profiles without their own A/A run.
+
+### Direct-pointer primary gate completed
+
+| Workers | A/A median RPS | Largest absolute A/A block | A/B median RPS | A/B median CPU/request |
+|---:|---:|---:|---:|---:|
+| 4 | +0.02% | 3.36% | +6.13% | -5.92% |
+| 8 | +1.97% | 4.44% | +0.32% | -0.31% |
+| 16 | -2.48% | 9.98% | +1.42% | -1.37% |
+
+All 1,024-connection worker medians pass the initial regression gate. The
+four-worker A/B blocks are +2.77%, +6.13% and +9.16%. Eight-/sixteen-worker
+changes overlap the controls, so they do not establish a precise throughput
+gain. All attempted requests succeed and the seven response bodies match.
+The runner now proceeds to the related profiles; this is not yet a retention
+decision or a new official score.
+
+### D1 final disposition — reject both variants
+
+The direct-pointer 4,096-connection worker medians are +3.32%, +0.50% and
+-2.30%; CPU/request changes are -2.47%, -0.58% and -1.33%. The sixteen-worker
+blocks are -3.72%, +3.92% and -2.30%. CPU/request improves in the median,
+but throughput fails the regression gate, so reject the candidate and stop
+before static/baseline expansion. Do not turn the lower CPU cost into a claim
+of higher throughput or apply a favorable low-concurrency result to all rows.
+
+Restore both server source files and the candidate-specific H2 copy-count
+exercise. Their snapshots remain in `source/` under the direct variant's
+experiment directory. The initial variant and direct-pointer variant retain
+separate original/candidate hashes, scripts and complete attempted matrices.
+No runtime optimization from D1 remains in the working tree. A future retry
+must first account for the 4,096-connection response scheduling/transport
+cost; do not repeat handler-copy changes on copy-count evidence alone.
+
+The next sampled user leaf is integer emission: `append_integer` is 3.37%
+self CPU and libc++'s base-10 formatter is 4.14%. Field-name encoding is
+already cached once per type, HPACK already has a reusable-output overload,
+and core already provides byte buffers. Do not add another key cache,
+encoder framework or buffer class. First check whether an ordinary inline
+hint on the existing integer template removes calls without altering the
+formatting algorithm. Use independent full-content checks and small,
+negative, medium, wide and mixed integer samples before any network test.
+
+## 2026-11-16 J5 — Ordinary integer inline hint rejected
+
+Compare the original JSON module with a single `inline` keyword added to
+`append_integer`. Use the public writer, 64 signed integers or eight records
+with eight numeric fields, and an unsigned-64 maximum-value case. Verify the
+complete output against the independent pretty document backend (the numeric
+inputs and single-letter keys contain no whitespace), then hash every output
+byte for 200,000 iterations. Pin one process at a time to CPU 0. Save three
+alternating process pairs plus matching A/A pairs for every input class.
+
+| Input | A/A median time change | A/B median time change |
+|---|---:|---:|
+| Small positive | +0.22% | +0.15% |
+| Negative | +1.43% | +1.20% |
+| Medium | -0.45% | -0.42% |
+| Signed extremes | +2.14% | -0.81% |
+| Mixed | +0.72% | +0.88% |
+| Numeric DTO records | -3.70% | -2.74% |
+| Unsigned maximum values | -3.72% | -0.05% |
+
+The sampled signed-64 emitter remains out of line at address `0x3a220` with
+size `0x1a4` in both benchmark executables. The unsigned specialization loses
+its standalone symbol, but its whole-output timing stays near unchanged.
+The apparent DTO gain overlaps the larger A/A movement. Reject the hint,
+restore the module interface, and do not spend a network matrix on this result.
+All output/checksum comparisons pass. The benchmark and data are archived
+under `/home/cnetmod-json-integer-inline-20261116`; the temporary adapter
+CMake modification and backup are removed.
+
+The next output-buffer check follows actual caller stacks rather than the
+flat symbol alone: 414 of 9,552 samples are byte-vector insert leaves; 389
+have `session::queue_response_data` as their caller and 25 have
+`session::queue_response`. These are the append-only frame-output path.
+The installed libc++ implements C++23 `append_range()` with a dedicated
+append path, distinct from general-position `insert()`. Check that existing
+standard capability before adding any custom buffer or allocator.
+
+## 2026-11-16 B1 — Append-only frame operation rejected
+
+Replace the two `queue_frame()` insertions and the borrowed-frame header
+insertion with C++23 `append_range()`. The Release build passes 133 focused
+tests (H2 stream 13, HPACK 9, router 31, parser 35, response 30, SSE 15) and
+the stream-write checks. Source and raw data are retained under
+`/home/cnetmod-h2-append-range-20261116`.
+
+The first local cleartext baseline diagnostic has A/B throughput medians
+-1.40%, +0.14% and +5.30% at 4/8/16 workers, with CPU/request changes
++1.39%, +0.11% and -3.41%. The sixteen-worker result contains a +71.82%
+block outlier. Reject the candidate under the four-worker regression gate,
+restore `session.cpp`, and stop further candidate profiles. Do not count this
+as a new framework gain or retain it just for modern syntax.
+
+### Correct the local baseline shape and quantify generator capacity
+
+Re-reading the pinned official `scripts/lib/tools/h2load.sh` shows that H2
+baseline uses 100 streams and `a=1&b=1`; static-H2 offers
+`br;q=1, gzip;q=0.8`. The earlier baseline diagnostic used 32 streams and
+`a=13&b=42`; planned identity static checks would also not match that offer.
+Keep those existing diagnostics and their negative results, but do not label
+them equivalent to the official profiles. The JSON-H2C URI cases and its
+32-stream setting were already correct.
+
+A running snapshot shows the eight-thread generator near 766% CPU while the
+sixteen-worker server is near 644%. Confirm this with an unchanged original
+server, official baseline shape, fixed 16-worker/16-generator-CPU masks and
+three balanced four-process blocks comparing eight versus sixteen generator
+threads. The generator-only throughput changes are +31.67%, +32.54% and
++41.26%, median +32.54%. This is test capacity, not a framework optimization.
+Median generator/server CPU percentages are 772.6%/727.6% at eight driver
+threads and 1519.2%/1159.6% at sixteen. The generator remains close to its CPU
+budget, so this local setup does not establish the server's sixteen-worker
+peak. Reversing the two CPU masks gives median 1474.7%/1211.0%; it does not
+remove the ceiling. Do not infer host P/E-core identities from WSL CPU indices.
+No power settings are changed.
+
+The capacity checks live at `/home/cnetmod-h2-loadgen-headroom-20261116`.
+Every run records the complete driver command, process CPU seconds, wall time,
+server CPU and status. Use sixteen generator threads on the reserved sixteen
+CPUs for subsequent local tests, preserve those counters, and mark any ceiling
+instead of attributing client fluctuations to framework code. A shared
+mimalloc library was built from the vendored source for a possible diagnostic,
+but was not preloaded or used; h2load retains its original jemalloc linkage.
+
+## 2026-11-16 J6 — Use the existing lazy JSON range capability
+
+The next adapter hot path clears a `std::array<item_view, 50>` and fills a
+prefix before every JSON serialization. The framework already implements
+`Sequence` using `std::ranges::input_range`; no new codec API is required.
+A local const-callable projection can produce each DTO value only when the
+existing writer consumes it. Keep the response DTO and field descriptors,
+source dataset, multiplier calculation and per-request encoding unchanged.
+Avoid thread-local mutable scratch and response caching. Validate both the
+temporary element lifetime and the dataset bound before network measurements.
+
+### J6 result — reject the lazy DTO candidate under the TLS gate
+
+Worktree: `E:/github/cnetmod-httparena-gap-closure`, HEAD `1852b45d`.
+Adapter: `E:/github/HttpArena-cnetmod-current`, HEAD `2802675ec6` plus the
+pre-existing compression-cache and gateway edits. Preserve those edits.
+Raw commands, server source snapshots, driver CPU counters, bodies and results:
+`/home/cnetmod-json-lazy-range-20261116`; immutable executables:
+`/tmp/cnetmod-json-lazy-range-20261116`.
+Original SHA256: `45333cab1622ab6409dfe4106046d6b6c1329542630ad4d2fe3a3da828772bec`.
+Candidate SHA256: `8b2f180311cca2a71a0f05d8bb1231fd410a3b6f429f152a7fb8ac4bbecc06d8`.
+
+Clang 23 Release, x86-64-v3, ThinLTO, mimalloc; isolated loopback namespace;
+server CPUs are the first 4/8/16 of 0–15, driver CPUs 16–31. Never compile
+while measuring. H2C uses the official seven JSON URI cases, 32 streams and
+16 generator threads. Each row has three balanced four-process blocks
+ABBA/BAAB/ABBA, one second warm-up and four seconds measurement. TLS uses
+the pinned official rotating Lua with 4096 connections and eight wrk threads.
+These are local comparisons, not a new official result or ranking.
+
+| Profile | Workers | RPS median | CPU/request median | RPS block range |
+|---|---:|---:|---:|---:|
+| JSON-H2C, 1024 connections | 4 | +2.30% | -1.68% | -1.41% to +2.34% |
+| JSON-H2C, 1024 connections | 8 | +0.97% | -1.18% | +0.94% to +6.20% |
+| JSON-H2C, 1024 connections | 16 | +4.17% | -4.00% | -2.89% to +9.81% |
+| JSON-H2C, 4096 connections | 4 | +0.08% | -0.17% | -7.06% to +10.83% |
+| JSON/TLS, 4096 connections | 4 | -2.17% | +0.74% | -4.67% to +2.97% |
+
+All seven response bodies match the old binary at every process startup.
+No reported failed, errored or timed-out H2 requests; no wrk socket/non-2xx
+errors. One original-binary timed H2 run records one more 2xx header than
+completed responses, with zero errors; retain both counters and use completed
+responses for CPU/request. The reporter now identifies that boundary instead
+of treating the extra 2xx header as an HTTP failure. Memory and the latency
+statistics exposed by each tool remain in raw files; these tools do not supply
+every percentile required for an official run, so do not invent them.
+
+Disassembly reduces json_response stack reservation from 0x14f8 to 0x108
+bytes. Nevertheless reject the implementation: TLS exceeds the 1% regression
+gate, and larger-connection results do not establish a reliable gain. Restore
+the adapter byte-for-byte from the pre-experiment backup. Do not run the rest
+of the rejected candidate's matrix or count its favorable H2 rows as retained
+gains. The framework runtime sources remain unchanged by J6.
+
+Correction to the initial bounds note: main() requires dataset.size() == 50.
+The existing public startup therefore prevents the alleged array overflow.
+Three private 100-item fixture attempts exit at that explicit gate; strace
+shows the file was opened and read. They did not demonstrate a JSON parse
+failure. Keep these failed exploratory logs and the correction rather than
+silently treating startup as a successful >50-item test. The new writer test
+covers a const lazy range of 100 DTO prvalues, source changes between writes,
+write/write_to/document agreement, and an empty range without changing the
+adapter's dataset contract.
+
+### Final source and correctness check
+
+Clang 23 Release builds both normal adapter executables and the two temporary
+JSON test targets. JSON writer 11/11 and asynchronous JSON template 5/5 pass,
+including the new lazy-range test and earlier guarded-page/string oracles.
+After restoring server.cpp, the rebuilt normal adapter SHA256 is exactly
+`45333cab1622ab6409dfe4106046d6b6c1329542630ad4d2fe3a3da828772bec`, matching
+the immutable pre-experiment binary. This verifies that no J6 runtime code
+remains. Restore the adapter CMakeLists byte-for-byte and regenerate normal
+targets; retain no temporary harness in the repository. JSON boundary and
+AGENTS generation checks pass. No commit or push is performed this round.
+
+Normal adapter targets rebuilt successfully after CMake restoration (exit 0).
+
+## 2026-11-16 A1 — io_uring kernel submission architecture
+
+### Baseline topology and sample
+
+The established Reactor attempts `COOP_TASKRUN` by default, switches an owner
+thread to `SINGLE_ISSUER | DEFER_TASKRUN`, and attempts ring-descriptor
+registration. Pre-run initialization, environment switches, or kernel rejection
+select fallbacks. The paths do not use SQPOLL. IOPOLL cannot cover stream
+sockets and was excluded. Per-ring actual flags were not logged.
+
+An official-shaped H1 mixed GET/POST run used 16 workers, the corrected
+gcannon raw rotation, 4096 connections, 16 generator threads, isolated
+loopback, server CPUs 0-15 and generator CPUs 16-31. It completed 36,261,629
+responses in 10.00 seconds at 3.63M req/s with no reported failures. A
+task-clock sample captured 155,698 samples with no lost events. The largest
+leaf classes are kernel wake and TCP work (`_raw_spin_unlock_irqrestore`
+5.97%, `tcp_ack` 2.66%, `skb_release_data` 2.44% and
+`__inet_lookup_established` 2.08%). The largest userspace symbols are the
+HTTP/1 connection coroutine (1.94% and 1.07%), parser consume (1.04%) and
+response reset (0.91%). This places the remaining H1 ceiling mainly below the
+application layer.
+
+Raw profile:
+`/home/cnetmod-h1-profile-20261116/h1.data`.
+
+### SQPOLL layouts
+
+The first candidate enabled `IORING_SETUP_SQPOLL` per ring. Four workers and
+their poller threads were restricted to four CPUs: the baseline delivered
+485.42K req/s and the ring-fd-disabled SQPOLL variant delivered 115.30K req/s.
+Five `iou-sqp-*` threads were visible for the four-worker topology, and the
+SQPOLL log recorded 13,965 reconnects. This rejects the layout, but is not a
+complete interleaved experiment and does not isolate CPU competition. The
+process CPU counter also omits the independent kernel polling threads.
+
+The next candidate used the documented shared model: one broker ring with
+SQPOLL, then `IORING_SETUP_SQPOLL | IORING_SETUP_ATTACH_WQ` for each worker
+ring. I also tested plain attached setup without CQSIZE, eager ring creation,
+registered-ring disablement, four-worker and one-worker layouts, and full
+4096-connection H1 load. Every sustained run reached SIGSEGV. GDB observed the
+crash in `io_uring_submit()`, `io_uring_context::ensure_ring()`, and
+`io_uring_context::run_one_impl()`. A one-worker run still crashed, so multiple
+user workers are not required. The illegal access was not decoded, so SQPOLL,
+coroutine frames, user-data, ring lifetime, and integration state remain
+possible causes.
+
+The host is Linux 6.18.54.1-microsoft-standard-WSL2 with liburing 2.15. This
+result does not establish that SQPOLL fails on bare-metal Linux. It only shows
+that this integration has not passed local correctness validation. Restore
+both io_uring source files byte-for-byte; the normal binary again hashes to
+`45333cab1622ab6409dfe4106046d6b6c1329542630ad4d2fe3a3da828772bec`.
+
+Any retry starts with an ASAN/debug localization, actual per-ring flags, poller
+CPU accounting, and complete variant snapshots. Process sharding with one ring
+per process or shared ATTACH_WQ on bare metal are candidate experiments, not
+verified fixes. Protocol, cancellation, shutdown and repeated-process tests
+must pass before performance collection.
+
+### Receive buffer ring size
+
+The shared receive service provides 256 blocks of 8192 bytes per event loop.
+A temporary `CNETMOD_IOURING_RECV_BUFFERS` selector tested 1024 blocks on the
+same binary and official-shaped H1 load. The four-worker block changes were
+-14.0%, +10.5%, and +10.4%. Server CPU stayed near 383%, driver CPU stayed
+between 350% and 371%, and the first block changed direction. Do not retain
+the larger ring on this evidence. Raw rounds:
+`/home/cnetmod-recv-buffer-ring-20261116/h1`.
+
+The candidate environment selector was removed and both receive and io_uring
+sources were restored before the final rebuild. Low-water, ENOBUFS and requeue
+counters were not captured, and no same-binary A/A was run; RSS stability alone
+does not disprove a memory or receive-pressure effect.
+
+## 2026-11-16 A1 follow-up — decoded receive lifetime failure
+
+This entry supersedes the earlier attribution to WSL, CPU competition or
+shared SQPOLL. Runtime experiments use an independent native source snapshot
+at `/home/cnetmod-sqpoll-investigation-20261116/source`; the maintained checkout
+has no SQPOLL/broker/ASAN/trace implementation added. No parallel load or build
+runs during a measurement, and no power/proxy settings are changed.
+
+### Evidence chain
+
+1. Archived shared-poller executable SHA256 `cacb41cef5bb571025fc199d7dfde1a911b48983332c13d5995497f640db810a`
+   reproduces at `run_one_impl+1713`, an indirect `call *%rcx`.
+   RCX is `0x657079542d746e65`, bytes from Content-Type. Operation storage
+   contains an HTTP response, not a valid completion callback.
+2. Fresh Clang 23 ASAN builds independently reproduce an invalid operation
+   state read during completion dispatch. A diagnostic adds active-operation
+   tracking and receiver lifetime checks, without changing the maintained API.
+3. The first invalid transition is logged directly:
+   `cancel SQ full ... active=true ready=256 space=0`, immediately followed by
+   `destroying active recv` for the same address. The old async_stop returns
+   no_buffer_space without retiring the receive; callers can then free state
+   still referenced by a later kernel CQE. This explains the decoded load crash.
+4. A deterministic regression fills an ordinary, non-SQPOLL SQ with NOPs after
+   starting a live receive. The old stop fails; the test explicitly drains and
+   joins before reporting failure, so it does not itself leave a live receiver
+   dangling. The repair passes eight consecutive full-SQ stop/join cycles.
+
+The corrected archived reproduction is `archived-reproduce-valid.gdb.log`.
+The earlier `archived-reproduce` command used unsupported combined gcannon
+arguments and stopped on timeout SIGINT, not SIGSEGV; it is not crash evidence.
+Do not silently reuse that exploratory core as a valid reproduction.
+
+### Immutable primary variants
+
+`proof-before/` and `proof-after/` each retain server binary, recv implementation,
+io_uring implementation/interface, adapter source, CMakeLists, CMakeCache,
+settings, exact run script, SHA256SUMS and raw output. This fills the traceability
+gap for these new runs; it does not reconstruct missing historical variants.
+
+- Before binary: `d299f4aae0b67568cb14d8e53535290d02bbb45f3fbaf96e6d80b3eb3aa12f6b`.
+- After binary (initial queued repair): `aa289106e612d52bc0c9b1d29b4b50515c9fdcfb281f62698bdd07dfe8c07821`.
+- Actual per-ring flags: `0x10022` (SQPOLL, ATTACH_WQ, liburing NO_SQARRAY);
+  features `0x3ffff`, descriptor registration false.
+- Four server workers on CPUs 0–3, driver on 16–31; corrected official mixed
+  GET/Content-Length/chunked templates, 4096 connections, 16 driver threads.
+- The before run aborts on active receiver destruction. The repaired ten-second
+  run survives, with no ASAN/operation-lifetime report, but records one read
+  error and 965560 reconnects. This is NOT a successful performance run and
+  does not qualify SQPOLL for production. No poller CPU comparison is claimed.
+
+These observations establish this specific lifetime bug, not the cause of
+all earlier unarchived startup crashes. One-worker reproduction still includes
+kernel polling concurrency and cannot exclude lifecycle errors.
+
+### Final implementation and normal path
+
+The first minimal repair put every cancellation through enqueue_cancel.
+It enlarged the stop frame from 152 to 168 bytes and changed submission policy.
+Do not retain it as an optimization. Preserve the original direct cancellation
+and batch flush when an SQE is available; only the SQ-full branch awaits a
+private out-of-line coroutine holding the existing uring_cancel_request.
+The public stop still joins cancellation acknowledgement and terminal receive.
+No new retry facility, public API, lock or SQPOLL switch is introduced.
+
+The final stop frame requests 136 bytes (original 152) in Clang 23 Release,
+x86-64-v3, ThinLTO. These are requested frame sizes, not allocator usable size,
+RSS savings or throughput gains. The helper allocates its own frame only on
+SQ exhaustion. Final normal binary:
+`9858690edc497f7b3fbae2a5901029d92d9e109e722bbe4b67fdecb779442493`.
+Its source/test/binary snapshots are `recv-final-v2.cpp`,
+`test-stream-write-final.cpp`, `server-final-v2` under the investigation root.
+
+### Correctness and local performance boundary
+
+Release protocol suites pass: parser 35, response 30, router 31, H2 stream 13,
+HPACK 9, SSE 15 (133 tests). Stream-write checks pass, including partial writes,
+backpressure, cancellation, closed peer, terminal receiver lifetime and the
+new eight-cycle full-SQ test. The final deterministic test also passes ASAN.
+No eight/sixteen-worker throughput result is available for this repair.
+
+Native `/tmp` executables use the unchanged official adapter, mimalloc,
+Clang 23 Release and the corrected gcannon. Three balanced ABBA/BAAB/ABBA
+four-process blocks use four-second measurements after one-second warm-up;
+server four CPUs, driver 16–31. Profiles use official mixed raw templates,
+4096 connections, and ten messages/requests per connection for the churn rows.
+Each process preserves command, driver CPU, server CPU/request, memory, latency,
+status and errors. No reported network errors in these default-reactor rows.
+
+| Variant/profile, 4 workers | RPS paired median | CPU/request paired median |
+|---|---:|---:|
+| Initial always-queued repair, H1 | -10.35% | +11.72% |
+| Original binary A/A, H1 | -0.45% | +0.64% |
+| Final repair, H1 | -0.90% | +1.22% |
+| Final repair, H1 ten requests/connection | -3.26% | +3.17% |
+| Final repair, WS ten frames/connection | -1.14% | +0.56% |
+
+A/A blocks range from -2.55% to +14.15%, so the local environment cannot prove
+one-percent equivalence. Preserve the adverse rows; do not claim no regression,
+attribute every adverse sample to code, or count the smaller frame as a network
+gain. The correctness repair remains isolated; optional SQPOLL and buffer-ring
+performance candidates are not enabled, and leaderboard projections stay put.
+Raw results: `performance/`, `results.txt`, `performance.sh`, `report.py`.
+
+### Additional setup audit
+
+In installed liburing 2.15, IORING_REGISTER_RING_FDS is an enum constant, not a
+preprocessor macro. The existing #ifdef therefore omits registration in the
+local baseline; its binary does not even contain the registration environment
+key. Previous statements that it was enabled or that disabling it fixed an
+initialization crash are not established for this source/build. An actual
+feature enablement would need a declaration/link probe and owner-thread
+registration/unregistration validation. This repair does not enable that
+separate path. Likewise, kernel-heavy loopback samples do not prove application
+batching/copying cannot reduce kernel work.
+
+No commit or push. Temporary adapter test targets are removed after validation;
+normal build configuration and pre-existing adapter edits are preserved.
+
+Final normal H1/H3 targets rebuilt successfully after exact CMake restoration (exit 0);
+normal H1 SHA256 still matches final v2 above. No temporary CMake target remains.
+AGENTS generation, JSON abstraction boundary and git diff whitespace checks pass.
+
+## 2026-11-16 M3 — close-path gate reopened
+
+User requires HTTP short connections and WebSocket regressions to be resolved,
+variation investigated first, and complete 4/8/16-worker comparisons before any
+submission. No commit/push is authorized. Artifacts are isolated under
+/home/cnetmod-close-path-validation-20261116; executables run in native /tmp.
+
+Baseline SHA256 45333cab1622ab6409dfe4106046d6b6c1329542630ad4d2fe3a3da828772bec;
+previous repair 9858690edc497f7b3fbae2a5901029d92d9e109e722bbe4b67fdecb779442493.
+The current cold helper candidate is 30a8cddcbd82fe7c927aa8df8b7d651e804a9cec5d1704e1d5c12e4f00128206.
+Requested stop-frame size is 160 bytes in this candidate, compared with the
+original 152 and prior repair 136; do not claim that as a memory reduction.
+
+Read-only checks found idle WSL user processes, ample RAM/disk, no proxy route
+in the isolated namespace. The host's existing narrow ephemeral range is not
+changed; a fresh namespace starts with the ordinary 32768–60999 range. The old
+harness enabled only loopback and omitted scripts/lib/system.sh's MTU 1500,
+backlog 65535 and wider port settings. New trials set the official network
+values inside each namespace, reserving the renamed 18080/18082 endpoints.
+These setup differences are real, but TCP counters do not show retransmits,
+listen drops or time-wait exhaustion in the four initial controls, so they
+are not declared the sole cause of throughput variation.
+
+Fixed-work scalar CPU reference, per-thread runtime/runqueue wait, migration
+counts, TCP/procstat counters and driver/monitor CPU are captured per run.
+Four unchanged-server HTTP short-connection controls range 325.3K–377.8K RPS.
+Driver threads migrate roughly 7800–11000 times; server workers remain pinned.
+An independently named driver copy adds only an explicit optional worker
+CPU affinity setting. It preserves the prior receive-buffer correction.
+Three balanced pin/unpin blocks show migrations nearly disappear while large
+RPS differences remain. Reject the claim that migration alone explains it.
+This driver is diagnostic only; the formal matrix retains the original
+corrected driver and records its binary hash.
+
+An unchanged persistent process, pinned diagnostic driver, ASLR disabled for
+both processes, and canonical loopback still ranges 307.3K–325.0K RPS over
+six six-second samples. This narrows the fresh-process spread but does not
+establish one-percent precision. Windows counters are read only: no power,
+priority or affinity settings on the host are changed. One later unchanged
+WS baseline drops from about 319K to 143K while host busy time rises from
+about 49% to 94%; this is correlation, not a decoded cause. Preserve that
+unfavorable baseline and do not call the corresponding +39% block a code gain.
+
+SQPOLL source audit: liburing documents io_uring_sq_ready() as unconsumed
+entries in SQPOLL mode. Existing pending_sqes_ bookkeeping and the reactor's
+pending==0 wait condition can treat published-but-unconsumed entries as
+submission work, causing unnecessary CQ polling under pressure. This is an
+adaptation concern, not a measured explanation of every historical regression.
+liburing's official io_uring_setup manual also explicitly recommends evaluating
+SQPOLL per application rather than treating it as an automatic speed switch:
+https://github.com/axboe/liburing/blob/master/man/io_uring_setup.2
+No SQPOLL code or changed pending-counter semantics are enabled in this repair.
+
+The full cold-candidate matrix uses ABBA/BAAB/ABBA, four process runs per block,
+4096 connections, original GET/POST rotation or WS echo with quota ten, one
+second warm-up and ten-second measurements, at 4/8/16 server workers with
+16 driver threads. All samples, statuses, available percentiles, reconnects,
+CPU, memory and source/binary hashes remain under matrix/. The candidate is
+frozen until the matrix completes; there is no simultaneous compilation/load.
+
+### M3 frozen cold candidate: complete rejection matrix
+
+The completed 72-run matrix compares baseline 45333cab with cold candidate
+30a8cddc. Three balanced blocks per profile/tier, ten seconds measured after
+one second warm-up, with one generator and no concurrent build. Every sample
+passed response/error validation. Paired block medians:
+
+| Profile | Workers | RPS change | Server CPU/request change | Gate |
+|---|---:|---:|---:|---|
+| HTTP ten requests/connection | 4 | -3.19% | +3.08% | reject |
+| HTTP ten requests/connection | 8 | -0.32% | +0.33% | pass |
+| HTTP ten requests/connection | 16 | +0.29% | -0.20% | pass |
+| WS ten frames/connection | 4 | +8.71% | -6.70% | contaminated uplift |
+| WS ten frames/connection | 8 | +3.61% | -2.81% | pass numerically |
+| WS ten frames/connection | 16 | +0.33% | -0.10% | pass |
+
+Reject this candidate overall. The four-worker WS +39.46% individual block
+contains an unchanged baseline slowdown; do not count it as a framework gain.
+Raw data: /home/cnetmod-close-path-validation-20261116/matrix/.
+
+### M3 guided inactive-stop candidate
+
+Uprobes on the immutable cold binary recorded 234,307 async_stop calls during
+the four-worker mixed short-connection diagnostic. All observed active=false
+at entry; zero calls entered cancel_receive_under_pressure. This establishes
+that the fallback was not executing in that sample, rather than proving all
+profiles can skip cancellation. Probe overhead makes this diagnostic only.
+Private closepath trace events were removed after recording; event data and
+script output are preserved under the independent artifact root's probe/.
+
+Split the public lazy coroutine from private stop_active(). An already
+terminal receiver now needs a 128-byte frame, compared with 152 in the old
+binary and 160 in the rejected cold candidate. The compiler otherwise merges
+the child into a 272-byte outer frame, so stop_active is explicitly noinline.
+Active receivers still wait for cancellation acknowledgement and the terminal
+CQE. Calling async_stop() must not inspect active state before the task is
+awaited. The saturation regression now constructs the stop task while the
+receiver is inactive, starts reception, fills SQ, then awaits the earlier task.
+
+Clang 23 Release passed parser 35, response 30, router 31, H2 stream 13,
+HPACK 9 and SSE 15; the stream-write integration checks and the updated
+ASAN regression also passed. ASAN uses the independent diagnostic snapshot
+and is not used for throughput. Production H1/H3 binaries built successfully.
+Frozen candidate f1a871ef070e7dd6a057ae54bba3b05f916031d11df584993fc2c565f8fbcd2d
+is /tmp/cnetmod-close-path-validation-20261116/server-thin.
+
+The new 4/8/16-worker matrix is stored separately in matrix-thin/ and retains
+the same canonical namespace settings, driver, duration and balanced order.
+Its result supersedes neither the failed cold matrix nor the archived baseline.
+Do not claim performance acceptance before all tiers finish.
+### M3 thin-stop matrix rejected; caller cleanup simplified
+
+The complete thin-stop matrix passed HTTP churn at 4/8/16 workers with paired
+median RPS -0.28%/+0.07%/+0.53%, but WS churn was +0.69%/-4.01%/+1.92%.
+CPU/request for WS eight workers increased 4.12%. Therefore reject the split
+coroutine overall; do not integrate it or count its smaller outer frame as a
+network gain. All 72 samples and their unfavorable blocks remain in matrix-thin/.
+
+A follow-up diagnostic on that same immutable binary traced 838,161 WS stop
+calls, all inactive at entry, with no SQ-full helper calls. Although splitting
+can add an active child allocation, the trace does not support attributing
+this measured WS regression to execution of that child. Correct the earlier
+hypothesis rather than presenting it as a decoded performance cause.
+
+A separate 25,600-NOP SQPOLL accounting check used one ring/poller on CPU 0.
+Every one of 200 submissions had published-but-unconsumed entries while the
+userspace unpublished count was zero; max sq_ready=128, CQE errors=0,
+actual flags=0x10006/features=0x3ffff. This demonstrates the bookkeeping mismatch
+behind the reactor's potential unnecessary polling. It does not measure HTTP
+throughput, justify enabling SQPOLL, or establish it as the crash cause. The
+lifetime repair remains the independently reproduced memory-safety fix.
+
+Next candidate retains the previous single-coroutine cancellation repair and
+removes the extra stop_recv coroutine from HTTP. EOF and parser/read failures
+return through the existing outer serve_connection join/catch boundary, which
+joins the receiver once. Before resetting a receiver for fallback, and before
+transferring a socket to an upgraded protocol, join immediately as before.
+An upgraded connection has already reset its receiver, so final cleanup makes
+no empty stop task. No public API, new state observer, or changed task laziness
+is introduced. Its frozen measurements will be stored separately in matrix-join/.
+Join-once validation before measurement: Release parser/response/router/H2
+stream/HPACK/SSE all passed again (133), as did stream-write and the lazy-task
+full-SQ ASAN regression. The independently rebuilt ASAN server also completed
+five-second HTTP and WS churn checks at four workers/512 connections with no
+reported read/connect/timeout or sanitizer failures. These are correctness
+checks, not throughput comparisons. gcannon's warm-up resets can leave a few
+pre-reset in-flight requests reflected only in response counters; no read-error
+counter was reported. Do not interpret small sent/received boundary differences
+as duplicate server responses without checking that driver reset boundary.
+
+Immutable Release candidate:
+732824ce09aa7c9349f07045a16b59878fefa32c6b894d0cf782957ef4358046,
+/tmp/cnetmod-close-path-validation-20261116/server-join-once.
+The matched source snapshots include recv-join-once.cpp and
+http-server-join-once.cpp. Matrix commands, hashes and every raw round are kept
+under /home/cnetmod-close-path-validation-20261116; no benchmark overlaps a build.
+### M3 join-once rejected by related profiles
+
+The completed short-connection matrix passed its throughput/CPU gates:
+
+| Profile | Workers | RPS | Server CPU/request | p99 | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| HTTP churn | 4 | +4.95% | -4.79% | +1.66% | +3.25% |
+| HTTP churn | 8 | +4.02% | -4.01% | -3.45% | -0.67% |
+| HTTP churn | 16 | +2.07% | -1.95% | -4.80% | -0.26% |
+| WS churn | 4 | +1.34% | -1.61% | -1.40% | +1.64% |
+| WS churn | 8 | +0.60% | -0.70% | -0.92% | -0.90% |
+| WS churn | 16 | -0.37% | -0.45% | +10.73% | +1.08% |
+
+This does not establish that every metric improved. In particular retain the
+sixteen-worker WS tail increase; individual old p99s span 7.23–9.65 ms and new
+ones 8.18–10.40 ms. It is not silently waived as noise.
+
+The related screen used eight seconds and three AB/BA/AB pairs, not the full
+balanced four-process blocks of the churn matrix. Four-worker persistent HTTP,
+HTTP pipelining and ordinary WS measured -1.65%/-4.17%/-4.81%, with CPU/request
++1.81%/+4.51%/+4.93%. This blocks acceptance regardless of the positive churn
+rows. Stop the related runner at its own process group (859535); partial
+WS-pipeline data remain marked incomplete and do not count as completed rows.
+Do not rename the screen a completed 4/8/16 related gate. No commit/push.
+The join-once HTTP source has been reverted; its binary/source/raw rounds stay
+archived. Hardware cycles/instructions counters are unavailable in this WSL
+kernel (perf reports cycles unsupported), so no IPC/cache-miss claim is made.
+
+### M3 minimal caller edit, unified related gate
+
+Keep the original stop_recv coroutine and all error/fallback/upgrade joins.
+Remove only the duplicate stop on the EOF return, whose outer coroutine still
+joins; guard the final call when the receiver was already removed by upgrade.
+This retains the original coroutine hierarchy and lambda naming instead of
+changing every nested lambda by deleting the first closure. Disassembly shows
+join-once changed the receive_more resume from 0x9ec to 0x582 bytes and its
+parent symbols/locations; those sizes do not prove the cause of its regression.
+
+Candidate SHA256 5d0e1e95e05706e4c6c97c871cdab1b83cb2a8cd3df20f5e62b20087e5224f7c,
+/tmp/cnetmod-close-path-validation-20261116/server-minimal. The receiver retains
+the previously validated v2 cancellation repair. Matching HTTP source is
+http-server-minimal.cpp. No public API or stopped-state observer is added.
+
+All six related profiles now use the same ABBA/BAAB/ABBA order at every
+4/8/16-worker tier, with eight-second measurements: persistent HTTP, HTTP
+pipelining, ordinary WS, WS pipelining, HTTP churn, WS churn. Each completed
+profile is checked immediately: RPS below -1% or CPU/request above +1% stops
+this candidate; no successful profile can offset another failed profile.
+Only one loader is active and no compilation occurs during measurement.
+Raw results are isolated in matrix-minimal/. Earlier rejected sources and
+all unfavorable results are retained, not pooled into this candidate's score.
+### M3 minimal edit rejected; exact rebuild and scheduler controls
+
+The minimal caller edit failed the first complete balanced profile: persistent
+HTTP four workers RPS -2.44%, CPU/request +1.50%. Its blocks were -3.51%,
++7.81%, -2.44%; p99 -7.32%, RSS +8.91%. The matrix's automatic gate stopped
+before starting another profile. Revert both caller edits. No later worker
+comparison is claimed for this rejected revision.
+
+Rebuild the original and v2 repair sequentially in the same worktree and native
+build cache, preserving adapter source/CMake/cache snapshots. The results match
+the original immutable binaries byte for byte: baseline 45333cab...772bec,
+v2 9858690e...492493. CMakeCache baseline/fixed compare identical. This excludes
+a stale or mismatched old baseline; the original measurements remain valid as
+observations, not as one-percent equivalence proofs. WSL git cannot resolve this
+Windows worktree's gitdir; the restore was performed with Windows Git. The
+repair was restored even on script exit. Proof files: rebuilt-proof/.
+
+Detailed same-binary A/A uses the rebuilt original for every label, four
+server workers, twelve runs each for 16 and eight driver threads, six seconds,
+ABBA/BAAB/ABBA, interleaving driver tiers by block. With 16 driver threads its
+paired blocks are +4.98%/-3.99%/-0.66%, absolute 500.4K–557.1K. Eight driver
+threads give +0.66%/+5.60%/+1.75%, absolute 581.5K–683.5K. Changing the generator
+therefore changes both delivered workload and throughput; do not count that
+as a framework optimization or use the faster tier to claim an official score.
+Formal comparisons retain the original sixteen-thread corrected generator.
+
+Added user/system ticks and minor/major faults to a diagnostic-only copy of
+the existing monitor. Server user CPU/request is about 1.17–1.52 us in these
+controls; system CPU/request ranges 4.46–6.65 us. Major faults are zero; minor
+faults are only 4–47 per million responses. They cannot explain several-percent
+loss by large paging costs. /proc/sys/kernel/sched_schedstats is unavailable
+and schedstat wait is zero, so its zeros are not evidence of zero runqueue wait.
+Read-only Hyper-V and Windows CPU counters were captured for all controls.
+Weighted host performance correlates with RPS in the eight-driver diagnostic
+(r=0.922), but the sixteen-driver correlation is only 0.348. Contention readouts
+are zero. This is association, not proof that host frequency or contention is
+the sole cause. Power, priorities, host affinity and host networking are unchanged.
+Raw sources, samples and the clock mapping are in scheduler-aa/ and clock-offset.txt.
+
+### M3 CPU sampling and an existing batching control
+
+Six-second baseline and v2 persistent-HTTP captures use cpu-clock (hardware
+cycles/instructions are unsupported), no lost samples, four server workers,
+sixteen driver threads. Their roughly 451K/499K diagnostic throughputs are not
+an accepted speed comparison. Stack sampling and tracing perturb execution.
+
+The largest sampled location is _raw_spin_unlock_irqrestore (baseline 41.21%,
+v2 39.70%), mainly under sock_def_readable -> __wake_up_sync_key on the loopback
+TCP receive/wakeup path. IRQ-disabled sampling can be attributed to IRQ restore,
+so this does not mean that unlocking itself costs forty percent, or prove spinlock
+contention. Preserve the complete call paths rather than inventing a userspace
+mutex rewrite. v2 userspace samples include H1 resume clusters 2.68%/2.41%,
+response reset 1.09%, parser consume 1.03%, async_write 0.99%, async_next 0.84%.
+Flat reports, call stacks, perf data and syscall counts are in profile/.
+
+Use the existing CNETMOD_IOURING_SUBMIT_BATCH control for a diagnostic: unchanged
+v2 binary, 16 versus 64, three balanced blocks, six-second measurements, software
+syscall/wakeup counters. The paired median is RPS +1.75%, CPU/request -1.92%,
+p99 -10.53%, RSS +5.84%. RPS remains inside the A/A spread; do not claim a proven
+network gain. Per-response io_uring_enter drops 45.93% and sched_wakeup 5.48%
+by paired medians, supporting a concrete reduction in submission work.
+The first harness run had an unremoved recordpid wait and stopped after one
+load; it is preserved under batch-screen/ and excluded. Corrected complete
+results are isolated under batch-screen-v2/.
+
+Production remains the v2 cancellation fix only; every HTTP cleanup experiment
+has been reverted. No default batch size or SQPOLL option has changed. A fresh
+matrix-batch64/ compares original/16 against v2/64 for all six profiles and all
+4/8/16 tiers with balanced blocks/eight-second measurements. Stop immediately
+if any completed profile loses over 1% RPS or adds over 1% server CPU/request.
+It is a configuration experiment, not a reason to waive an adverse profile.
+### M3 batch64 gate stopped; no performance candidate accepted
+
+The uninstrumented configuration matrix stopped at its first complete profile:
+four-worker persistent HTTP RPS -1.0639%, CPU/request +0.8240%, p99 -11.28%,
+RSS -5.04%. Its RPS blocks are -1.06%/+2.27%/-5.71%. Keep the failed row and
+all twelve processes; do not round -1.0639% into the -1% acceptance boundary.
+No later worker tier is claimed. Batch64 remains diagnostic only; default 16
+and SQPOLL-off are unchanged. All HTTP cleanup edits remain reverted.
+
+### M3 live CPU reference and wakeup timeline
+
+A diagnostic-only reference adds one low-duty thread on each of the four
+server CPUs. Every 100 ms it executes the same 524,288-step scalar dependency
+chain and records wall/thread CPU time and deadline-to-return delay. It is not
+used for any throughput gate or rank estimate. Six unchanged-server controls
+range 530.8K–568.1K RPS; the per-core medians for that fixed computation are
+0.5722–0.5791 ms. Scalar execution speed alone does not explain this roughly
+seven-percent throughput span. This does not rule out memory/network costs.
+The reference thread's p99 wake delay ranges 0.198–3.685 ms across controls.
+
+Two low-volume sched_waking/sched_switch captures matched 252 reference wakeups
+each with no missing matches. Their waking-to-switch p99s are about 3.920 and
+2.019 ms; deadline-to-waking p99s are 0.098 and 0.136 ms. Those early reports
+called that field ready_to_switch, but sched_waking precedes actual runqueue
+activation. Do not equate it with a measured enqueue-to-run interval.
+
+A later capture adds sched_wakeup and confirms the distinction, again matching
+252 of 252 active-window wakeups: deadline-to-waking p99 0.125 ms,
+waking-to-ready 0.0115 ms, ready-to-switch 1.484 ms, switch-to-reference 0.0111 ms.
+The total p99 is 1.549 ms; component percentiles must not be summed. This shows
+where delay occurred in that diagnostic. It is not the HTTP/WS request p99 and
+does not prove every earlier throughput change has the same cause.
+
+The kernel is 6.18.54.1-microsoft-standard-WSL2, HZ=250, runtime preemption
+reports '(none) voluntary full lazy', netdev_budget_usecs=8000 and budget=300.
+These were read, not changed. A separate NET_RX entry/exit capture records 8.23M
+events (about 600 MiB), so treat its rates/latencies as perturbed diagnostics.
+It matches 248/248 wakeups and finds NET_RX overlap in some ready intervals;
+one 1.226-ms ready wait overlaps 0.871 ms of NET_RX. Its different delay pattern
+does not establish that the configured NAPI budget alone caused all old tails.
+Do not silently replace the failed gate with this heavily instrumented run.
+Raw perf data, streaming parser, reference samples and decompositions are in
+wakeup/ and live-reference/. No clock/power/priority/host-affinity/kernel/network
+policy was changed to obtain a faster number.
+
+### M3 retained source validation
+
+Current worktree implementation changes are only the v2 receiver cancellation
+safety repair. It queues a caller-owned cancellation when SQ is full, waits
+for its acknowledgement and the terminal receive CQE, and preserves lazy task
+execution. No HTTP cleanup candidate, new public method, new allocator or
+batch/SQPOLL default change remains. Performance acceptance has NOT cleared;
+there is no accepted new throughput gain or updated first-place projection.
+
+The final retained source was rebuilt and passed Release parser 35, response
+30, router 31, H2 stream 13, HPACK 9, SSE 15 (133), plus stream-write checks
+including eight full-SQ lazy-stop cycles. Fresh ASAN regression and real-server
+HTTP/WS churn pass. ASAN also passes 256 fragmented parse-error/half-close/RST/
+conflicting-framing connections, with a healthy response afterward.
+
+The final 4/8/16-worker functional smoke passes H2/h2c/H3 (90,000 requests),
+WS validation (21 cases), plaintext/TLS gRPC framing and status, and Gateway
+H2/H3 (60,000 requests plus seven compressed-body comparisons at each tier).
+These are correctness checks, not a substitute for the failed throughput gate.
+Logs use final-* and smoke-retained/gateway-smoke-retained paths under the
+independent artifact root. Temporary CMake test targets are restored to the
+exact original adapter configuration. No commit or push was performed.
+Final normal H1/H3 build succeeds after restoring the exact original adapter
+CMake bytes. H1 SHA256 remains 9858690edc497f7b3fbae2a5901029d92d9e109e722bbe4b67fdecb779442493;
+HEAD remains 1852b45d. AGENTS generation, JSON boundary and whitespace checks
+pass. No benchmark/receiver/proxy process or owned uprobe remains running.
+
+The batch64 boundary was independently checked from the K-format throughput
+lines (avoiding the rounded printed duration): paired median -1.0651%, still
+outside the -1% gate. This cross-check does not change the rejection.
+
+Evidence is preserved in README.md, binary-manifest.json, driver-manifest.json,
+environment.json and scripts/ under the artifact root. Eight distinct executable
+snapshots cover ten paths; verified hard links release 32.3 MiB of duplicate
+native /tmp storage. Six large traces were losslessly compressed, with a full
+SHA256 decompression check before removing originals, releasing 968.1 MiB.
+compressed-trace-manifest.json maps all recoverable raw files; no adverse
+measurement or trace was discarded. The exact source/test patch is
+retained-cancellation.patch. Driver sources and raw request fixtures are copied
+into this artifact root so cleaning older experiment folders cannot lose them.
+
+### 2026-11-17 — SQPOLL reconnect repair, correctness stage
+
+- Worktree remains `new/httparena-gap-closure`, HEAD `1852b45d`; no commit/push.
+- A fresh shared-poller candidate fixes pending accounting but still produces
+  1,195,835 reconnects and four read errors in eight seconds (250,282 responses).
+  Diagnostic CQEs include ENOBUFS, and direct instrumentation confirms failed
+  SQ acquisition with `pending=0, published=256`. Full SQ allocation failure is
+  returned by ordinary reads/writes, causing healthy connections to close.
+- On SQPOLL only, prepare_sqe publishes pending entries and uses liburing's
+  SQ-space wait before reacquiring. Raw get_sqe keeps its non-waiting contract.
+  Pending count after submit uses userspace sqe_tail-sqe_head for SQPOLL;
+  ordinary rings retain their existing partial-submit accounting.
+- Shared single poller with pressure handling: 530,887 responses in eight
+  seconds, no unexpected reconnect/read errors, 66.35K RPS. This is a diagnostic,
+  not an accepted gain. Per-loop pollers in the same diagnostic reach 531.42K
+  RPS with no unexpected reconnect/read errors. Remove the singleton broker.
+- CNETMOD_IOURING_SQPOLL=1 is explicit opt-in; default is off. Requested SQPOLL
+  initialization failures throw rather than silently running a different mode.
+  SQPOLL excludes SINGLE_ISSUER/DEFER_TASKRUN/COOP_TASKRUN. No host configuration
+  changes; no ring-fd registration change; submission batch remains 16.
+- Release checks in BOTH modes: parser35/response30/router31/H2stream13/HPACK9/
+  SSE15 pass, plus stream writes, cancellation, EOF and eight full-SQ lazy-stop
+  cycles. A new SQPOLL assertion verifies prepare_sqe recovers capacity from a
+  saturated raw SQ. Independent ASAN regression passes in both modes.
+- ASAN real baseline, HTTP churn, WS churn pass at 4/8/16 workers. Baseline must
+  have zero reconnects. Churn reconnect counts must stay within quota-derived
+  bounds; all runs require zero connect/read/timeout and status errors.
+- WSL fdinfo reports SQ thread IDs in a different numbering context. Actual
+  SQPOLL tasks ARE visible in /proc/SERVER/task on this kernel; per-thread server
+  CPU already includes them. Report poller subset separately, never add it twice.
+- Frozen Release candidate SHA: c02f5a6541554f7867fd20997ba7ab3e58dffcb1579aaa8067dbf4de04ca0ebd.
+  Performance matrix: original/default candidate/SQPOLL candidate, balanced six
+  slots per block, three blocks, 4/8/16 workers, six-second samples after warmup,
+  16 generator threads, 4096 connections, one generator, no overlapping builds.
+  Raw scripts/binaries/logs: /home/cnetmod-sqpoll-repair-20261117. Acceptance pending.
+
+
+### 2026-11-17 — Completed SQPOLL comparison, acceptance withheld
+
+Final source places SQ pressure handling in a private cold/noinline function.
+Transient EINTR/EAGAIN/EBUSY submission results retain published work through the
+SQ-space wait. Frozen candidate SHA is
+9bf78c14bd05a4670dcb1fd597e8835ce35e683346b6a9fbf838d66b21dc1f03.
+Both-mode Release and ASAN regressions pass for this source. The actual 4/8/16
+ASAN HTTP/WS runs pass. A short overlap with the final ASAN workload invalidated
+one performance attempt, retained in cold/overlap-invalid and excluded in full.
+The clean matrix uses an exclusive load lock. Desktop update interrupted one
+block; the entire block was rerun, with old rows in cold/interrupted-block.
+
+All 162 final matrix samples completed with status/error/quota checks passing.
+Long-connection runs have zero unexpected reconnects; short connections retain
+the explicit ten-request/frame reconnect quota. Cross-protocol SQPOLL smoke at
+4/8/16 also passes H2/h2c/H3 (90,000 requests), 21 WS validation cases and plain/
+TLS gRPC byte/status checks. These are correctness results.
+
+The table below reports median changes over three balanced blocks. Default is
+new default versus original; SQPOLL is enabled versus new default. CPU includes
+all server task-group threads, including the poller subset. Positive CPU change
+means more cost. Full raw rows, p99, memory, thread masks, ring identities and
+scripts remain under /home/cnetmod-sqpoll-repair-20261117/cold.
+
+```text
+baseline 4 default RPS/CPU -0.22%/0.37% SQPOLL RPS/CPU 3.37%/-2.54% PASS
+baseline 8 default RPS/CPU 1.33%/-0.72% SQPOLL RPS/CPU 6.41%/-5.88% PASS
+baseline 16 default RPS/CPU 1.83%/-3.24% SQPOLL RPS/CPU -18.32%/26.25% PASS
+limited 4 default RPS/CPU -0.48%/0.02% SQPOLL RPS/CPU -5.20%/11.11% PASS
+limited 8 default RPS/CPU 6.16%/-5.72% SQPOLL RPS/CPU -21.48%/33.90% PASS
+limited 16 default RPS/CPU -5.61%/5.49% SQPOLL RPS/CPU -31.22%/68.63% FAIL
+ws-limited 4 default RPS/CPU -4.46%/3.71% SQPOLL RPS/CPU -1.35%/5.49% FAIL
+ws-limited 8 default RPS/CPU -5.49%/6.07% SQPOLL RPS/CPU -11.93%/17.35% FAIL
+ws-limited 16 default RPS/CPU 5.24%/-5.27% SQPOLL RPS/CPU -18.90%/39.94% PASS
+
+```
+
+Acceptance FAILED. Default 16-worker HTTP churn and 4/8-worker WS churn breach
+the -1% RPS / +1% CPU-per-request gates. SQPOLL churn also regresses materially.
+Local variation remains substantial, so neither gains nor equivalence are
+established by passing numeric rows alone. No new performance improvement is
+accepted, no leaderboard change projected, and no commit/push performed.
+The opt-in code and safety repair remain local for further profiling.
+
+### 2026-11-17 — Explicit I/O configuration and queue-pressure tuning in progress
+
+Application now accepts application.sqpoll, application.sqpoll_idle_ms and
+application.io_queue_depth. It passes io_context_options through the factory and
+server_context. Explicit settings take precedence over diagnostic environment
+variables. Existing callers without options retain environment-based behavior.
+Validation bounds are queue depth 2..32768 and idle milliseconds 1..60000.
+The existing execution-configuration comparison marks these changes as requiring
+restart. Live ring replacement is not implemented or promised by this change.
+Application and benchmark targets compile on Clang 23. A focused configuration
+validation/reload regression is added and queued for execution after benchmarking.
+
+The configured matrix uses queue depth 1024 and idle 1ms against original depth
+256. This compares configurations as well as source revisions; it must not be
+reported as a code-only improvement or as the new default. New default settings
+remain depth 256, SQPOLL off and idle 20ms. The benchmark adapter temporarily
+passes options through the real public constructor, with its source frozen under
+/home/cnetmod-sqpoll-repair-20261117/configured/frozen. Restore temporary adapter
+edits after validation. No commit or push. All runtime matrices/builds/profiling
+share the exclusive load lock to prevent overlap.
+### 2026-11-17 — First receive candidate, correctness checks
+
+The configured 1024-entry / 1ms matrix completed all 162 samples. Its result is
+not accepted as a universal tuning choice. HTTP churn still fails at four workers,
+WS churn still fails at eight, and poller CPU remains higher. Preserve the full
+configured/report.txt and matrix-report.json rather than selecting favorable rows.
+A temporary test target initially omitted the ThinLTO/mold consumer flags; the
+harness has been corrected using cnetmod_enable_release_codegen and explicit
+mold linking. No product build failure is attributed to that harness error.
+
+CPU-clock sampling at four CPUs captured both modes without lost samples. Many
+SQPOLL samples land at IRQ restore on TCP wakeup paths, with task-work processing
+also visible. This does not quantify idle spinning or lock contention by itself.
+Keep the complete call graphs under configured/profile; avoid assigning all
+_raw_spin_unlock_irqrestore samples to the cost of unlocking.
+
+The next code candidate attempts one MSG_DONTWAIT receive on a fresh cleartext
+HTTP connection before the existing async_read fallback. It uses socket::try_receive
+in core; the Windows implementation declines the speculative receive and retains
+normal IOCP startup. Cancellation is checked before and after the attempt, EOF
+and errors preserve the existing connection handling, and fragmented H2 prefaces
+still use the existing read loop. No steady-state speculative-read loop is added.
+
+Clang 23 Release builds pass. New nonblocking/available-byte/EOF tests and the
+133 protocol checks pass with SQPOLL off and on. The new I/O configuration
+validation/reload case passes. ASAN rebuild is in progress; no performance claim
+or commit/push. The complete candidate is archived under initial-read/frozen.
+
+### 2026-11-17 — Reject speculative first receive; reuse owned-loop dispatch
+
+The first-receive four-way matrix reached 144 valid samples after rerunning the
+entire interrupted 16-worker HTTP block. Default HTTP churn changes at 4/8/16
+were +1.29/+1.68/-0.55% RPS and -1.46/-2.12/+1.37% CPU/request. WS churn changed
++4.00/+2.90/-14.61% RPS, so the candidate is rejected. Old/new SQPOLL comparisons
+are in initial-read/matrix-report.json; do not combine ratios from different runs.
+The added try_receive API, HTTP startup attempt and associated test are removed.
+The intent to check cancellation both before and after speculation was not fully
+realized in that candidate: the archived source checks before the attempt. The
+new candidate restores the original async_read cancellation path completely.
+
+An entry/return uprobe attempt on drain_post_queue produced no samples because
+its reactor call path was inlined. Empty traces are not evidence of zero posts.
+The owned postbudget probe group has been removed. Instrumented same-binary
+runs then varied initial-read and inline-admission flags independently. Logs
+include CPU-thread time and wall time, sampled for large post batches. The old
+queue processed batches up to 262; the speculative variant reached 285. Median
+CPU per post rose from roughly 2.9us to 10-12us and sampled batch p95 reached
+about 2ms. Admission dispatch eliminated batches >=32 in these diagnostics.
+These instrumented figures are not throughput acceptance results. The temporary
+logger/timing/diagnostic flags are archived and removed from production sources.
+
+The next candidate changes only the shard admission call from spawn_guarded to
+dispatch_guarded. It reuses the existing helper's owner-loop check and exception
+handling, keeps the existing 64-accept bound, and needs no new scheduler queue or
+service. Cross-loop dispatch behavior remains defined by that helper. It avoids
+the per-connection detached-post allocation, post node and wake-pipe write when
+already on the shard. The child owns the socket and connection-count guard.
+
+Release builds pass, all 69 Application tests pass, and 133 protocol checks plus
+stream-write/full-SQ regression pass with SQPOLL off and on. ASAN has rebuilt.
+The candidate is archived under inline-admission/frozen and remains uncommitted.
+SQPOLL YAML/options/reload validation changes remain local alongside it. No gain
+from the rejected first-read variant is included in the tracker.
+
+
+### 2026-11-17 — Keep startup settings in existing io_uring padding
+
+The admission-only candidate passed 69 Application tests and both-mode Release
+checks, then passed fresh ASAN regressions/stress. Its first completed four-worker
+HTTP retention row failed (-1.56% RPS, +3.10% CPU/request; SQPOLL -4.71% RPS,
++4.64% CPU/request), so its transient validation service was stopped before
+broader acceptance. Keep its partial matrix; do not claim 4/8/16 completion for
+that candidate. The transient service uses the same 10240 descriptor and 64MiB
+memlock limits as the CLI. Comparisons are paired within the same cgroup; do not
+compare absolute rates across the earlier CLI and transient-service runs.
+
+Assembly inspection found an independent layout change introduced by options:
+original context allocation 0x178=376 bytes, configured context 0x180=384 bytes;
+pending-SQE counter moved from +0x124 to +0x12c. Move the bool/unsigned startup
+settings into existing padding after pipe_buf_ and before aligned wake_ov_. No
+integer narrowing, forced packing or reduced input range. Fresh Clang 23 output
+now allocates 0x178 and increments the counter at +0x124 again. This proves the
+layout restoration, not a throughput gain. The candidate still uses the one-line
+owned-loop admission change. New artifacts are under dispatch-layout.
+
+
+### 2026-11-17 — Reject inline admission after complete matrix; test CQ capacity
+
+The dispatch-layout matrix completed all 144 samples, with zero reported
+connect/read/timeout errors and bounded quota-driven reconnects. Default
+HTTP churn RPS/CPU changes at 4/8/16 were +0.02/-0.92%, +1.50/-0.37%,
+-9.31/+2.05%. Default WS churn changed +2.54/-1.34%, +3.03/-2.50%,
+-12.94/+0.20%. SQPOLL comparisons against the earlier same-mode binary were
+HTTP -3.17/+2.32%, -0.94/+0.51%, -1.94/-0.41%; WS +1.03/-0.50%,
++0.26/-0.81%, +0.52/-3.89%. The candidate fails acceptance. The shard
+admission spawn-to-dispatch change is removed completely; preserve the raw
+adverse samples under dispatch-layout. No accepted throughput gain.
+
+A separate perf-stat diagnostic counted actual io_uring_cqe_overflow events.
+For 4/8/16 workers, off/on counts were 1145664/3429888,
+610098/430572, 425123/233514. These system-wide counters cover complete
+isolated trial lifetimes, including warmup, and instrumentation changes timing;
+its RPS is not acceptance evidence. Read-only fdinfo also showed a 512-entry CQ
+at capacity. This supports testing a larger CQ rather than increasing SQ batch
+size or changing the worker schedule. The next candidate keeps the SQ depth at
+256 and gives CQSIZE rings at least 4096 completion entries, including SQPOLL.
+The SQ remains the admission limit; multishot completions need independent CQ
+capacity. Unsupported CQSIZE fallback behavior remains intact.
+
+The options member is moved after the pre-existing execution cpu_threads member
+to preserve positional aggregate initialization of the two original fields.
+YAML decoding assertions cover explicit off/idle/depth values when YAML support
+is enabled. A YAML-disabled build does not validate those conditional assertions.
+The completion-capacity candidate rebuilt successfully, passed 69 Application
+and 133 protocol tests plus stream/full-SQ cases with SQPOLL off and on, and
+passed fresh ASAN 4/8/16 long/short HTTP and short WS stress. Its formal matrix
+is in progress. No commit/push or completed performance acceptance.
+
+
+### 2026-11-17 — Correct CQ experiment attribution; guard external builds/tests
+
+The completion-capacity matrix stopped in 16-worker WS block 2 because the
+OLD baseline driver's thread 7 failed io_uring_queue_init with ENOMEM. No
+response-based score exists for that sample. Physical available memory was
+about 9.7GiB afterward; this does not establish the allocation failure's cause.
+Do not label it a cnetmod socket/read failure or silently rerun only that slot.
+
+Process ancestry then showed an unrelated includeToImport CTest -j4 started at
+12:59:11, covering the entire CQ candidate matrix. Clang, migration and lint
+children were also observed. Therefore ALL positive and negative CQ matrix
+percentages in completion-capacity are exploratory overlap data, not acceptance
+or proof that the CQ change caused its apparent regressions. Earlier verbal
+attribution is withdrawn. Keep all data; do not keep the good profiles alone.
+The independent overflow counters predate this CTest start, and still justify
+investigation, but do not themselves prove a faster server.
+
+The new workload_guard.py checks compiler/build/test processes before each
+trial. guarded-measure.py also samples them during load and records matching
+PIDs/commands/timestamps in external_workloads. It returns 74 on detected
+overlap while preserving the driver status and samples. The guarded reporter
+rejects overlap explicitly. completion-capacity-clean is a NEW full matrix,
+not a rewrite of the contaminated directory; it waits for unrelated work and
+holds the existing single-loader lock. No unrelated process is killed.
+
+A separate YAML-enabled Clang 23 Release build passed all 72 Application tests
+with SQPOLL env off and on. These cover the explicit YAML backend values as well
+as the normal application validation/restart contract. The performance harness
+is not run during this build/test phase. No performance acceptance, commit,
+push, or rank gain has been recorded.
+
+
+### 2026-11-17 — Complete guarded twenty-second comparison and reject CQ floor
+
+The paused project processes were resumed automatically after the complete
+72-sample A/A matrix. Its same-binary median RPS/CPU differences at 4/8/16
+were HTTP -0.49/+0.68%, +0.95/-0.67%, +2.72/+3.10% and WS
+-1.43/+1.66%, -6.46/+6.39%, +4.71/-3.91%. Six-second sampling is insufficient
+for precise one-percent equivalence. No candidate acceptance follows from it.
+
+The separate completion-capacity-long matrix extends each sample to twenty
+seconds and completes 144 guarded samples at 4/8/16 workers. Each observed
+external-workloads array is checked by the reporter. Default HTTP RPS/CPU
+changes were +2.03/-2.15%, -3.75/+4.07%, -3.86/+3.91%. SQPOLL HTTP changes
+against the prior SQPOLL binary were +5.58/-5.61%, -1.98/+1.97%,
++14.85/-10.46%. Default WS changes were +8.48/-8.09%, +0.16/-0.05%,
++1.54/-0.66%. SQPOLL WS changes were +0.59/-0.57%, -0.21/+0.21%,
++4.14/-3.92%. All completed samples satisfy the request-error/reconnect checks.
+The complete revision fails the HTTP retention gates. Restore the original
+CQ sizing in both modes. No new accepted gain or ranking projection.
+
+Temporary native executables disappeared between sessions and a transient
+service was stopped during WSL shutdown. The first incomplete startup is kept
+under interrupted-start. Recover archived binaries with SHA verification and
+hold a foreground WSL session for the full finite service lifetime. The completed
+long matrix uses original 45333cab, earlier SQPOLL 9bf78c14 and candidate
+49c09261. Its rejected candidate is now persistently archived in binaries.
+
+The other project finished before the long rerun, so it required no second
+pause. First-window process identities and successful restoration remain in
+paused-test-processes-first-window.json. No benchmark remains after completion.
+The retained changes still require independent performance acceptance. No
+commit or push. Temporary adapter/CMake scaffolding is restored after final
+functional verification.
+
+
+### 2026-11-17 — Remove owner-loop self wakes without changing deferred posting
+
+The retained binary 6719eaec was frozen separately from the rejected CQ floor.
+A same-binary diagnostic screened CQE budgets 64/256/512/1024 at 8/16 workers
+in both modes. It does not establish an accepted setting. The retained-version
+formal matrix was stopped after the first complete four-worker HTTP profile
+observed -1.56% RPS/+1.69% CPU in default mode and -0.54%/+0.55% in SQPOLL.
+Its later WS samples are partial. Do not report new 8/16 results for that matrix.
+
+Source inspection found every owner-loop post still writes the wake pipe.
+The new private io_uring candidate suppresses wake writes only on the driving
+loop, drains a snapshot of posted tasks before waiting and after completion
+processing, and skips a blocking CQ wait when posts were processed. Foreign
+producers continue to write the pipe. Deferred queue order and caller-owned
+post-node lifetimes are retained. No public API or other backend is changed.
+
+A new continuous owner-post/timer regression exposes an incomplete first
+implementation. With DEFER_TASKRUN, a busy non-waiting run tick must still enter
+GETEVENTS. Without it the five-millisecond timer stalls and timeout returns 124
+at eight seconds, recorded in timer-proof-before.status. The final candidate
+performs that nonblocking completion entry on busy owner-post ticks too.
+Self-post chains, foreign wakeup, timer progress, full-SQ cancellation and
+both-mode 133 protocol checks pass. Fresh ASAN long/short HTTP and short WS
+stress at 4/8/16 passes. Candidate SHA is f2dc6acc4d3b236634263c7465ead989e7d360fc7b910525f4bfcf7f5dd60b19.
+
+The extra UDP suite exposed a pre-existing GRO test assumption. Restoring the
+old scheduler and repeating five runs still fails twice. Linux UDP_GRO may
+return ordinary datagrams or groups. The corrected integration check validates
+all 256 payload bytes, segment boundaries and required metadata for every
+coalesced buffer across available receive batches. It still fails loss,
+corruption, malformed boundaries and missing coalesced metadata. All 17 UDP
+cases pass with the candidate. Reference is the Linux udp(7) UDP_GRO contract.
+
+The guarded final matrix prioritizes workers 8,16,4 and uses twenty-second
+balanced comparisons against published baseline and prior SQPOLL. Frozen code,
+SHA and logs are under /home/cnetmod-sqpoll-repair-20261117/owner-post.
+A missing /tmp reference executable caused an unscored preparation failure.
+The runner now restores every native binary and control helper before loading
+traffic and holds a foreground WSL session. Performance acceptance remains
+pending. No commit or push.
+
+
+### 2026-11-17 — Preserve reactor scheduling and coalesce owner wake notifications
+
+The first owner-post candidate completed HTTP at 8/16 and WS at eight workers.
+HTTP default RPS/CPU changes were +1.77/-1.13% and +1.80/-2.17%. SQPOLL HTTP
+was +6.48/-5.93% and -3.04/+2.90%, so acceptance failed. Stop the incomplete
+matrix without reporting unmeasured four-worker or complete 16-worker WS rows.
+
+The next candidate drained CQ before posts and kept an owner-only pending bit
+in existing padding. Its completed HTTP default 8/16 rows were +12.51/-10.11%
+and +6.54/-5.48%. SQPOLL HTTP was +4.83/-3.10% and +1.36/-1.22%. WS default
+8/16 was -5.85/+7.35% and +2.97/-2.44%. SQPOLL WS was +6.10/-5.50% and
++0.22/-0.04%. Reject the entire candidate for eight-worker WS. Four-worker
+HTTP is only a partial first block. Keep all adverse data under owner-post-after-cq.
+
+The current owner-wake-coalescing candidate restores the original CQ wait and
+post-dispatch sequence entirely. Owner posts share one pipe notification until
+the wake CQE is processed. Clear the pending bit before dispatching posts, so a
+callback that posts another callback requests the next notification. Foreign
+producers always write independently and never touch owner-only pending state.
+Retry interrupted writes, and mark pending only after a successful write or
+EAGAIN proving an existing pipe notification. This requires no extra GETEVENTS,
+queue drains, queue type or public API. The owner bit retains the existing
+376-byte context layout. Both-mode 133 protocol and stream/full-SQ/post-chain/
+foreign-wake/timer checks pass, UDP 17 passes, and ASAN long/short HTTP and
+short WS stress at 4/8/16 passes. Performance acceptance is pending.
+
+Artifacts and immutable candidates remain in their separate directories. No
+commit or push. Temporary CMake check targets remain until final validation
+and must be restored from owner-post-cmake-before.txt afterward.
+
+
+### Restrict owner-post bypass to SQPOLL
+
+The notification-coalescing candidate is rejected. The completed eight-worker
+WS churn row has median default RPS -2.13%, CPU/request -1.75%, and SQPOLL RPS
+-2.99%, CPU/request +3.28%. Its three balanced blocks and the later partial HTTP
+row are preserved in owner-wake-coalescing. No complete 4/8/16 result is claimed
+for that candidate. The runner was stopped after allowing its active sample to
+finish. No compiler overlapped the measured samples.
+
+The next candidate restores ordinary ring wake and dispatch behavior. Only
+SQPOLL owner posts bypass the pipe and drain after CQ work. Foreign posts keep
+the pipe notification. SQPOLL independently publishes completions, so this path
+does not depend on a DEFER_TASKRUN owner enter. The pending flag prevents a CQ
+wait while local posts need dispatch. It is cleared before draining posts so
+recursive posts retain their next-tick wake. No extra GETEVENTS, CQ enlargement,
+public scheduler API or default SQPOLL enablement is introduced.
+
+Both-mode Release and ASAN checks are rebuilt before fresh comparisons. Data
+belongs in sqpoll-owner-dispatch. Performance acceptance remains withheld.
+
+The owner-dispatch matrix completed 144 guarded samples. The table shows
+medians of the three paired block differences, in percent. SQPOLL CPU
+includes the poller threads once.
+
+| Profile | Workers | Default RPS | Default CPU/req | Default P99 | SQPOLL RPS | SQPOLL CPU/req | SQPOLL P99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| HTTP churn | 4 | +1.22 | -0.85 | -25.89 | +0.73 | -0.71 | +4.20 |
+| HTTP churn | 8 | -2.20 | +1.65 | +4.08 | -1.52 | +1.37 | -11.16 |
+| HTTP churn | 16 | +1.04 | -0.24 | -7.29 | +5.64 | -4.08 | +2.00 |
+| WS churn | 4 | +0.81 | -1.09 | +3.84 | -0.84 | +0.90 | +1.55 |
+| WS churn | 8 | +3.16 | -3.67 | +1.57 | +3.88 | -3.68 | +0.67 |
+| WS churn | 16 | +5.78 | -4.75 | -11.92 | -4.59 | +4.78 | +12.77 |
+
+Eight-worker HTTP and sixteen-worker SQPOLL WS block acceptance. The host
+sample also found Magpie and Quark Cloud Drive using CPU during the matrix.
+Both processes were left running. All adverse samples are retained.
+
+#### SQPOLL submit batch and HTTP receive buffers
+
+A same-binary comparison isolated the SQPOLL submit batch on 16-worker WS
+churn. Each batch used six eight-second samples in three balanced blocks.
+The baseline batch was 16. Queue depth, idle timeout and CPU placement stayed
+fixed. The 24 validated samples are in `sqpoll-batch-comparison/ws-limited`.
+
+| Submit batch | RPS | Total CPU/req | Poller CPU/req |
+| --- | ---: | ---: | ---: |
+| 4 | -8.34% | +8.80% | +7.70% |
+| 8 | -1.07% | +0.25% | +0.04% |
+| 32 | -6.71% | +6.99% | +6.33% |
+
+The default batch stays at 16. The next binary uses uninitialized storage
+for both cleartext HTTP receive buffers. The initial protocol check and
+parser use only the length returned by read. This removes two potential
+8192-byte clears without changing read sizes, receive ownership or parsing.
+The HTTP and HTTP/3 build and the both-mode stream and protocol checks passed.
+The paired 4/8/16 screening matrix uses eight-second samples and keeps the
+twenty-second acceptance matrix separate.
+
+The eight-second screen completed all 144 samples. Relative to the respective
+default and SQPOLL baselines, the block medians were:
+
+| Profile | Workers | Default RPS | Default CPU/req | SQPOLL RPS | SQPOLL CPU/req |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| HTTP churn | 4 | -4.83% | +5.67% | -1.29% | +1.15% |
+| HTTP churn | 8 | -0.26% | +0.70% | +10.48% | -9.88% |
+| HTTP churn | 16 | +2.40% | -1.93% | +8.76% | -8.10% |
+| WS churn | 4 | -0.81% | +0.88% | +4.83% | -5.11% |
+| WS churn | 8 | -1.61% | +1.51% | +2.90% | -2.33% |
+| WS churn | 16 | +9.51% | -7.08% | +0.68% | -0.51% |
+
+The buffer change is reverted. Sixteen-worker SQPOLL WS P99 worsened by
+18.51%. In the new binary, pollers accounted for 70–76% of total SQPOLL CPU
+across the eight- and sixteen-worker rows. Even where the new binary improved
+over the old SQPOLL binary, enabling SQPOLL cost 22–53% more CPU per request
+than leaving it off at those worker counts.
+
+The Application config now resolves `io_profile: short_connections` to the
+ordinary backend and `io_profile: long_connections` to SQPOLL. The existing
+queue depth, idle timeout, legacy boolean and restart classification are
+preserved. The profile and boolean cannot be set together. Fixed files and
+fixed buffers are outside the current socket path.
+
+#### I/O profile comparison on the same binary
+
+The 4/8/16-worker comparison used one Release binary, the same CPU ranges,
+4096 connections, queue depth 256, SQPOLL idle 20 ms, and submission batch 16.
+The HttpArena adapter selects the same backend mode through its startup
+environment switch. Each row compares two six-second samples per mode in
+balanced order, with the server restarted between samples. CPU includes
+the kernel poller threads. All 48 closed-loop samples passed request-error
+and reconnect validation.
+
+The table shows SQPOLL relative to ordinary io_uring. Positive P99 and
+CPU/request changes indicate higher cost.
+
+| Scene | Workers | RPS | CPU/req | P99 |
+| --- | ---: | ---: | ---: | ---: |
+| HTTP churn | 4 | -0.63% | +5.63% | -4.46% |
+| HTTP churn | 8 | -15.01% | +22.54% | +18.05% |
+| HTTP churn | 16 | -30.12% | +57.38% | +31.37% |
+| HTTP keep-alive | 4 | -10.64% | +13.39% | +4.66% |
+| HTTP keep-alive | 8 | +6.37% | -4.87% | +94.73% |
+| HTTP keep-alive | 16 | -16.04% | +21.25% | +113.32% |
+| WS churn | 4 | +5.64% | -2.53% | -4.94% |
+| WS churn | 8 | -14.55% | +21.13% | +25.71% |
+| WS churn | 16 | -29.20% | +52.18% | +57.95% |
+| WS keep-alive | 4 | +6.92% | -6.40% | 0.00% |
+| WS keep-alive | 8 | +6.24% | -6.07% | +83.53% |
+| WS keep-alive | 16 | -25.61% | +39.53% | +6.55% |
+
+These are paired local comparisons in WSL. The saturated tail values
+describe latency at each mode's own achieved rate. Fixed-rate testing uses
+the same endpoint at 10,000 offered requests/s to measure latency at an
+equal target rate. Raw samples are archived in `io-profile-comparison`.
+
+The fixed-rate test used zrk 2.3.0, 1024 connections and two 20-second
+samples per mode in balanced order. All twelve samples achieved at least
+99% of target without request errors. An initial ten-second pair missed
+that threshold and is archived separately.
+
+| Workers | Ordinary P99, µs | SQPOLL P99, µs | Ordinary CPU/req, µs | SQPOLL CPU/req, µs |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 237.5 | 1354.5 | 20.26 | 401.84 |
+| 8 | 229.5 | 279.0 | 20.91 | 803.38 |
+| 16 | 251.5 | 323.5 | 21.84 | 1606.14 |
+
+Four additional eight-worker samples varied only the SQPOLL idle timeout.
+The startup-only probe supplied the same ring parameter as the Application
+setting and logged the effective value. The 20 ms control averaged 803.82 µs
+CPU/request and 291.5 µs P99. At 1 ms, CPU/request fell 1.29% to 793.45 µs
+while P99 rose 4.97% to 306.0 µs. The idle change was not adopted.
+
+#### Isolate HTTP/2 session allocation from the common connection frame
+
+The candidate keeps the existing cleartext and TLS HTTP/2 entry points out
+of line under Clang and GCC. Accept scheduling, protocol recognition, socket
+ownership and cancellation stay on their existing paths. ThinLTO disassembly
+shows the common frame request at the shard admission site decrease from
+17,536 to 13,824 bytes. The HTTP/2 entries allocate on their own paths,
+and the common frame still embeds HTTP/1 child coroutine storage.
+
+Both variants were built sequentially in one Release cache. Artifacts and
+local results live in `http2-frame-isolation`. The candidate completed
+60,000 HTTP/2 requests across h2c and TLS, 21 WebSocket cases, and six gRPC
+checks across 4/8/16 workers. The frame reduction alone gives no performance
+acceptance. Throughput and CPU/request must pass the related profile screen.
+
+The 72-sample screen completed without request errors. An additional test
+received HTTP/2 SETTINGS after splitting the client preface at each of its
+23 internal byte boundaries. The candidate failed the throughput and CPU
+limits in six of the eighteen rows and was reverted.
+
+| Profile | 4 workers RPS / CPU per request | 8 workers RPS / CPU per request | 16 workers RPS / CPU per request |
+| --- | ---: | ---: | ---: |
+| HTTP churn | +4.53% / −3.93% | −6.12% / +7.02% | +21.04% / −17.25% |
+| WS churn | −4.33% / +4.56% | −0.56% / +0.15% | +8.97% / −7.02% |
+| HTTP keep-alive | −0.55% / +0.95% | +2.91% / −2.92% | −3.30% / +3.79% |
+| HTTP pipeline | +10.23% / −9.49% | −0.77% / +0.89% | +9.26% / −8.81% |
+| WS keep-alive | −2.20% / +4.05% | −5.90% / +6.29% | +18.82% / −16.68% |
+| h2c | +3.37% / −3.54% | −2.25% / +2.37% | +0.46% / +0.79% |
+
+Each row compares two six-second runs per binary in balanced order. The
+raw samples include sizable baseline variation. The positive rows are
+screening observations and give no retained gain or leaderboard projection.
+
+One balanced 20-second block per targeted row gave 8-worker HTTP churn
++2.65% RPS and −3.95% CPU/request, and 16-worker HTTP keep-alive −0.05% RPS
+and +0.20% CPU/request. The 8-worker baseline alone ranged from 732K to
+968K RPS. The differences from the short screen leave those effects
+unresolved. The other failing profiles have no 20-second confirmation.
+The production source stays at the frozen baseline.
+
+#### Develop comparison after the selective merge
+
+The comparison rebuilt `56d3cde7` and `f2e5c6a8` in the same WSL Arch
+Clang 23 Release build directory, with ThinLTO, mold and mimalloc. The local
+adapter uses the same code for both revisions, with the unsupported optional
+compression cache block removed. Both binaries ran ordinary io_uring in an
+isolated loopback namespace. One generator ran at a time. Each row uses
+two samples per revision in balanced order, with one second of warm-up.
+The report divides server CPU time by successful responses.
+
+For the 16 KiB buffered chunked fixture, the exact old binary sends both
+`Content-Length: 0` and `Transfer-Encoding: chunked`. Readiness validation
+rejects it even when curl decodes the full body. The isolated control uses
+the merged code with valid framing and restores only the three writes per
+chunk. It measures the batching effect and is not the exact old revision.
+
+Binaries, hashes, runners and raw logs are archived in
+`/home/cnetmod-develop-performance-comparison`. No commit or push was made
+for the comparison.
+
+The table shows throughput and CPU/request changes in that order. Static H2
+uses the 20-second retest at all worker counts. The 8-worker HTTP and WS
+short-connection rows and the 16-worker H3 baseline row also use 20-second
+retests. Other rows use six-second samples. The chunked row uses the valid
+three-write control. One short static-H2 sample lacked final validation
+because the runner was edited during that sample. It is excluded.
+
+| Profile | 4 workers | 8 workers | 16 workers |
+| --- | ---: | ---: | ---: |
+| chunked | 51.74% / -34.24% | 28.32% / -22.19% | 31.08% / -30.43% |
+| static-h2 | -4.64% / 4.66% | -6.31% / 6.71% | 1.63% / 7.38% |
+| h3 | 8.95% / -8.69% | -0.86% / 0.69% | -9.22% / 10.39% |
+| limited | -6.51% / 8.11% | -5.21% / 5.63% | 4.64% / -4.73% |
+| baseline | 4.79% / -4.11% | 24.56% / -20.71% | 5.87% / -6.98% |
+| ws-limited | -0.66% / 2.65% | -2.16% / 0.88% | -2.74% / 2.89% |
+| ws | -13.24% / 14.57% | 13.99% / -7.83% | -9.93% / 7.98% |
+| pipeline | 12.36% / -10.54% | 3.97% / -3.38% | 9.03% / -8.97% |
+| h2 | -6.54% / 7.24% | -6.99% / 7.85% | 3.25% / -2.64% |
+| h2c | 0.96% / -0.61% | -3.09% / 3.39% | 3.76% / -3.18% |
+| json-h2c | -5.62% / 5.41% | -3.4% / 3.02% | 10.75% / -10.29% |
+| static-h3 | 0.3% / -0.31% | -1.72% / 2.31% | 1.9% / 1.37% |
+
+Buffered chunk batching improved throughput and reduced CPU/request at all
+worker counts. Static H2 CPU/request increased at all three counts. The
+16-worker H3 baseline and the two 8-worker short-connection rows stayed
+below the throughput gate in the longer repeat. Other short-sample
+differences remain screening observations. The exact revisions were not
+modified. The temporary chunk control source was restored and develop still
+points to f2e5c6a8.
+
+#### Retest with only the HTTP/1.1 chunked response change
+
+The isolated candidate restores the HTTP/2 4 KiB borrowing threshold and
+its test, and restores both HTTP/3 session files from `56d3cde7`. Its only
+source and test differences from that revision are buffered HTTP/1.1
+chunked response correctness and write batching, with their SSE test file.
+The Release HTTP/3 executable is byte-identical to `56d3cde7`.
+
+The WSL Clang 23 Release build passed the 131 required develop CTests,
+without skips. Ordinary io_uring, CPU placement, network namespace and
+loaders match the previous comparison. Two 20-second samples per variant
+measure HTTP and WebSocket connection churn at 4/8/16 workers. Related
+profiles use six-second samples. Raw logs and binaries are archived under
+`/home/cnetmod-chunked-only-regression`.
+
+All 84 measured samples passed request validation. The rows show throughput
+and CPU/request changes relative to 56d3cde7.
+
+| Profile | 4 workers | 8 workers | 16 workers |
+| --- | ---: | ---: | ---: |
+| limited | -4.62% / 6.02% | -6.93% / 7.95% | 14.07% / -10.23% |
+| ws-limited | -0.06% / -0.09% | 16.74% / -14.39% | 7.02% / -4.65% |
+| baseline | -1.13% / 1.16% | 9.38% / -7.6% | -1.71% / 1.8% |
+| ws | 48.85% / -42.95% | -9.28% / 15.08% | -2.99% / 2.43% |
+| pipeline | 2.71% / -2.72% | 2.82% / -2.85% | -2.02% / 2.09% |
+| static-h2 | -2.49% / 2.67% | -8.17% / 9.38% | -11.74% / 10.62% |
+| h3 | -1.77% / 1.8% | 3.76% / -2.17% | -2.69% / 0.39% |
+
+The HTTP churn rows at 4 and 8 workers fail the -1% throughput and +1%
+CPU/request limits. All WS churn rows cleared those numerical limits in
+this block. The H3 binaries match byte for byte, so the H3 differences
+measure variation in the environment. These data leave the cause of the
+HTTP differences unresolved.
+
+The four reverts are applied as unstaged edits in the local develop
+worktree. The existing TLS test edit is preserved. No new commit or push.
+
+#### Calibrate HTTP churn and verify the buffered chunk branch
+
+Three balanced A/A blocks used the same `56d3cde7` executable through
+two symlinks, for 24 validated 20-second samples. RPS and CPU/request
+differences below are B relative to A.
+
+| Workers | Block 1 RPS / CPU | Block 2 RPS / CPU | Block 3 RPS / CPU |
+| ---: | ---: | ---: | ---: |
+| 4 | +2.14% / −1.30% | −1.08% / +1.88% | −2.50% / +2.97% |
+| 8 | −7.44% / +7.65% | +4.83% / −4.32% | +9.77% / −8.30% |
+
+All three mixed request templates call the same integer response handler.
+The POST template with chunked input still receives a small Content-Length
+response. The cleartext chunked-send coroutine resumed zero times while the
+baseline and candidate returned 1,311,671 and 1,465,623 responses respectively
+in separate instrumented runs. A valid 16 KiB chunked response hit the
+positive-control resume probe five times. The probes were removed.
+
+ThinLTO disassembly preserves the sizes and instruction shape of admission
+and ordinary HTTP/1.1 response handling. Relocations and jump-table placement
+differ. The changed allocation inside the chunked branch is 672 to 640 bytes.
+The dynamic probe shows that branch was inactive for these request templates.
+There is no evidence of a new ordinary-response operation. The A/A limits
+and these checks do not exclude code-layout effects. All diagnostic artifacts
+are under `/home/cnetmod-chunked-path-diagnosis`.
+
+The original chunked-only executable was rerun against the exact baseline
+after A/A and probe validation. No probe was active during timing.
+All 40 A/B samples passed request validation. RPS and CPU/request changes
+below are relative to `56d3cde7`. Four- and eight-worker HTTP churn use
+the median of three balanced blocks. The remaining rows use one block.
+
+| Profile | 4 workers | 8 workers | 16 workers |
+| --- | ---: | ---: | ---: |
+| HTTP churn | −1.15% / +1.96% | −1.29% / +1.39% | −3.37% / +3.82% |
+| WebSocket churn | −1.16% / +0.86% | −0.22% / +0.04% | +16.29% / −15.06% |
+
+The HTTP block differences were −1.15%, −2.76%, +2.45% at four workers
+and −3.04%, −1.29%, +2.65% at eight. The results change sign and remain
+close to or within the A/A variation. The previously observed 16-worker
+HTTP gain reversed in this repeat. The code-level cause is unresolved and
+the one-percent gate is not cleared. No speculative source change was
+made. The existing develop worktree edits remain local and uncommitted.
+
+## 2026-11-27 - Detached task posting allocation screen
+
+The current Engine board is recalculated in the target tracker using the
+published board data and code. cnetmod leads Overall by 1,477.6 points and
+trails the HTTP/1.1 leader by 497.6 points. This experiment targets the
+connection admission path shared by HTTP churn and WebSocket churn.
+
+The embedded-node candidate removes the two separate allocations used by
+`detached_post_awaitable`. It preserves deferred execution, captures node
+ownership before resuming, and destroys an unstarted frame through the existing
+queue cleanup callback. A fresh Clang Release `test_task` passed, including
+destruction of an unstarted coroutine when its context is destroyed.
+
+The local screen used the chunked-only binary as the control, Clang Release
+with ThinLTO and mimalloc, isolated loopback, then one ABBA block per profile
+and worker count. Each measured sample lasted 6 seconds. All 36 samples
+passed request validation, and no monitored workload overlapped.
+These paired percentages are a screen, not a three-block acceptance test.
+
+| Profile | 4 workers RPS / CPU per request | 8 workers | 16 workers |
+| --- | ---: | ---: | ---: |
+| HTTP churn | −6.31% / +7.60% | +0.56% / −0.82% | +0.24% / +1.00% |
+| WebSocket churn | −3.13% / +3.84% | −3.02% / +2.72% | +1.03% / −0.51% |
+| HTTP baseline | −2.79% / +2.89% | −0.30% / +0.24% | +5.39% / −5.21% |
+
+The embedded-node candidate was removed from the source after the screen.
+No retained performance gain is claimed. Source, binary digests and all
+samples are archived under `/home/cnetmod-spawn-queue-validation`.
+
+The smaller variant keeps the heap-allocated queue node and stores the frame
+address directly in the callback argument. It removes one allocation without
+embedding a node in the detached frame. The same Release task test passed.
+The next 36 accepted samples used the same control and ABBA procedure.
+
+| Profile | 4 workers RPS / CPU per request | 8 workers | 16 workers |
+| --- | ---: | ---: | ---: |
+| HTTP churn | +0.17% / +1.50% | +2.91% / −2.95% | +0.15% / −1.32% |
+| WebSocket churn | +1.34% / −1.08% | −2.31% / +2.32% | −7.59% / +7.18% |
+| HTTP baseline | −8.27% / +8.24% | +7.50% / −7.24% | +4.00% / −3.75% |
+
+The 16-worker WebSocket measurements were below both control samples.
+The one-block screens are insufficient to assign an exact regression to the
+code. Neither variant warranted the full retention matrix. The original
+spawn source was restored and both variants remain in the run archives only.
+The smaller variant is archived under `/home/cnetmod-spawn-compact-validation`.
+
+### Delayed requests at the published connection count
+
+The prior timer design comparisons used 1,024 connections and approached
+the 10 ms wait-imposed limit. This diagnostic reached the current profile's
+32,000 held connections on the unchanged chunked-only control. It used
+the official `/delay/10` raw request and the same route with `/delay/0`;
+both submit io_uring timeouts. One 10-second sample per cell used the same
+16 driver threads. All six samples completed with zero request errors and
+zero reconnects.
+
+| Workers | 10 ms throughput | 10 ms p99 | 0 ms throughput | 0 ms p99 |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 260,670 req/s | 155.5 ms | 253,420 req/s | 147.0 ms |
+| 8 | 385,230 req/s | 124.3 ms | 401,350 req/s | 162.0 ms |
+| 16 | 658,250 req/s | 66.6 ms | 561,520 req/s | 91.0 ms |
+
+These samples show the local closed-loop request cycle is well above 10 ms at
+this load. Reducing the configured delay does not consistently increase
+throughput. The single pairs cannot isolate client scheduling, kernel wakeups,
+timer submit/completion cost or server queueing. Preserve the requested wait.
+The diagnostics are under
+`/home/cnetmod-spawn-compact-validation/async-diagnosis` and are not score inputs.
+
+
+## 2026-11-27 - simdjson response writer
+
+Migrate the HttpArena /json response DTO to the simdjson 5.0.0 Builder and
+its native serialization hooks. Keep per-request DTO construction, all
+response fields, UTF-8 validation and the same HTTP response API. The
+adapter builds a static simdjson library pinned to f5d9dd09. The framework
+and other adapter JSON paths still use their existing JSON implementation.
+
+Arch WSL, Clang 23 Release, ThinLTO/mimalloc. Benchmark A and B used the
+same cnetmod f2e5c6a8 worktree with the prior local HTTP/2 and HTTP/3
+reverts. The only benchmark source change was the response writer.
+The measurement used the upstream workload shapes, a separate loopback
+namespace and one generator. All 48 measured samples passed request
+validation. The first h2c warm-up launch failed before any measurement
+because the URI fixture had CRLF endings. The runner normalized a copy.
+
+| Profile | 4 workers RPS / CPU per request | 8 workers | 16 workers |
+| --- | ---: | ---: | ---: |
+| JSON TLS, 12 s reverse order | +9.00% / −8.20% | +1.28% / −1.38% | +10.01% / −9.52% |
+| JSON h2c, 6 s | +17.32% / −14.59% | +14.44% / −12.83% | +15.31% / −14.01% |
+| JSON gzip, 6 s | +5.73% / −4.96% | +2.92% / −2.71% | +3.40% / −3.24% |
+
+The first six-second TLS block measured +24.33% / −0.68% / +7.54%
+throughput at 4/8/16, including a large four-worker control difference.
+The longer reverse block is reported separately. Each row reports one block,
+so the numbers are screening evidence, not the full cross-profile gate or
+an official score. Seven count/multiplier pairs matched across TLS, h2c,
+and gzip, totaling 42 checked payloads. Invalid counts returned 400.
+
+Raw samples, source, and binary hashes are under
+`/home/cnetmod-simdjson-response-validation`. The integration is local to
+the HttpArena adapter. No commits or pushes.
+
+## 2026-12-01 - simdjson response writer acceptance
+
+The current cnetmod worktree and the adapter were built twice in separate
+directories. The baseline and candidate differ only in the HttpArena JSON
+response writer. The candidate pins simdjson v5.0.0 at
+`f5d9dd095573269f4984f934374ed638efd12acd`. Baseline SHA256 is
+`324bc5ddbe6d482838fa429271d001ab719e086d98fbf1a95f5e385060afec30`;
+candidate SHA256 is
+`504958904f5fc8b97c3c194e4ddd17536bc652ba6780bd328ee4c91ed027fa4a`.
+The candidate executable is 384,472 bytes larger.
+
+Smoke requests covered seven count/multiplier pairs over TLS, h2c and gzip.
+All 21 decoded payloads matched the baseline, and invalid counts 0, 51 and
+`invalid` returned the expected 400 body. The final candidate also served
+10,000 HTTP/2 and 10,000 HTTP/3 requests through nginx at each of 4, 8 and 16
+workers. The Gateway checked seven direct and proxied compressed bodies.
+
+### Same-binary A/A
+
+The final CMake binary was linked to both variant labels. Six-second H2C and
+compressed-JSON samples and twelve-second TLS samples produced:
+
+| Profile | 4 workers | 8 workers | 16 workers |
+| --- | ---: | ---: | ---: |
+| RPS, JSON-TLS | +8.68% | +6.71% | +4.33% |
+| CPU/request, JSON-TLS | -11.37% | -6.19% | -4.66% |
+| RPS, JSON-H2C | -2.63% | -1.11% | -6.82% |
+| CPU/request, JSON-H2C | +2.56% | +1.27% | +7.71% |
+| RPS, compressed JSON | +2.68% | +0.60% | -4.80% |
+| CPU/request, compressed JSON | -2.88% | -0.85% | +5.11% |
+
+These are same-binary block differences, not candidate gains. They establish
+the minimum noise that a measured result must exceed.
+
+### Final A/B medians
+
+Each row uses the median of three balanced blocks.
+
+| Profile | Workers | RPS | CPU/request |
+| --- | ---: | ---: | ---: |
+| JSON-H2C, 1024 connections | 4 | +13.33% | -11.79% |
+| JSON-H2C, 1024 connections | 8 | +13.32% | -11.78% |
+| JSON-H2C, 1024 connections | 16 | +8.53% | -7.97% |
+| Compressed JSON, 4096 connections | 4 | +7.66% | -8.05% |
+| Compressed JSON, 4096 connections | 8 | +4.47% | -4.80% |
+| Compressed JSON, 4096 connections | 16 | -0.67% | +0.81% |
+| JSON-TLS, 4096 connections | 4 | +12.14% | -10.52% |
+| JSON-TLS, 4096 connections | 8 | +2.69% | -2.71% |
+| JSON-TLS, 4096 connections | 16 | +2.12% | -6.24% |
+
+All medians remain inside the 1% regression gate. JSON-H2C is the only profile
+that clearly exceeds same-binary A/A noise at every worker count. TLS and
+compressed JSON are retained as no-regression evidence, not counted as accepted
+throughput gains.
+
+The 4096-connection H2C gate measured +15.42%, +17.93% and an initial -21.19%
+at 4/8/16. The 16-worker result was rerun in three more balanced blocks:
++14.27%, +5.53% and +7.03%. Same-binary A/A blocks at the same load were
+-2.25%, -8.96% and -4.47%. Preserve the adverse first block; the repeat
+median is +7.03%, so there is no stable 16-worker regression, but the local
+host does not establish a precise gain there. Compressed JSON at 16,384
+connections measured +3.90%, +1.46% and +11.97% at 4/8/16.
+
+### Rejected builder reuse
+
+A thread-local simdjson builder removed per-response construction. Its
+4096-connection, 16-worker H2C blocks were +1.42%, -48.20% and +6.00%. The
+median +1.42% is below the A/A range, and the middle block is unusable.
+Restore the per-request builder; do not retain thread-local scratch on this
+evidence.
+
+### Build and packaging state
+
+The current-source CMake Release builds of both baseline and candidate pass.
+The nginx Gateway image was rebuilt and the three worker counts completed
+10,000 H2 plus 10,000 H3 requests. A full server Docker build was not accepted
+as evidence: its Ubuntu package step inherited a dead
+`127.0.0.1:7897` proxy and could not reach apt mirrors. The Dockerfile
+contains the pinned simdjson source, but image publication still requires CI
+network access.
+
+Raw source, binaries, A/A blocks, A/B blocks, high-connection repeats,
+gateway bodies and logs are under
+`/home/cnetmod-simdjson-final-gate` and
+`/home/cnetmod-simdjson-threadlocal-gate`.
+
+Decision: retain the simdjson writer as the local HttpArena adapter candidate.
+Do not commit or push it. Do not project a leaderboard rank until an official
+CI image reproduces the H2C result and the TLS/compressed noise is resolved.
+
+Independent review signed off on that exact local-candidate decision. It
+confirmed the current worktree still uses the per-request builder and recommends
+against submitting or publishing a score before the final Docker image is
+built and measured.

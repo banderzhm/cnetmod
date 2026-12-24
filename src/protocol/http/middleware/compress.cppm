@@ -59,6 +59,12 @@ struct compress_options
     /** @brief Brotli window size, log2 bytes (10-24). */
     int brotli_window = 18;
 
+    /**
+     * @brief When true and the client accepts both gzip and br at equal
+     * quality, prefer gzip for lower CPU/latency (useful with libdeflate).
+     */
+    bool prefer_gzip = false;
+
     /** @brief Maximum number of compression operations in flight. */
     std::size_t max_concurrency = 4;
 
@@ -93,4 +99,23 @@ struct compress_options
  * negotiation and bounded work.
  */
 [[nodiscard]] auto compress(compress_options opts = {}) -> http::middleware_fn;
+
+/**
+ * @brief Synchronously compresses an already populated response in-place using
+ * the same negotiation, libdeflate/zlib/Brotli codecs, and Vary header rules
+ * as the compress() middleware. Ideal for synchronous routes (get_sync /
+ * post_sync) to avoid coroutine frame overhead.
+ * @return true if the response body was compressed and Content-Encoding set.
+ */
+auto compress_response_sync(http::request_context& context,
+    const compress_options& opts = {}) -> bool;
+
+/**
+ * @brief Compresses `input` directly into `context.resp()`'s reusable body
+ * buffer (single-pass, zero intermediate body copy) when the client accepts
+ * gzip/br and compression shrinks the payload; otherwise sets `input` verbatim.
+ * @return true if the response body was compressed and Content-Encoding set.
+ */
+auto set_compressed_body_sync(http::request_context& context,
+    std::string_view input, const compress_options& opts = {}) -> bool;
 } // namespace cnetmod

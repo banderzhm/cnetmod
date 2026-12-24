@@ -1,3 +1,5 @@
+#include <csignal>
+
 // HttpArena HTTP/3 adapter. Keep the application workload identical when
 // comparing transport revisions; do not replace query parsing with a constant.
 import std;
@@ -86,10 +88,19 @@ auto handle_request(cnetmod::http::v3::http3_request& request,
     return {};
 }
 
+std::atomic<bool> g_h3_shutdown_requested{false};
+
+void handle_h3_shutdown_signal(int) noexcept
+{
+    g_h3_shutdown_requested.store(true, std::memory_order_relaxed);
+}
+
 } // namespace
 
 auto main(int argc, char** argv) -> int
 {
+    std::signal(SIGINT, handle_h3_shutdown_signal);
+    std::signal(SIGTERM, handle_h3_shutdown_signal);
     cnetmod::net_init network;
     logger::init("arena-h3", logger::level::warn);
     if (argc != 5 && argc != 6)
@@ -149,13 +160,16 @@ auto main(int argc, char** argv) -> int
         std::move(*encoded_baseline_headers));
     auto prepared_digits_storage =
         std::make_shared<std::vector<cnetmod::http::v3::http3_prepared_response>>();
-    prepared_digits_storage->reserve(10U);
-    for (char digit = '0'; digit <= '9'; ++digit)
+    prepared_digits_storage->reserve(257U);
+    for (unsigned number = 0U; number <= 256U; ++number)
     {
-        const std::array<char, 1> body{{digit}};
+        char digits_buf[16];
+        const auto [end, ec] = std::to_chars(digits_buf, digits_buf + sizeof(digits_buf), number);
+        if (ec != std::errc{})
+            return 1;
         auto prepared = cnetmod::http::v3::http3_prepared_response::encode(
             cnetmod::http::status::ok, baseline_fields,
-            std::string_view{body.data(), body.size()});
+            std::string_view{digits_buf, static_cast<std::size_t>(end - digits_buf)});
         if (!prepared)
         {
             logger::error{"failed to prepare baseline response: {}",
@@ -188,7 +202,18 @@ auto main(int argc, char** argv) -> int
         return handle_request(request, response, baseline_headers,
             prepared_digits);
     };
-    cnetmod::server_context context{workers, workers};
+    cnetmod::thread_affinity_options affinity{
+        .enabled = true,
+        .auto_assign_workers = true,
+    };
+    if (const auto* pin = std::getenv("CNETMOD_H3_AFFINITY");
+        pin && std::string_view{pin} == "0")
+        affinity.enabled = false;
+    cnetmod::server_context context{
+        workers,
+        workers,
+        std::move(affinity),
+        cnetmod::io_context_options::high_throughput()};
     const cnetmod::endpoint endpoint{cnetmod::ipv4_address::any(), static_cast<std::uint16_t>(port)};
     auto server = cnetmod::http::v3::make_http3_server(
         context, *tls, endpoint, std::move(handler));
@@ -233,11 +258,10 @@ auto main(int argc, char** argv) -> int
             configured.error().message()};
         return 1;
     }
-    // Let the client index its repeated request fields in our QPACK decoder
-    // table: literal Huffman decoding of every request was the largest item
-    // of the request path. The acknowledgements ride on the response packets.
-    // CNETMOD_QPACK_DECODER_CAPACITY=0 restores the static-only decoder.
-    std::uint64_t qpack_capacity = 4096U;
+    // Default to static-only QPACK decoding (capacity 0) so the session's
+    // 16-slot stateless wire cache hits directly without Huffman decoding or
+    // QPACK decoder-stream Section Acknowledgement overhead.
+    std::uint64_t qpack_capacity = 0U;
     if (const auto* capacity = std::getenv("CNETMOD_QPACK_DECODER_CAPACITY"))
         qpack_capacity = std::strtoull(capacity, nullptr, 10);
     if (const auto configured = server->set_qpack_settings(qpack_capacity,
@@ -260,7 +284,19 @@ auto main(int argc, char** argv) -> int
         logger::error{"HTTP/3 start failed: {}", result.error().message()};
         return 1;
     }
+    std::jthread shutdown_watcher([&context](std::stop_token token) {
+        while (!token.stop_requested())
+        {
+            if (g_h3_shutdown_requested.load(std::memory_order_relaxed))
+            {
+                context.stop();
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        }
+    });
     context.run();
+    shutdown_watcher.request_stop();
     logger::shutdown();
     return 0;
 }

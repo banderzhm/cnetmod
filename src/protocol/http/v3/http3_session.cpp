@@ -1649,10 +1649,14 @@ void http3_server_session::finish_peer_stream(stream_id id, bool unidirectional)
     // operator[] during header decoding also inserts an empty queue
     // for unblocked requests. Release it on every exit, including
     // cancellation/error paths, rather than retaining one per request.
-    completed_headers_.erase(id);
-    if (qpack_waiters_.contains(id))
-        (void)decoder_.cancel_blocked_stream(id);
-    qpack_waiters_.erase(id);
+    if (!completed_headers_.empty())
+        completed_headers_.erase(id);
+    if (!qpack_waiters_.empty())
+    {
+        if (qpack_waiters_.contains(id))
+            (void)decoder_.cancel_blocked_stream(id);
+        qpack_waiters_.erase(id);
+    }
     (void)conn_.retire_stream(id);
     if (unidirectional)
     {
@@ -2729,45 +2733,152 @@ void http3_server_session::serve_peer_stream(stream_id id)
         spawn_local(conn_.context(), cancel_owned(id, 0U));
         return;
     }
-    if (!request_header_mutex_.try_lock())
+    // Fast path for repeated stateless HTTP/3 requests: when the QPACK dynamic
+    // table is empty (e.g. default qpack_max_table_capacity == 0) and no
+    // blocked header blocks exist for this stream, identical wire bytes always
+    // decode to the identical http3_request with zero decoder acknowledgements.
+    const auto wire_view = wire.readable_view();
+    auto hash_wire = [](byte_view v) noexcept -> std::uint64_t
     {
-        hand_off(true);
-        return;
-    }
-    std::expected<http3_request, std::error_code> parsed;
-    std::shared_ptr<channel<std::monostate>> qpack_waiter;
-    {
-        async_lock_guard header_guard{request_header_mutex_, std::adopt_lock};
-        parsed = request_from_frames(decoder_, wire.readable_view(), id,
-            completed_header_blocks(id), &inline_request_headers_,
-            &inline_request_trailers_);
-        // Decoder acknowledgements are left pending: run() commits them for
-        // the whole accept batch before it flushes the responses.
-        if (!parsed && parsed.error() == std::make_error_code(std::errc::resource_unavailable_try_again))
-            qpack_waiter = qpack_waiter_for(qpack_waiters_, id);
-        else
-            qpack_waiters_.erase(id);
-    }
-    if (!parsed)
-    {
-        if (qpack_waiter)
+        std::uint64_t h = 14695981039346656037ULL;
+        for (const auto b : v)
         {
-            hand_off(true, std::move(qpack_waiter));
+            h ^= static_cast<std::uint64_t>(b);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    };
+
+    const bool cacheable_wire =
+        wire_view.size() >= 2U && wire_view.size() <= 512U &&
+        decoder_.get_dynamic_table_size() == 0U &&
+        completed_header_blocks(id).empty();
+    const std::uint64_t wire_hash = cacheable_wire ? hash_wire(wire_view) : 0ULL;
+    http3_request* active_request = nullptr;
+    bool hit_wire_cache = false;
+    if (cacheable_wire && stateless_wire_cache_any_)
+    {
+        const auto slot_idx = wire_hash & (stateless_wire_cache_slots - 1U);
+        const auto& slot = stateless_wire_cache_[slot_idx];
+        if (slot.hash == wire_hash && slot.wire.size() == wire_view.size() &&
+            std::memcmp(slot.wire.data(), wire_view.data(), wire_view.size()) == 0)
+        {
+            const bool reusable =
+                inline_cached_slot_idx_ == slot_idx &&
+                inline_cached_hash_ == wire_hash &&
+                inline_cached_request_.method == slot.request.method &&
+                inline_cached_request_.path == slot.request.path &&
+                inline_cached_request_.headers.size() == slot.request.headers.size() &&
+                std::equal(inline_cached_request_.headers.begin(),
+                    inline_cached_request_.headers.end(),
+                    slot.request.headers.begin()) &&
+                inline_cached_request_.body.empty() &&
+                inline_cached_request_.trailers.empty();
+            if (!reusable)
+            {
+                inline_cached_request_.method = slot.request.method;
+                inline_cached_request_.path.assign(slot.request.path);
+                inline_cached_request_.scheme.assign(slot.request.scheme);
+                inline_cached_request_.host.assign(slot.request.host);
+                inline_cached_request_.port = slot.request.port;
+                inline_cached_request_.protocol.assign(slot.request.protocol);
+                inline_cached_request_.version = slot.request.version;
+                inline_cached_request_.headers = slot.request.headers;
+                inline_cached_request_.priority = slot.request.priority;
+                inline_cached_request_.body.clear();
+                inline_cached_request_.trailers.clear();
+                inline_cached_slot_idx_ = slot_idx;
+                inline_cached_hash_ = wire_hash;
+            }
+            inline_cached_request_.request_stream = id;
+            active_request = &inline_cached_request_;
+            hit_wire_cache = true;
+        }
+    }
+
+    std::expected<http3_request, std::error_code> parsed;
+    if (!hit_wire_cache)
+    {
+        if (!request_header_mutex_.try_lock())
+        {
+            hand_off(true);
             return;
         }
-        ++active_streams_;
-        spawn_local(conn_.context(), close_owned(id, parsed.error()));
-        return;
+        std::shared_ptr<channel<std::monostate>> qpack_waiter;
+        {
+            async_lock_guard header_guard{request_header_mutex_, std::adopt_lock};
+            parsed = request_from_frames(decoder_, wire_view, id,
+                completed_header_blocks(id), &inline_request_headers_,
+                &inline_request_trailers_);
+            // Decoder acknowledgements are left pending: run() commits them for
+            // the whole accept batch before it flushes the responses.
+            if (!parsed && parsed.error() == std::make_error_code(std::errc::resource_unavailable_try_again))
+                qpack_waiter = qpack_waiter_for(qpack_waiters_, id);
+            else
+                qpack_waiters_.erase(id);
+        }
+        if (!parsed)
+        {
+            if (qpack_waiter)
+            {
+                hand_off(true, std::move(qpack_waiter));
+                return;
+            }
+            ++active_streams_;
+            spawn_local(conn_.context(), close_owned(id, parsed.error()));
+            return;
+        }
+        if (cacheable_wire && parsed->body.empty() && parsed->trailers.empty() &&
+            parsed->headers.size() <= 16U)
+        {
+            bool sensitive = false;
+            for (const auto& [k, v] : parsed->headers)
+            {
+                (void)v;
+                if (k.size() == 6U || k.size() == 13U || k.size() == 19U)
+                {
+                    auto eq_ci = [](std::string_view a, std::string_view b) noexcept
+                    {
+                        if (a.size() != b.size())
+                            return false;
+                        for (std::size_t i = 0; i < a.size(); ++i)
+                        {
+                            const auto c = static_cast<unsigned char>(a[i]);
+                            if (static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c) != b[i])
+                                return false;
+                        }
+                        return true;
+                    };
+                    if (eq_ci(k, "cookie") || eq_ci(k, "authorization") ||
+                        eq_ci(k, "proxy-authorization"))
+                    {
+                        sensitive = true;
+                        break;
+                    }
+                }
+            }
+            if (!sensitive)
+            {
+                auto& slot =
+                    stateless_wire_cache_[wire_hash & (stateless_wire_cache_slots - 1U)];
+                slot.hash = wire_hash;
+                slot.wire.assign(wire_view.begin(), wire_view.end());
+                slot.request = *parsed;
+                stateless_wire_cache_any_ = true;
+            }
+        }
+        active_request = &*parsed;
     }
 
     ++active_streams_;
-    if (parsed->body.size() > request_body_options_.max_bytes)
+    if (active_request->body.size() > request_body_options_.max_bytes)
     {
         spawn_local(conn_.context(), cancel_owned(id, 0x107U));
         return;
     }
-    http3_response response;
-    if (handler_(*parsed, response))
+    inline_response_.reset_for_reuse();
+    auto& response = inline_response_;
+    if (handler_(*active_request, response))
     {
         response.status = status::internal_server_error;
         response.body.clear();
@@ -2779,11 +2890,14 @@ void http3_server_session::serve_peer_stream(stream_id id)
     // The synchronous handler has returned, so no valid request reference can
     // outlive this point. Keep the vector allocations for the next inline
     // request while the remaining response path uses only the method.
-    const auto method = parsed->method;
-    inline_request_headers_ = std::move(parsed->headers);
-    inline_request_headers_.clear();
-    inline_request_trailers_ = std::move(parsed->trailers);
-    inline_request_trailers_.clear();
+    const auto method = active_request->method;
+    if (!hit_wire_cache)
+    {
+        inline_request_headers_ = std::move(parsed->headers);
+        inline_request_headers_.clear();
+        inline_request_trailers_ = std::move(parsed->trailers);
+        inline_request_trailers_.clear();
+    }
 
     // The common response (no pushes, no body producer, a consistent
     // length) is encoded and committed here; anything else, or a lock or
@@ -2797,8 +2911,11 @@ void http3_server_session::serve_peer_stream(stream_id id)
             spawn_local(conn_.context(), cancel_owned(id, 0U));
             return;
         }
-        auto encoded = copy_prepared_response(*response.prepared, suppress_body);
-        auto sent = conn_.try_send_now(id, encoded, {}, true);
+        const auto payload = response.prepared->payload(suppress_body);
+        const auto payload_bytes = std::as_bytes(std::span{payload});
+        thread_local std::vector<std::byte> prepared_scratch;
+        prepared_scratch.assign(payload_bytes.begin(), payload_bytes.end());
+        auto sent = conn_.try_send_now(id, prepared_scratch, {}, true);
         if (!sent)
         {
             spawn_local(conn_.context(), respond_owned(

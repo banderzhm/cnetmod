@@ -188,11 +188,11 @@ public:
     explicit server_context(
         unsigned workers = std::thread::hardware_concurrency(),
         unsigned pool_threads = std::thread::hardware_concurrency(),
-        thread_affinity_options affinity = {});
+        thread_affinity_options affinity = {}, std::optional<io_context_options> io_options = {});
 
     /// Uses an application-owned CPU pool instead of allocating a duplicate.
     server_context(unsigned workers, thread_pool& pool,
-        thread_affinity_options affinity = {});
+        thread_affinity_options affinity = {}, std::optional<io_context_options> io_options = {});
 
     ~server_context();
 
@@ -240,7 +240,7 @@ public:
     void stop();
 
 private:
-    void initialize_workers(unsigned worker_count);
+    void initialize_workers(unsigned worker_count, std::optional<io_context_options> options);
 
     std::unique_ptr<io_context> accept_io_;
     std::vector<std::unique_ptr<io_context>> workers_;

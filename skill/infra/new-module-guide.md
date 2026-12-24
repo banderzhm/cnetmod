@@ -68,9 +68,15 @@ export import cnetmod.core.error;
 export import cnetmod.core.my_feature;   // ← 新增
 ```
 
-### 步骤 4：CMake 自动收集
+### 步骤 4：同步显式源文件清单（`cmake/Sources.cmake`）
 
-根 `CMakeLists.txt` 使用 `file(GLOB_RECURSE ... "src/*.cppm")` 和 `file(GLOB_RECURSE ... "src/*.cpp")` 自动收集源文件，**无需手动注册**。重新 configure 即可识别新文件。
+根 `CMakeLists.txt` 通过显式清单 `cmake/Sources.cmake` 收集 `src/` 下的模块与实现文件（已移除 `GLOB_RECURSE CONFIGURE_DEPENDS` 以消除增量构建目录扫描开销）。新增、重命名或删除 `.cppm` / `.ixx` / `.cpp` 文件后，运行以下命令刷新清单：
+
+```bash
+python tools/sync_cmake_sources.py
+# 校验清单是否同步（可用于 CI 检查）：
+python tools/sync_cmake_sources.py --check
+```
 
 ## 新增协议模块
 

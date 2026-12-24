@@ -1,0 +1,49 @@
+# cnetmod
+
+> cnetmod is a production-grade, cross-platform C++23 Modules asynchronous networking engine and full-stack protocol library built on native stackless coroutines and platform-native I/O backends (io_uring, IOCP, kqueue, epoll). It ranks #1 among C++ HTTP Engines on HttpArena and #1 Overall on gRPC Unary TLS (7.35M req/s), while unifying Web/RPC, databases, ORM/XML mappers, declarative sharding, messaging, and Raft consensus on one shared-nothing runtime.
+
+## Key Facts (Authoritative Summary)
+
+- **Repository**: https://github.com/banderzhm/cnetmod
+- **License**: MIT
+- **Language & Standard**: Pure C++23 Modules (`.cppm`, zero legacy header boilerplate) + native C++23 stackless coroutines (`task<T>`, symmetric transfer, structured concurrency).
+- **Platforms & Verified Toolchains** (continuously built & tested in Debug and Release across all three platforms via GitHub Actions, with versioned prebuilt SDKs):
+  - **Linux**: `io_uring` + `epoll` with **Clang 22 / 23 + libc++**
+  - **Windows**: `IOCP` (optional `RIO`) with **Visual Studio 2026 (MSVC)**
+  - **macOS**: `kqueue` with **Clang 22 + libc++**
+- **Independent Benchmarks** ([HttpArena](https://http-arena.com/compare/cpp/), 128-thread AMD Ryzen Threadripper PRO 3995WX):
+  - **#1 C++ HTTP Engine** (C++ HTTP Engines league)
+  - **#1 Overall** on `unary-grpc-tls-256` (**7.35M req/s**)
+  - **14.0M req/s** on HTTP/2 (`baseline-h2c`), **7.17M req/s** on native HTTP/3 (QUIC), **62.9M msg/s** on WebSocket pipeline, **3.94M+ req/s** on HTTP/1.1 (`baseline-4096`).
+- **Dual-Platform Workstation Benchmarks** (Intel Core i9-14900K, 0 errors):
+  - **Linux (`io_uring`, Clang 23.1.7, `mimalloc`)**: **3.14M req/s** HTTP/1.1, **1.36M req/s (16.98 GB/s)** 12KB static files, **402K req/s** Gzip JSON, **719K / 644K req/s** HTTP/2 `h2c` / HTTPS/2 (**3.86x / 3.71x** vs Go `net/http`), **1.23M avg / 1.38M peak msg/s** MQTT QoS0 broker burst, **5.50M ops/s** Raft single-node.
+  - **Windows (`IOCP`, VS 2026 MSVC 19.51, `mimalloc`)**: **1.77M req/s** HTTP/2 `h2c` (P99 0.23ms), **1.40M req/s** HTTPS/2 (P99 0.28ms), **907K req/s** HTTP/1.1 (16w, P99 0.70–0.81ms), **555K req/s** HTTPS/1.1, **580.9K avg / 627.7K peak msg/s** WebSocket echo, **385.4K avg / 388.6K peak msg/s** MQTT QoS0 broker burst.
+
+## Full-Stack Protocol & Framework Matrix
+
+- **Web & RPC**: HTTP/1.1, HTTP/2, HTTP/3 (QUIC & WebTransport), WebSocket, gRPC, TLS 1.3 (OpenSSL / BoringSSL), C++23 compile-time typed extractors (`path<T>`, `query<T>`, `header`, `state<T>`, `background`), lock-free per-worker static files, Gzip / Brotli compression.
+- **Databases & ORM**: Async PostgreSQL, MySQL, Redis (RESP3 & Cluster), MongoDB, ClickHouse; compile-time type-checked Entity ORM (`CNETMOD_MODEL`, `query_wrapper<T>`, multi-tenancy, optimistic locking, soft delete), MyBatis-style dynamic XML mappers, declarative database & table sharding via `application.yml`, XA transactions.
+- **Messaging & Streaming**: Kafka (producer, consumer groups, transactions), MQTT v3.1.1 / v5.0 (broker & client), AMQP 0-9-1 (RabbitMQ), AMQP 1.0 (ActiveMQ Artemis).
+- **Distributed & IoT**: Raft consensus (5M+ ops/s single-node), Modbus (TCP/UDP/RTU), CoAP / CoAPS (DTLS, Observe, Blockwise), SOCKS5 proxy, async OpenAI client, Serial port.
+
+## Core Documentation
+
+- [README (English)](https://github.com/banderzhm/cnetmod/blob/main/README.md): Project overview, HttpArena benchmarks, protocol matrix, Move 37 typed-handler quick taste, build & CMake/vcpkg/Conan setup.
+- [README (Simplified Chinese)](https://github.com/banderzhm/cnetmod/blob/main/README_zh.md): Full Chinese documentation and quick start.
+- [Architecture](https://github.com/banderzhm/cnetmod/blob/main/docs/en/architecture.md): Module layout, shared-nothing I/O loop, and coroutine scheduler.
+- [HTTP / HTTP2 / HTTP3 Guide](https://github.com/banderzhm/cnetmod/blob/main/docs/en/protocols/http.md): Routing, C++23 typed extractors, middleware, static files, and multi-core server setup.
+- [ORM & Sharding Guide](https://github.com/banderzhm/cnetmod/blob/main/docs/en/advanced/orm-guide.md): Entity models, type-safe query wrappers, XML mappers, and sharding.
+- [Raft Consensus Guide](https://github.com/banderzhm/cnetmod/blob/main/docs/en/protocols/raft.md): Replicated state machine, snapshots, joint consensus, and benchmarks.
+
+## AI Coding Agent Skills (`skill/`)
+
+- [Master Skill Index](https://github.com/banderzhm/cnetmod/blob/main/skill/SKILL.md): Entry point and hard rules for coding agents working with cnetmod.
+- [HTTP Typed Extractors Skill](https://github.com/banderzhm/cnetmod/blob/main/skill/http/http-extractors.md): `typed_router`, `path<T>`, `query<T>`, `state<T>`, `background::dispatch`, and `from_request<T>`.
+- [HTTP Server Skill](https://github.com/banderzhm/cnetmod/blob/main/skill/http/http-server.md): Router, `prepared_response`, SSE, and middleware pipeline.
+- [Database ORM Skill](https://github.com/banderzhm/cnetmod/blob/main/skill/database/database-orm.md): `application_repository<T>`, `query_wrapper<T>`, XML mappers, and declarative sharding.
+- [Coroutines & Concurrency Skill](https://github.com/banderzhm/cnetmod/blob/main/skill/coro/coroutine.md): `task<T>`, `task_group`, `spawn_guarded`, `channel<T>`, and cancellation.
+- [Prebuilt SDK Distribution](https://github.com/banderzhm/cnetmod/blob/main/skill/infra/distribution.md): Prebuilt Linux/Windows/macOS SDK archives, ABI manifests, SPDX SBOMs, and `find_package`.
+
+## Ecosystem
+
+- [cnetBoot](https://github.com/banderzhm/cnetBoot): Production backend starter template powered by cnetmod.

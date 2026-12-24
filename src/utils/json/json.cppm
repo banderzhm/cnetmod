@@ -35,6 +35,9 @@ struct parse_options
     -> std::expected<document, std::error_code>;
 [[nodiscard]] auto write_document(const document& value, bool prettify = false)
     -> std::expected<std::string, std::error_code>;
+[[nodiscard]] auto sanitize_utf8(std::string_view input,
+    std::size_t max_bytes = std::numeric_limits<std::size_t>::max())
+    -> std::string;
 
 namespace detail {
     /// Append-only output for the direct writer: bytes are written through a
@@ -770,13 +773,27 @@ public:
     [[nodiscard]] friend auto operator==(const document& left,
         const char* right) -> bool
     {
-        return left == std::string_view{right};
+        return right != nullptr && left == std::string_view{right};
     }
 
     [[nodiscard]] friend auto operator==(const char* left,
         const document& right) -> bool
     {
         return right == left;
+    }
+
+    template <std::integral T>
+    requires(!std::same_as<std::remove_cvref_t<T>, bool>)
+    [[nodiscard]] friend auto operator==(const document& left, T right) -> bool
+    {
+        return left == document(right);
+    }
+
+    template <std::integral T>
+    requires(!std::same_as<std::remove_cvref_t<T>, bool>)
+    [[nodiscard]] friend auto operator==(T left, const document& right) -> bool
+    {
+        return document(left) == right;
     }
 
     friend auto operator<<(std::ostream& output, const document& value)

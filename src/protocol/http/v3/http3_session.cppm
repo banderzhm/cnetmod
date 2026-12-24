@@ -139,14 +139,43 @@ export struct http3_response
     void use_prepared(const http3_prepared_response& value) noexcept
     {
         status = value.status();
-        headers.clear();
-        static_headers.reset();
-        body.clear();
-        shared_body.reset();
-        body_source.reset();
-        trailers.clear();
-        pushes.clear();
+        if (!headers.empty())
+            headers.clear();
+        if (static_headers)
+            static_headers.reset();
+        if (!body.empty())
+            body.clear();
+        if (shared_body)
+            shared_body.reset();
+        if (body_source)
+            body_source.reset();
+        if (!trailers.empty())
+            trailers.clear();
+        if (!pushes.empty())
+            pushes.clear();
         prepared = std::addressof(value);
+    }
+    void reset_for_reuse() noexcept
+    {
+        status = status::ok;
+        version = http_version::http_3;
+        if (!headers.empty())
+            headers.clear();
+        if (static_headers)
+            static_headers.reset();
+        prepared = nullptr;
+        if (!body.empty())
+            body.clear();
+        if (shared_body)
+            shared_body.reset();
+        if (body_stream)
+            body_stream.reset();
+        if (body_source)
+            body_source.reset();
+        if (!trailers.empty())
+            trailers.clear();
+        if (!pushes.empty())
+            pushes.clear();
     }
     std::string body;
     /// Optional immutable buffered body storage. Servers can share preloaded
@@ -445,6 +474,20 @@ private:
     // request headers do not allocate a new vector for every stream.
     header_map inline_request_headers_;
     header_map inline_request_trailers_;
+    struct stateless_wire_cache_entry
+    {
+        std::uint64_t hash{};
+        std::vector<std::byte> wire;
+        http3_request request;
+    };
+    static constexpr std::size_t stateless_wire_cache_slots = 16U;
+    std::array<stateless_wire_cache_entry, stateless_wire_cache_slots>
+        stateless_wire_cache_{};
+    bool stateless_wire_cache_any_{false};
+    http3_request inline_cached_request_{};
+    std::size_t inline_cached_slot_idx_{stateless_wire_cache_slots};
+    std::uint64_t inline_cached_hash_{};
+    http3_response inline_response_{};
     bool peer_control_stream_seen_{};
     bool peer_settings_seen_{};
     bool peer_datagram_enabled_{};
