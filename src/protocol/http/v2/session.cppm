@@ -80,6 +80,11 @@ struct server_response
     std::shared_ptr<const preencoded_header_block> preencoded_headers;
     /// Non-owning HPACK block kept alive by `body_lease` (zero-atomic fast path).
     const preencoded_header_block* borrowed_preencoded_headers = nullptr;
+    using direct_body_writer_fn =
+        std::size_t (*)(char* dst, std::size_t max_bytes, const void* ctx) noexcept;
+    direct_body_writer_fn direct_body_writer = nullptr;
+    std::size_t direct_body_max_bytes = 0;
+    alignas(8) std::array<std::byte, 24U> direct_body_ctx{};
     bool automatic_content_length = true;
 
     void reset_fast() noexcept
@@ -107,6 +112,8 @@ struct server_response
         if (preencoded_headers)
             preencoded_headers.reset();
         borrowed_preencoded_headers = nullptr;
+        direct_body_writer = nullptr;
+        direct_body_max_bytes = 0;
         automatic_content_length = true;
     }
 };
@@ -270,9 +277,92 @@ private:
     std::unique_ptr<cnetmod::task_group> background_;
     std::uint32_t active_header_handlers_{};
     cnetmod::async_mutex writer_mutex_;
+    struct raw_byte_buffer
+    {
+        std::byte* ptr_{};
+        std::size_t size_{};
+        std::size_t cap_{};
+
+        raw_byte_buffer() noexcept = default;
+        ~raw_byte_buffer() noexcept { delete[] ptr_; }
+        raw_byte_buffer(const raw_byte_buffer&) = delete;
+        auto operator=(const raw_byte_buffer&) -> raw_byte_buffer& = delete;
+        raw_byte_buffer(raw_byte_buffer&& o) noexcept
+            : ptr_(o.ptr_), size_(o.size_), cap_(o.cap_)
+        {
+            o.ptr_ = nullptr;
+            o.size_ = 0;
+            o.cap_ = 0;
+        }
+        auto operator=(raw_byte_buffer&& o) noexcept -> raw_byte_buffer&
+        {
+            if (this != &o)
+            {
+                delete[] ptr_;
+                ptr_ = o.ptr_;
+                size_ = o.size_;
+                cap_ = o.cap_;
+                o.ptr_ = nullptr;
+                o.size_ = 0;
+                o.cap_ = 0;
+            }
+            return *this;
+        }
+
+        [[nodiscard]] auto data() noexcept -> std::byte* { return ptr_; }
+        [[nodiscard]] auto data() const noexcept -> const std::byte* { return ptr_; }
+        [[nodiscard]] auto size() const noexcept -> std::size_t { return size_; }
+        [[nodiscard]] auto capacity() const noexcept -> std::size_t { return cap_; }
+        [[nodiscard]] auto empty() const noexcept -> bool { return size_ == 0; }
+        [[nodiscard]] auto begin() noexcept -> std::byte* { return ptr_; }
+        [[nodiscard]] auto begin() const noexcept -> const std::byte* { return ptr_; }
+        [[nodiscard]] auto end() noexcept -> std::byte* { return ptr_ + size_; }
+        [[nodiscard]] auto end() const noexcept -> const std::byte* { return ptr_ + size_; }
+        void clear() noexcept { size_ = 0; }
+        void swap(raw_byte_buffer& o) noexcept
+        {
+            std::swap(ptr_, o.ptr_);
+            std::swap(size_, o.size_);
+            std::swap(cap_, o.cap_);
+        }
+        void reserve(std::size_t new_cap)
+        {
+            if (new_cap <= cap_)
+                return;
+            auto* next = new std::byte[new_cap];
+            if (size_ > 0)
+                std::memcpy(next, ptr_, size_);
+            delete[] ptr_;
+            ptr_ = next;
+            cap_ = new_cap;
+        }
+        void resize_uninitialized(std::size_t new_size)
+        {
+            if (new_size > cap_)
+                reserve(std::max(new_size, std::max<std::size_t>(cap_ * 2U, 131072U)));
+            size_ = new_size;
+        }
+        void append(const std::byte* src, std::size_t n)
+        {
+            if (n == 0)
+                return;
+            const auto old = size_;
+            resize_uninitialized(old + n);
+            std::memcpy(ptr_ + old, src, n);
+        }
+        template <typename It>
+        void insert(std::byte*, It first, It last)
+        {
+            const auto n = static_cast<std::size_t>(last - first);
+            if (n == 0)
+                return;
+            append(std::to_address(first), n);
+        }
+    };
+
     std::vector<std::byte> input_;
-    std::vector<std::byte> outbound_;
-    std::vector<std::byte> write_buffer_;
+    raw_byte_buffer outbound_;
+    raw_byte_buffer write_buffer_;
     /// A borrowed payload transmitted after outbound_[0, offset). The owner
     /// keeps the bytes alive until the write that carries them completes.
     struct borrowed_segment

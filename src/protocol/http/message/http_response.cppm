@@ -98,6 +98,8 @@ public:
         borrowed_preencoded_h2_headers_ = nullptr;
         borrowed_h1_headers_ = {};
         body_source_.reset();
+        direct_body_writer_ = nullptr;
+        direct_body_max_bytes_ = 0U;
         body_.clear();
         auto generated = std::invoke(generator, body_);
         if (!generated)
@@ -323,6 +325,55 @@ public:
     /// the normal response-builder override semantics.
     void set_cached_date_header(std::array<char, 29U> value) noexcept;
 
+    using direct_body_writer_fn =
+        std::size_t (*)(char* dst, std::size_t max_bytes, const void* ctx) noexcept;
+
+    /// Stream-write the response body directly into the transport's outbound
+    /// frame buffer on HTTP/2 (zero intermediate body copy), or into the
+    /// response body buffer on HTTP/1.1.
+    template <typename Ctx>
+    requires (std::is_trivially_copyable_v<Ctx> && sizeof(Ctx) <= 24U && alignof(Ctx) <= 8U)
+    void set_direct_body_writer(direct_body_writer_fn fn, std::size_t max_bytes,
+        const Ctx& ctx) noexcept
+    {
+        if (version_ == http_version::http_2)
+        {
+            invalidate_prepared_h1();
+            shared_body_.reset();
+            borrowed_body_ = {};
+            borrowed_lease_.reset();
+            borrowed_preencoded_h2_headers_ = nullptr;
+            borrowed_h1_headers_ = {};
+            body_source_.reset();
+            body_.clear();
+            direct_body_writer_ = fn;
+            direct_body_max_bytes_ = max_bytes;
+            std::memcpy(direct_body_ctx_.data(), &ctx, sizeof(Ctx));
+            return;
+        }
+        (void)generate_body([&](std::string& out) -> std::expected<void, std::error_code>
+        {
+            out.resize_and_overwrite(max_bytes, [&](char* buf, std::size_t cap) noexcept
+            {
+                return fn(buf, cap, &ctx);
+            });
+            return {};
+        });
+    }
+
+    [[nodiscard]] auto direct_body_writer() const noexcept -> direct_body_writer_fn
+    {
+        return direct_body_writer_;
+    }
+    [[nodiscard]] auto direct_body_max_bytes() const noexcept -> std::size_t
+    {
+        return direct_body_max_bytes_;
+    }
+    [[nodiscard]] auto direct_body_ctx() const noexcept -> const std::array<std::byte, 24U>&
+    {
+        return direct_body_ctx_;
+    }
+
     [[nodiscard]] auto cached_date_header() const noexcept -> std::string_view;
 
 private:
@@ -376,6 +427,9 @@ private:
     bool prepared_h1_valid_{};
     std::array<char, 29U> cached_date_header_{};
     bool has_cached_date_header_ = false;
+    direct_body_writer_fn direct_body_writer_{};
+    std::size_t direct_body_max_bytes_{};
+    alignas(8) std::array<std::byte, 24U> direct_body_ctx_{};
 };
 
 } // namespace cnetmod::http

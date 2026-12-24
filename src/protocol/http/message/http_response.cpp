@@ -421,6 +421,8 @@ void response::reset(int status_code, http_version version) noexcept
         borrowed_lease_.reset();
     borrowed_h1_headers_ = {};
     borrowed_preencoded_h2_headers_ = nullptr;
+    direct_body_writer_ = nullptr;
+    direct_body_max_bytes_ = 0U;
     if (body_source_)
         body_source_.reset();
     if (preencoded_h2_headers_)

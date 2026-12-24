@@ -607,7 +607,14 @@ namespace detail {
         result.body_lease = output.take_borrowed_lease();
         result.shared_body = output.take_shared_body();
         result.body_source = output.take_body_source();
-        if (result.body_lease)
+        if (output.direct_body_writer() != nullptr)
+        {
+            result.direct_body_writer = output.direct_body_writer();
+            result.direct_body_max_bytes = output.direct_body_max_bytes();
+            result.direct_body_ctx = output.direct_body_ctx();
+            result.automatic_content_length = false;
+        }
+        else if (result.body_lease)
         {
             result.borrowed_body_text = output.borrowed_body();
         }
@@ -1777,12 +1784,12 @@ auto server::handle_h2(socket& client, io_context& io,
     auto reader = [&io, &client, &cancellation](mutable_buffer buffer)
         -> task<std::expected<std::size_t, std::error_code>>
     {
-        co_return co_await async_read(io, client, buffer, cancellation);
+        return async_read(io, client, buffer, cancellation);
     };
     auto writer = [&io, &client, &write_cancellation](const_buffer buffer)
         -> task<std::expected<void, std::error_code>>
     {
-        co_return co_await async_write_all(io, client, buffer, write_cancellation);
+        return async_write_all(io, client, buffer, write_cancellation);
     };
     auto filter = make_h2_buffered_request_filter();
     const bool buffer_complete = static_cast<bool>(filter);
@@ -1794,7 +1801,7 @@ auto server::handle_h2(socket& client, io_context& io,
         [&io, &client](std::span<const const_buffer> parts)
             -> task<std::expected<void, std::error_code>>
         {
-            co_return co_await async_write_gather_all(io, client, parts);
+            return async_write_gather_all(io, client, parts);
         });
     co_await session.run(initial);
 }

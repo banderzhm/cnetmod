@@ -166,7 +166,11 @@ void session::set_sync_handler_into(sync_server_handler_into handler)
 auto session::take_outbound() -> std::vector<std::byte>
 {
     if (outbound_borrowed_.empty())
-        return std::exchange(outbound_, {});
+    {
+        std::vector<std::byte> out(outbound_.begin(), outbound_.end());
+        outbound_.clear();
+        return out;
+    }
     std::vector<std::byte> joined;
     joined.reserve(pending_outbound_bytes());
     std::size_t cursor = 0;
@@ -195,10 +199,7 @@ void session::queue_frame(frame_header header,
 {
     const auto len = static_cast<std::uint32_t>(payload.size());
     const auto old_size = outbound_.size();
-    const auto need = old_size + 9U + payload.size();
-    if (outbound_.capacity() < need)
-        outbound_.reserve(std::max(need, std::max<std::size_t>(outbound_.capacity() * 2U, 131072U)));
-    outbound_.resize(need);
+    outbound_.resize_uninitialized(old_size + 9U + payload.size());
     auto* dst = outbound_.data() + old_size;
     dst[0] = static_cast<std::byte>((len >> 16U) & 0xFFU);
     dst[1] = static_cast<std::byte>((len >> 8U) & 0xFFU);
@@ -339,7 +340,7 @@ void session::queue_response(std::uint32_t stream_id, server_response& response,
             std::make_shared<const std::string>(std::move(response.body_text));
         response.body_text.clear();
     }
-    const auto body = response.shared_body
+    auto body = response.shared_body
         ? std::as_bytes(std::span{*response.shared_body})
         : !response.borrowed_body_text.empty()
         ? std::as_bytes(std::span{response.borrowed_body_text})
@@ -371,7 +372,7 @@ void session::queue_response(std::uint32_t stream_id, server_response& response,
     else if (response.status == 200U &&
         !fast_ct.empty() && fast_ct.size() < 127U &&
         response.headers.empty() && response.static_headers.fields().empty() &&
-        response.automatic_content_length)
+        (response.automatic_content_length || response.direct_body_writer != nullptr))
     {
         // Stateless RFC 7541 §6.1 / §6.2.2 fast path for standard 200 OK
         // responses with a single content-type header (e.g. JSON/HTML/text):
@@ -405,7 +406,7 @@ void session::queue_response(std::uint32_t stream_id, server_response& response,
             std::memcpy(fast_header_block.data() + pos, fast_ct.data(), fast_ct.size());
             pos += fast_ct.size();
         }
-        if (!body.empty())
+        if (response.automatic_content_length && !body.empty())
         {
             char len_buf[24];
             const auto [end, ec] =
@@ -470,7 +471,109 @@ void session::queue_response(std::uint32_t stream_id, server_response& response,
         header_block = encoded_headers_;
     }
     const auto has_trailers = !response.trailers.empty() || !response.static_trailers.empty();
-    const auto end_on_headers = body.empty() && !has_trailers;
+    const auto end_on_headers = body.empty() && !has_trailers && response.direct_body_writer == nullptr;
+
+    // Zero-copy direct-into-outbound_ body serialization for detached HTTP/2
+    // responses: writes HEADERS + DATA directly into outbound_ without an
+    // intermediate body buffer or second memcpy.
+    if (detached && !has_trailers && response.direct_body_writer != nullptr &&
+        response.direct_body_max_bytes <= static_cast<std::size_t>(peer_.max_frame_size) &&
+        send_window_ >= static_cast<std::int64_t>(response.direct_body_max_bytes) &&
+        static_cast<std::int64_t>(peer_.initial_window_size) >=
+            static_cast<std::int64_t>(response.direct_body_max_bytes))
+    {
+        const auto hlen = static_cast<std::uint32_t>(header_block.size());
+        const auto old_size = outbound_.size();
+        outbound_.resize_uninitialized(old_size + 18U + header_block.size() + response.direct_body_max_bytes);
+        auto* dst = outbound_.data() + old_size;
+        const auto sid = stream_id & 0x7FFF'FFFFU;
+        dst[0] = static_cast<std::byte>((hlen >> 16U) & 0xFFU);
+        dst[1] = static_cast<std::byte>((hlen >> 8U) & 0xFFU);
+        dst[2] = static_cast<std::byte>(hlen & 0xFFU);
+        dst[3] = static_cast<std::byte>(frame_type::headers);
+        dst[4] = static_cast<std::byte>(flag_end_headers);
+        dst[5] = static_cast<std::byte>((sid >> 24U) & 0xFFU);
+        dst[6] = static_cast<std::byte>((sid >> 16U) & 0xFFU);
+        dst[7] = static_cast<std::byte>((sid >> 8U) & 0xFFU);
+        dst[8] = static_cast<std::byte>(sid & 0xFFU);
+        std::memcpy(dst + 9U, header_block.data(), header_block.size());
+        auto* data_hdr = dst + 9U + header_block.size();
+        const auto blen = response.direct_body_writer(
+            reinterpret_cast<char*>(data_hdr + 9U),
+            response.direct_body_max_bytes,
+            response.direct_body_ctx.data());
+        data_hdr[0] = static_cast<std::byte>((blen >> 16U) & 0xFFU);
+        data_hdr[1] = static_cast<std::byte>((blen >> 8U) & 0xFFU);
+        data_hdr[2] = static_cast<std::byte>(blen & 0xFFU);
+        data_hdr[3] = static_cast<std::byte>(frame_type::data);
+        data_hdr[4] = static_cast<std::byte>(flag_end_stream);
+        data_hdr[5] = static_cast<std::byte>((sid >> 24U) & 0xFFU);
+        data_hdr[6] = static_cast<std::byte>((sid >> 16U) & 0xFFU);
+        data_hdr[7] = static_cast<std::byte>((sid >> 8U) & 0xFFU);
+        data_hdr[8] = static_cast<std::byte>(sid & 0xFFU);
+        outbound_.resize_uninitialized(old_size + 18U + header_block.size() + blen);
+        send_window_ -= static_cast<std::int32_t>(blen);
+        return;
+    }
+
+    // Fallback: if direct_body_writer couldn't take the single-frame fast path
+    // (e.g. send window smaller than max_bytes), materialize once into body_text.
+    if (response.direct_body_writer != nullptr)
+    {
+        response.body_text.resize_and_overwrite(response.direct_body_max_bytes,
+            [&](char* buf, std::size_t cap) noexcept
+            {
+                return response.direct_body_writer(
+                    buf, cap, response.direct_body_ctx.data());
+            });
+        response.direct_body_writer = nullptr;
+        body = std::as_bytes(std::span{response.body_text});
+    }
+
+    // Fast path for detached sync responses whose entire body fits in a single
+    // DATA frame within the peer/connection send window: write HEADERS + DATA
+    // contiguously in one resize and skip streams_.find() / streams_.erase().
+    if (detached && !has_trailers && !body.empty() &&
+        body.size() <= static_cast<std::size_t>(peer_.max_frame_size) &&
+        !(gather_writer_ && (response.body_lease || response.shared_body) &&
+            body.size() >= borrowed_frame_threshold) &&
+        send_window_ >= static_cast<std::int64_t>(body.size()) &&
+        static_cast<std::int64_t>(peer_.initial_window_size) >=
+            static_cast<std::int64_t>(body.size()))
+    {
+        send_window_ -= static_cast<std::int32_t>(body.size());
+        const auto hlen = static_cast<std::uint32_t>(header_block.size());
+        const auto blen = static_cast<std::uint32_t>(body.size());
+        const auto old_size = outbound_.size();
+        outbound_.resize_uninitialized(old_size + 18U + header_block.size() + body.size());
+        auto* dst = outbound_.data() + old_size;
+        const auto sid = stream_id & 0x7FFF'FFFFU;
+        // HEADERS frame header
+        dst[0] = static_cast<std::byte>((hlen >> 16U) & 0xFFU);
+        dst[1] = static_cast<std::byte>((hlen >> 8U) & 0xFFU);
+        dst[2] = static_cast<std::byte>(hlen & 0xFFU);
+        dst[3] = static_cast<std::byte>(frame_type::headers);
+        dst[4] = static_cast<std::byte>(flag_end_headers);
+        dst[5] = static_cast<std::byte>((sid >> 24U) & 0xFFU);
+        dst[6] = static_cast<std::byte>((sid >> 16U) & 0xFFU);
+        dst[7] = static_cast<std::byte>((sid >> 8U) & 0xFFU);
+        dst[8] = static_cast<std::byte>(sid & 0xFFU);
+        std::memcpy(dst + 9U, header_block.data(), header_block.size());
+        dst += 9U + header_block.size();
+        // DATA frame header (END_STREAM)
+        dst[0] = static_cast<std::byte>((blen >> 16U) & 0xFFU);
+        dst[1] = static_cast<std::byte>((blen >> 8U) & 0xFFU);
+        dst[2] = static_cast<std::byte>(blen & 0xFFU);
+        dst[3] = static_cast<std::byte>(frame_type::data);
+        dst[4] = static_cast<std::byte>(flag_end_stream);
+        dst[5] = static_cast<std::byte>((sid >> 24U) & 0xFFU);
+        dst[6] = static_cast<std::byte>((sid >> 16U) & 0xFFU);
+        dst[7] = static_cast<std::byte>((sid >> 8U) & 0xFFU);
+        dst[8] = static_cast<std::byte>(sid & 0xFFU);
+        std::memcpy(dst + 9U, body.data(), body.size());
+        return;
+    }
+
     queue_frame({.type = frame_type::headers,
                     .flags = static_cast<std::uint8_t>(
                         flag_end_headers | (end_on_headers ? flag_end_stream : 0)),
@@ -478,7 +581,10 @@ void session::queue_response(std::uint32_t stream_id, server_response& response,
         header_block);
     std::size_t offset{};
     if (queue_response_data(stream_id, response, offset, detached))
-        streams_.erase(stream_id);
+    {
+        if (!detached)
+            streams_.erase(stream_id);
+    }
     else
     {
         if (!response.borrowed_body_text.empty() && !response.body_lease)
@@ -501,10 +607,10 @@ void session::queue_response(std::uint32_t stream_id, server_response& response,
 auto session::queue_response_data(std::uint32_t stream_id, server_response& response,
     std::size_t& offset, bool detached) -> bool
 {
-    const auto found = streams_.find(stream_id);
+    const auto found = detached ? streams_.end() : streams_.find(stream_id);
     if (found == streams_.end() && !detached)
         return true;
-    const auto body = response.shared_body
+    auto body = response.shared_body
         ? std::as_bytes(std::span{*response.shared_body})
         : !response.borrowed_body_text.empty()
         ? std::as_bytes(std::span{response.borrowed_body_text})
