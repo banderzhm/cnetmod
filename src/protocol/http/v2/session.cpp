@@ -158,6 +158,11 @@ void session::set_gather_writer(transport_gather_writer writer)
     gather_writer_ = std::move(writer);
 }
 
+void session::set_sync_handler_into(sync_server_handler_into handler)
+{
+    sync_handler_into_ = std::move(handler);
+}
+
 auto session::take_outbound() -> std::vector<std::byte>
 {
     if (outbound_borrowed_.empty())
@@ -303,7 +308,7 @@ auto session::validate_headers(std::span<const header_field> fields) const
         : std::make_error_code(std::errc::protocol_error);
 }
 
-void session::queue_response(std::uint32_t stream_id, server_response response, bool detached)
+void session::queue_response(std::uint32_t stream_id, server_response& response, bool detached)
 {
     if (!detached && !streams_.contains(stream_id))
         return;
@@ -335,6 +340,12 @@ void session::queue_response(std::uint32_t stream_id, server_response response, 
         response.inline_header_count == 0 &&
         response.headers.empty() && response.static_headers.empty() &&
         response.body_source == nullptr;
+    const std::string_view fast_ct = !response.borrowed_content_type.empty()
+        ? response.borrowed_content_type
+        : (response.inline_header_count == 1U &&
+           response.inline_headers[0].name == "content-type")
+            ? std::string_view{response.inline_headers[0].value}
+            : std::string_view{};
     std::array<std::byte, 192> fast_header_block{};
     if (use_preencoded)
     {
@@ -343,10 +354,8 @@ void session::queue_response(std::uint32_t stream_id, server_response response, 
         header_block = preencoded->block;
     }
     else if (response.status == 200U &&
-        response.inline_header_count == 1U &&
+        !fast_ct.empty() && fast_ct.size() < 127U &&
         response.headers.empty() && response.static_headers.fields().empty() &&
-        response.inline_headers[0].name == "content-type" &&
-        response.inline_headers[0].value.size() < 127U &&
         response.automatic_content_length)
     {
         // Stateless RFC 7541 §6.1 / §6.2.2 fast path for standard 200 OK
@@ -355,12 +364,32 @@ void session::queue_response(std::uint32_t stream_id, server_response response, 
         // response_headers_, or std::to_string().
         std::size_t pos = 0;
         fast_header_block[pos++] = std::byte{0x88}; // :status: 200 (static index 8)
-        const auto& ct = response.inline_headers[0].value;
-        fast_header_block[pos++] = std::byte{0x0f}; // content-type (static index 31 = 15 + 16)
-        fast_header_block[pos++] = std::byte{0x10};
-        fast_header_block[pos++] = static_cast<std::byte>(ct.size());
-        std::memcpy(fast_header_block.data() + pos, ct.data(), ct.size());
-        pos += ct.size();
+        if (fast_ct_indexed_valid_ && fast_ct_indexed_value_ == fast_ct)
+        {
+            // Dynamic table index 62 (1 byte!) — matches our single indexed entry.
+            fast_header_block[pos++] = std::byte{0xbe};
+        }
+        else if (!fast_ct_indexed_valid_ &&
+            encoder_.dynamic_table_limit() >= 32U + 12U + fast_ct.size())
+        {
+            // RFC 7541 §6.2.1: Literal Header Field with Incremental Indexing,
+            // 6-bit prefix, static index 31 (content-type) -> 0x40 | 31 = 0x5f.
+            fast_header_block[pos++] = std::byte{0x5f};
+            fast_header_block[pos++] = static_cast<std::byte>(fast_ct.size());
+            std::memcpy(fast_header_block.data() + pos, fast_ct.data(), fast_ct.size());
+            pos += fast_ct.size();
+            encoder_.record_indexed_field("content-type", fast_ct);
+            fast_ct_indexed_value_.assign(fast_ct);
+            fast_ct_indexed_valid_ = true;
+        }
+        else
+        {
+            fast_header_block[pos++] = std::byte{0x0f}; // content-type (static index 31 = 15 + 16)
+            fast_header_block[pos++] = std::byte{0x10};
+            fast_header_block[pos++] = static_cast<std::byte>(fast_ct.size());
+            std::memcpy(fast_header_block.data() + pos, fast_ct.data(), fast_ct.size());
+            pos += fast_ct.size();
+        }
         if (!body.empty())
         {
             char len_buf[24];
@@ -379,7 +408,7 @@ void session::queue_response(std::uint32_t stream_id, server_response response, 
     {
         response_headers_.clear();
         response_headers_.reserve(response.inline_header_count + response.headers.size() +
-            response.static_headers.fields().size() + 2);
+            response.static_headers.fields().size() + 3);
         switch (response.status)
         {
         case 200:
@@ -399,6 +428,9 @@ void session::queue_response(std::uint32_t stream_id, server_response response, 
             break;
         }
         bool has_length = false;
+        if (!response.borrowed_content_type.empty())
+            response_headers_.push_back(
+                {"content-type", std::string(response.borrowed_content_type)});
         const auto append = [&](auto&& header)
         {
             if (header.name.starts_with(':') || header.name == "connection" ||
@@ -416,6 +448,7 @@ void session::queue_response(std::uint32_t stream_id, server_response response, 
         if (response.automatic_content_length && !body.empty() && !has_length)
             response_headers_.push_back(
                 {"content-length", std::to_string(body.size())});
+        fast_ct_indexed_valid_ = false;
         auto encoded = encoder_.encode(response_headers_, encoded_headers_);
         if (!encoded)
             return;
@@ -979,9 +1012,66 @@ auto session::dispatch_ready() -> cnetmod::task<void>
                 });
             continue;
         }
+        if (borrowed_streaming_handler_ && pending.detached && sync_handler_into_)
+        {
+            cancel_token cancellation;
+            const auto& hdrs = pending.cached_headers
+                ? *pending.cached_headers
+                : pending.headers;
+            sync_response_.reset_fast();
+            if (sync_handler_into_(hdrs, {}, cancellation, sync_response_))
+            {
+                if (!pending.cached_headers)
+                    release_request_headers(std::move(pending.headers));
+                if (sync_response_.body_source)
+                {
+                    auto [entry, inserted] = streams_.try_emplace(stream_id, stream_id,
+                        static_cast<std::int32_t>(peer_.initial_window_size),
+                        static_cast<std::int32_t>(local_.initial_window_size),
+                        std::vector<header_field>{});
+                    if (inserted)
+                        (void)entry->second.receive_headers({}, true);
+                    if (!start_response_write(stream_id, std::move(sync_response_)))
+                        co_return;
+                    batch_started = std::chrono::steady_clock::now();
+                    batched_responses = 0;
+                    continue;
+                }
+                queue_response(stream_id, sync_response_, true);
+                ++batched_responses;
+                const bool size_limit_reached =
+                    pending_outbound_bytes() >= response_batch_bytes;
+                const bool time_limit_reached =
+                    batched_responses % response_batch_time_check_interval == 0 &&
+                    std::chrono::steady_clock::now() - batch_started >=
+                        response_batch_max_age;
+                if (size_limit_reached || time_limit_reached)
+                {
+                    if (!(co_await flush_batched_outbound()))
+                        co_return;
+                    batch_started = std::chrono::steady_clock::now();
+                    batched_responses = 0;
+                }
+                continue;
+            }
+            if (pending.cached_headers)
+            {
+                pending.headers = acquire_request_headers();
+                pending.headers.assign(
+                    pending.cached_headers->begin(), pending.cached_headers->end());
+                pending.cached_headers = nullptr;
+            }
+        }
         server_response response;
         if (borrowed_streaming_handler_)
         {
+            if (pending.cached_headers)
+            {
+                pending.headers = acquire_request_headers();
+                pending.headers.assign(
+                    pending.cached_headers->begin(), pending.cached_headers->end());
+                pending.cached_headers = nullptr;
+            }
             server_request request{
                 .stream_id = stream_id,
                 .headers = pending.detached
@@ -1284,16 +1374,41 @@ auto session::process_frame(frame_header header,
                     header_block_.end(), fragment.begin(), fragment.end());
                 encoded_headers = header_block_;
             }
-            auto decode_result = decoder_.decode(
-                encoded_headers, reusable_headers);
-            header_block_.clear();
+            const std::vector<header_field>* cached_ptr = nullptr;
+            bool already_validated = false;
+            auto decode_result = decoder_.decode_or_borrow(
+                encoded_headers, reusable_headers, cached_ptr, already_validated);
             if (!decode_result)
+            {
+                header_block_.clear();
                 return std::unexpected(decode_result.error());
+            }
+            if (cached_ptr != nullptr)
+            {
+                if (!already_validated)
+                {
+                    if (auto error = validate_headers(*cached_ptr); error)
+                    {
+                        header_block_.clear();
+                        return std::unexpected(error);
+                    }
+                    decoder_.mark_block_validated(encoded_headers);
+                }
+                header_block_.clear();
+                last_peer_stream_id_ = header.stream_id;
+                ready_requests_.push_back({header.stream_id, {}, true, cached_ptr});
+                return {};
+            }
             if (auto error = validate_headers(reusable_headers); error)
+            {
+                header_block_.clear();
                 return std::unexpected(error);
+            }
+            decoder_.mark_block_validated(encoded_headers);
+            header_block_.clear();
             last_peer_stream_id_ = header.stream_id;
             ready_requests_.push_back({header.stream_id,
-                std::move(reusable_headers), true});
+                std::move(reusable_headers), true, nullptr});
             return {};
         }
         auto [it, inserted] = streams_.try_emplace(

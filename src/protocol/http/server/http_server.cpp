@@ -599,10 +599,9 @@ namespace detail {
         };
     }
 
-    auto take_h2_response(response& output, bool borrow_body = false)
-        -> v2::server_response
+    void fill_h2_response(response& output, v2::server_response& result,
+        bool borrow_body = false)
     {
-        v2::server_response result;
         result.status = static_cast<std::uint32_t>(output.status_code());
         result.body_lease = output.take_borrowed_lease();
         result.shared_body = output.take_shared_body();
@@ -627,7 +626,15 @@ namespace detail {
             // Consume the builder's values without materializing strings.
             output.take_headers([](std::string, std::string) {});
             (void)output.take_trailers();
-            return result;
+            return;
+        }
+        if (borrow_body)
+        {
+            if (const auto ct = output.simple_content_type_only(); !ct.empty())
+            {
+                result.borrowed_content_type = ct;
+                return;
+            }
         }
         const auto count = output.header_count();
         if (count > result.inline_headers.size())
@@ -656,6 +663,13 @@ namespace detail {
             result.trailers.push_back(
                 {std::move(name), std::move(value)});
         }
+    }
+
+    auto take_h2_response(response& output, bool borrow_body = false)
+        -> v2::server_response
+    {
+        v2::server_response result;
+        fill_h2_response(output, result, borrow_body);
         return result;
     }
 
@@ -1620,6 +1634,76 @@ auto server::make_h2_sync_handler(io_context& io, socket& client)
     };
 }
 
+auto server::make_h2_sync_handler_into(io_context& io, socket& client)
+    -> v2::sync_server_handler_into
+{
+    auto output = std::make_shared<response>(status::ok,
+        http_version::http_2);
+    return [this, &io, &client, output = std::move(output)](
+               std::span<const v2::header_field> req_headers,
+               std::span<const std::byte> req_body,
+               cancel_token& cancellation,
+               v2::server_response& out_resp) -> bool
+    {
+        if (!middlewares_.empty())
+            return false;
+
+        if (h2_sync_adapter_ && h2_sync_filter_ &&
+            h2_sync_filter_(req_headers))
+            return false;
+
+        std::string_view method = "GET";
+        std::string_view uri = "/";
+        std::array<request_header_view, 32> headers{};
+        std::size_t header_count{};
+        for (const auto& field : req_headers)
+        {
+            if (field.name == ":method")
+                method = field.value;
+            else if (field.name == ":path")
+                uri = field.value;
+            else if (!field.name.starts_with(':'))
+            {
+                if (header_count == headers.size())
+                    return false;
+                headers[header_count++] = {field.name, field.value};
+            }
+        }
+        const auto query = uri.find('?');
+        const auto path = query == std::string_view::npos
+            ? uri
+            : uri.substr(0, query);
+        auto match = router_.match_borrowed(method, path);
+        if (!match || !match->route->sync_handler ||
+            match->route->request_stream)
+            return false;
+
+        output->reset(status::ok, http_version::http_2);
+        if (response_headers_.emit_server)
+            output->set_header("Server", "cnetmod");
+        if (response_headers_.emit_date)
+            output->set_cached_date_header(date_cache_.get());
+        if (match->route->prepared)
+        {
+            output->set_prepared(*match->route->prepared);
+            detail::fill_h2_response(*output, out_resp, true);
+            return true;
+        }
+        const auto body = std::string_view{
+            reinterpret_cast<const char*>(req_body.data()),
+            req_body.size()};
+        request_context context(io, client, method, uri,
+            std::span<const request_header_view>{headers.data(), header_count},
+            body, *output, std::move(match->params), {});
+        if (cancellation.is_cancelled())
+            context.cancel_pending_operations();
+        match->route->sync_handler(context);
+
+        detail::fill_h2_response(*output, out_resp, true);
+        return true;
+    };
+}
+
 auto server::make_h2_buffered_request_filter() -> v2::buffered_request_filter
 {
     const bool sync_routes = std::ranges::any_of(router_.entries_,
@@ -1670,6 +1754,7 @@ auto server::handle_h2(socket& client, io_context& io,
     v2::session session(io, client, make_h2_streaming_handler(io, client), {},
         std::move(reader), std::move(writer),
         make_h2_sync_handler(io, client), buffer_complete, std::move(filter));
+    session.set_sync_handler_into(make_h2_sync_handler_into(io, client));
     session.set_gather_writer(
         [&io, &client](std::span<const const_buffer> parts)
             -> task<std::expected<void, std::error_code>>
@@ -1860,8 +1945,39 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
             };
 
             while (!parser.headers_ready())
+            {
+#if defined(CNETMOD_HAS_IO_URING) &&             \
+    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) &&            \
+    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
+                if (recv_stream)
+                {
+                    auto rd = co_await recv_stream->async_next();
+                    if (rd)
+                    {
+                        if (rd->size() == 0)
+                        {
+                            co_await stop_recv();
+                            co_return;
+                        }
+                        auto data = rd->data();
+                        auto consumed = parser.consume(
+                            static_cast<const char*>(data.data), data.size);
+                        rd->release();
+                        if (!consumed)
+                        {
+                            co_await stop_recv();
+                            co_return;
+                        }
+                        continue;
+                    }
+                    co_await stop_recv();
+                    recv_stream.reset();
+                }
+#endif
                 if (!(co_await receive_more()))
                     co_return;
+            }
 
             // Route matching
             auto uri = parser.uri();
@@ -2258,6 +2374,7 @@ auto server::handle_h2_tls(socket& client, io_context& io, ssl_stream& ssl,
     v2::session session(io, client, make_h2_streaming_handler(io, client), {},
         std::move(reader), std::move(writer),
         make_h2_sync_handler(io, client), buffer_complete, std::move(filter));
+    session.set_sync_handler_into(make_h2_sync_handler_into(io, client));
     // Static responses are framed by reference and sealed straight from the
     // shared file cache instead of being copied into the frame buffer first.
     session.set_gather_writer(

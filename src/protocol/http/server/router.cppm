@@ -234,7 +234,7 @@ export struct route_params
     struct inline_param
     {
         std::string_view key;
-        std::string value;
+        std::string_view value;
     };
     static constexpr std::size_t inline_capacity = 4;
 
@@ -248,24 +248,24 @@ export struct route_params
     /// shared_ptr copy contended one control block across all workers).
     const endpoint* matched = nullptr;
 
-    void set_inline(std::string_view key, std::string value)
+    void set_inline(std::string_view key, std::string_view value)
     {
         for (std::uint8_t i = 0; i < inline_count; ++i)
         {
             if (inline_named[i].key == key)
             {
-                inline_named[i].value = std::move(value);
+                inline_named[i].value = value;
                 return;
             }
         }
         if (inline_count < inline_capacity)
         {
             inline_named[inline_count].key = key;
-            inline_named[inline_count].value = std::move(value);
+            inline_named[inline_count].value = value;
             ++inline_count;
             return;
         }
-        named[std::string(key)] = std::move(value);
+        named[std::string(key)] = std::string(value);
     }
 
     [[nodiscard]] auto param_count() const noexcept -> std::size_t

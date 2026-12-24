@@ -223,7 +223,7 @@ void header_compression::evict()
 
 void header_compression::insert(entry item)
 {
-    decoded_block_.clear();
+    clear_decoded_cache();
     const auto bytes = item.name.size() + item.value.size() + 32;
     if (bytes > dynamic_table_limit_)
     {
@@ -271,7 +271,7 @@ auto header_compression::find(std::string_view name, std::string_view value,
 
 void header_compression::set_dynamic_table_limit(std::size_t bytes)
 {
-    decoded_block_.clear();
+    clear_decoded_cache();
     dynamic_table_limit_ = bytes;
     evict();
 }
@@ -279,6 +279,12 @@ void header_compression::set_dynamic_table_limit(std::size_t bytes)
 auto header_compression::dynamic_table_limit() const noexcept -> std::size_t
 {
     return dynamic_table_limit_;
+}
+
+void header_compression::record_indexed_field(std::string_view name,
+    std::string_view value)
+{
+    insert({std::string(name), std::string(value)});
 }
 
 auto header_compression::decode(std::span<const std::byte> block)
@@ -295,10 +301,27 @@ auto header_compression::decode_into(std::span<const std::byte> block,
     Container& output)
     -> std::expected<void, std::error_code>
 {
-    if (!decoded_block_.empty() && std::ranges::equal(block, decoded_block_))
+    if (decoded_cache_any_ && !block.empty() && block.size() <= 512U)
     {
-        output.assign(decoded_fields_.begin(), decoded_fields_.end());
-        return {};
+        std::uint64_t h = 14695981039346656037ULL;
+        for (const auto b : block)
+        {
+            h ^= static_cast<std::uint64_t>(b);
+            h *= 1099511628211ULL;
+        }
+        const auto& slot = decoded_cache_[h & (decoded_cache_slots - 1U)];
+        if (slot.hash == h && slot.block.size() == block.size() &&
+            std::memcmp(slot.block.data(), block.data(), block.size()) == 0)
+        {
+            output.resize(slot.fields.size());
+            for (std::size_t i = 0; i < slot.fields.size(); ++i)
+            {
+                output[i].name.assign(slot.fields[i].name);
+                output[i].value.assign(slot.fields[i].value);
+                output[i].sensitive = slot.fields[i].sensitive;
+            }
+            return {};
+        }
     }
     // Header blocks are measured in encoded bytes, not field count. Reserving
     // one element per byte substantially over-allocates the ordinary 4-8 field
@@ -405,8 +428,76 @@ void header_compression::remember_decoded_block(std::span<const std::byte> block
             return;
         bytes += field.value.size();
     }
-    decoded_fields_.assign(fields.begin(), fields.end());
-    decoded_block_.assign(block.begin(), block.end());
+    std::uint64_t h = 14695981039346656037ULL;
+    for (const auto b : block)
+    {
+        h ^= static_cast<std::uint64_t>(b);
+        h *= 1099511628211ULL;
+    }
+    auto& slot = decoded_cache_[h & (decoded_cache_slots - 1U)];
+    slot.hash = h;
+    slot.validated = false;
+    slot.fields.assign(fields.begin(), fields.end());
+    slot.block.assign(block.begin(), block.end());
+    decoded_cache_any_ = true;
+}
+
+void header_compression::clear_decoded_cache() noexcept
+{
+    if (!decoded_cache_any_)
+        return;
+    for (auto& slot : decoded_cache_)
+    {
+        slot.hash = 0;
+        slot.validated = false;
+        slot.block.clear();
+        slot.fields.clear();
+    }
+    decoded_cache_any_ = false;
+}
+
+auto header_compression::decode_or_borrow(std::span<const std::byte> block,
+    std::vector<header_field>& output,
+    const std::vector<header_field>*& borrowed,
+    bool& already_validated)
+    -> std::expected<void, std::error_code>
+{
+    borrowed = nullptr;
+    already_validated = false;
+    if (decoded_cache_any_ && !block.empty() && block.size() <= 512U)
+    {
+        std::uint64_t h = 14695981039346656037ULL;
+        for (const auto b : block)
+        {
+            h ^= static_cast<std::uint64_t>(b);
+            h *= 1099511628211ULL;
+        }
+        const auto& slot = decoded_cache_[h & (decoded_cache_slots - 1U)];
+        if (slot.hash == h && slot.block.size() == block.size() &&
+            std::memcmp(slot.block.data(), block.data(), block.size()) == 0)
+        {
+            borrowed = &slot.fields;
+            already_validated = slot.validated;
+            return {};
+        }
+    }
+    return decode_into(block, output);
+}
+
+void header_compression::mark_block_validated(std::span<const std::byte> block) noexcept
+{
+    if (!decoded_cache_any_ || block.empty() || block.size() > 512U)
+        return;
+    std::uint64_t h = 14695981039346656037ULL;
+    for (const auto b : block)
+    {
+        h ^= static_cast<std::uint64_t>(b);
+        h *= 1099511628211ULL;
+    }
+    auto& slot = decoded_cache_[h & (decoded_cache_slots - 1U)];
+    if (slot.hash == h && slot.block.size() == block.size() &&
+        std::memcmp(slot.block.data(), block.data(), block.size()) == 0)
+        slot.validated = true;
 }
 
 auto header_compression::decode(std::span<const std::byte> block,

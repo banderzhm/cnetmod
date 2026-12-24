@@ -250,6 +250,16 @@ public:
     }
 
     [[nodiscard]] auto header_count() const noexcept -> std::size_t;
+    /// Fast path for HTTP/2: returns the Content-Type value view when this
+    /// response carries only Content-Type (and optional auto Content-Length)
+    /// with no Date cache, extra headers, or trailers.
+    [[nodiscard]] auto simple_content_type_only() const noexcept -> std::string_view
+    {
+        if (!has_cached_date_header_ && headers_.empty() && trailers_.empty() &&
+            (active_common_headers_ == 0x2U || active_common_headers_ == 0x3U))
+            return common_headers_[1].value;
+        return {};
+    }
     [[nodiscard]] auto take_trailers() noexcept -> header_map;
     [[nodiscard]] auto take_body() noexcept -> std::string;
     [[nodiscard]] auto shared_body() const noexcept

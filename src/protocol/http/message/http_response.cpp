@@ -388,12 +388,16 @@ auto response::set_prepared(const prepared_response& value) -> response&
 
 void response::reset(int status_code, http_version version) noexcept
 {
-    invalidate_prepared_h1();
-    restore_generation_buffer();
+    if (prepared_h1_valid_ || prepared_h1_)
+        invalidate_prepared_h1();
+    if (body_is_transformed_)
+        restore_generation_buffer();
     status_code_ = status_code;
-    status_msg_.clear();
+    if (!status_msg_.empty())
+        status_msg_.clear();
     version_ = version;
-    headers_.clear();
+    if (!headers_.empty())
+        headers_.clear();
     auto active = active_common_headers_;
     while (active != 0)
     {
@@ -404,16 +408,23 @@ void response::reset(int status_code, http_version version) noexcept
         active &= static_cast<std::uint16_t>(active - 1U);
     }
     active_common_headers_ = 0;
-    invalidate_headers_snapshot();
-    trailers_.clear();
-    body_.clear();
-    shared_body_.reset();
+    if (headers_snapshot_valid_ || !headers_snapshot_.empty())
+        invalidate_headers_snapshot();
+    if (!trailers_.empty())
+        trailers_.clear();
+    if (!body_.empty())
+        body_.clear();
+    if (shared_body_)
+        shared_body_.reset();
     borrowed_body_ = {};
-    borrowed_lease_.reset();
+    if (borrowed_lease_)
+        borrowed_lease_.reset();
     borrowed_h1_headers_ = {};
     borrowed_preencoded_h2_headers_ = nullptr;
-    body_source_.reset();
-    preencoded_h2_headers_.reset();
+    if (body_source_)
+        body_source_.reset();
+    if (preencoded_h2_headers_)
+        preencoded_h2_headers_.reset();
     has_cached_date_header_ = false;
 }
 

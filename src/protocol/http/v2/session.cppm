@@ -68,6 +68,8 @@ struct server_response
     /// Borrowed only by the synchronous server path. session::queue_response
     /// consumes or promotes it before the handler's reusable builder is reset.
     std::string_view borrowed_body_text;
+    /// Borrowed Content-Type for the synchronous zero-alloc server path.
+    std::string_view borrowed_content_type;
     cnetmod::http::borrowed_lease body_lease;
     std::shared_ptr<const std::string> shared_body;
     std::shared_ptr<cnetmod::http::response_body_source> body_source;
@@ -79,6 +81,34 @@ struct server_response
     /// Non-owning HPACK block kept alive by `body_lease` (zero-atomic fast path).
     const preencoded_header_block* borrowed_preencoded_headers = nullptr;
     bool automatic_content_length = true;
+
+    void reset_fast() noexcept
+    {
+        status = 200;
+        inline_header_count = 0;
+        if (!headers.empty())
+            headers.clear();
+        if (!trailers.empty())
+            trailers.clear();
+        if (!body.empty())
+            body.clear();
+        if (!body_text.empty())
+            body_text.clear();
+        borrowed_body_text = {};
+        borrowed_content_type = {};
+        if (body_lease)
+            body_lease.reset();
+        if (shared_body)
+            shared_body.reset();
+        if (body_source)
+            body_source.reset();
+        static_headers = {};
+        static_trailers = {};
+        if (preencoded_headers)
+            preencoded_headers.reset();
+        borrowed_preencoded_headers = nullptr;
+        automatic_content_length = true;
+    }
 };
 
 using server_handler =
@@ -92,6 +122,12 @@ using borrowed_streaming_server_handler =
         server_request&, cnetmod::cancel_token&)>;
 using sync_server_handler = std::function<std::optional<server_response>(
     server_request&, cnetmod::cancel_token&)>;
+/// Zero-move synchronous handler variant that populates a session-owned
+/// reusable `server_response`, eliminating per-request struct moves and
+/// `std::string` destructors on hot HTTP/2 paths.
+using sync_server_handler_into = std::function<bool(
+    std::span<const header_field>, std::span<const std::byte>,
+    cnetmod::cancel_token&, server_response&)>;
 using buffered_request_filter = std::function<bool(std::span<const header_field>)>;
 using transport_reader =
     std::function<cnetmod::task<std::expected<std::size_t, std::error_code>>(
@@ -130,6 +166,9 @@ public:
     /// Install a vectored writer used whenever borrowed body segments are
     /// queued. Call before run(); the regular writer remains the fallback.
     void set_gather_writer(transport_gather_writer writer);
+    /// Install a zero-move synchronous handler that writes into the session's
+    /// reusable `server_response`.
+    void set_sync_handler_into(sync_server_handler_into handler);
 
     [[nodiscard]] auto run(std::span<const std::byte> initial = {})
         -> cnetmod::task<void>;
@@ -145,6 +184,7 @@ private:
         std::uint32_t stream_id{};
         std::vector<header_field> headers;
         bool detached = false;
+        const std::vector<header_field>* cached_headers{};
     };
 
     [[nodiscard]] auto process_frame(frame_header header,
@@ -159,8 +199,13 @@ private:
     [[nodiscard]] auto write_response(std::uint32_t stream_id,
         server_response response, cnetmod::cancel_token& cancellation)
         -> cnetmod::task<std::expected<void, std::error_code>>;
-    void queue_response(std::uint32_t stream_id, server_response response,
+    void queue_response(std::uint32_t stream_id, server_response& response,
         bool detached = false);
+    void queue_response(std::uint32_t stream_id, server_response&& response,
+        bool detached = false)
+    {
+        queue_response(stream_id, response, detached);
+    }
     auto queue_response_data(std::uint32_t stream_id, server_response& response,
         std::size_t& offset, bool detached = false) -> bool;
     void drain_pending_responses();
@@ -217,6 +262,8 @@ private:
     streaming_server_handler streaming_handler_;
     borrowed_streaming_server_handler borrowed_streaming_handler_;
     sync_server_handler sync_handler_;
+    sync_server_handler_into sync_handler_into_;
+    server_response sync_response_{};
     bool buffer_complete_requests_ = false;
     buffered_request_filter buffer_filter_;
     cnetmod::http::request_body_stream_options body_options_{};
@@ -257,5 +304,7 @@ private:
     bool received_settings_ = false;
     bool goaway_received_ = false;
     bool received_preface_ = false;
+    std::string fast_ct_indexed_value_;
+    bool fast_ct_indexed_valid_ = false;
 };
 } // namespace cnetmod::http::v2

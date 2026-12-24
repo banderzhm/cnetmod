@@ -2301,10 +2301,13 @@ auto quic_connection::process_stream_frame_state(const stream_frame& frame) -> v
     {
         impl_->received_stream_data +=
             it->second.value->bytes_received() - received_before;
-        auto readiness = it->second.readiness;
         const bool abandoned = it->second.value->receive_abandoned();
+        std::shared_ptr<channel<std::monostate>> abandoned_readiness;
+        channel<std::monostate>* readiness = it->second.readiness.get();
         if (abandoned && it->second.value->state() == stream_state::closed)
         {
+            abandoned_readiness = it->second.readiness;
+            readiness = abandoned_readiness.get();
             const auto final_size = it->second.value->bytes_received();
             const auto discarded = final_size - it->second.value->bytes_consumed();
             (void)it->second.value->reset_remote(final_size);

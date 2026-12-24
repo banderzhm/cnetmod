@@ -134,11 +134,11 @@ namespace detail {
                     r.append(p[pi]);
                 }
                 o.wildcard = std::move(r);
-                o.set_inline(x.value, o.wildcard);
+                o.named[x.value] = o.wildcard;
                 return;
             }
             if (x.kind == segment_kind::param)
-                o.set_inline(x.value, std::string(p[pi]));
+                o.set_inline(x.value, p[pi]);
             ++pi;
         }
     }
@@ -1187,7 +1187,7 @@ auto router::try_match(const std::vector<detail::segment>& s,
                 r += p[pi];
             }
             o.wildcard = std::move(r);
-            o.set_inline(x.value, o.wildcard);
+            o.named[x.value] = o.wildcard;
             return true;
         }
         if (pi >= p.size())
@@ -1198,7 +1198,7 @@ auto router::try_match(const std::vector<detail::segment>& s,
                 return false;
         }
         else
-            o.set_inline(x.value, std::string(p[pi]));
+            o.set_inline(x.value, p[pi]);
         ++pi;
     }
     return pi == p.size();
@@ -1316,6 +1316,11 @@ auto router::match(http_method m, std::string_view p) const
     auto matched = match_borrowed(m, p);
     if (!matched)
         return {};
+    for (std::uint8_t i = 0; i < matched->params.inline_count; ++i)
+        matched->params.named.emplace(
+            std::string(matched->params.inline_named[i].key),
+            std::string(matched->params.inline_named[i].value));
+    matched->params.inline_count = 0;
     const auto& route = *matched->route;
     return match_result{route.handler, route.sync_handler,
         std::move(matched->params), route.request_stream};
