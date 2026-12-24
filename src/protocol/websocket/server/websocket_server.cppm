@@ -121,6 +121,15 @@ export auto accept_upgrade(http::request_context& request,
     ws_handler_fn handler, std::string_view subprotocol = {})
     -> std::expected<void, std::error_code>;
 
+/**
+ * @brief Lightweight WebSocket upgrade for message-loop handlers that do not
+ * need a copied HTTP header snapshot, path, query, or route parameters.
+ * Runs async_process_messages() directly on the upgraded connection.
+ */
+export auto accept_message_upgrade(http::request_context& request,
+    message_handler_fn handler, std::string_view subprotocol = {})
+    -> std::expected<void, std::error_code>;
+
 // =============================================================================
 // ws::server
 // =============================================================================

@@ -7,6 +7,7 @@ module;
 #include <fcntl.h>
 #include <liburing.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 module cnetmod.io.platform.io_uring;
@@ -444,9 +445,60 @@ auto io_uring_context::submit_pending() -> std::expected<int, std::error_code>
     return ret;
 }
 
+auto io_uring_context::monotonic_now_ns() noexcept -> std::uint64_t
+{
+    ::timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
+        static_cast<std::uint64_t>(ts.tv_nsec);
+}
+
+void io_uring_context::schedule_timer(std::uint64_t deadline_ns,
+    std::coroutine_handle<> handle)
+{
+    timers_.push_back({deadline_ns, handle});
+    std::push_heap(timers_.begin(), timers_.end(),
+        [](const uring_timer_entry& a, const uring_timer_entry& b) noexcept
+        {
+            return a.deadline_ns > b.deadline_ns;
+        });
+}
+
+auto io_uring_context::drain_expired_timers() noexcept -> std::size_t
+{
+    if (timers_.empty())
+        return 0;
+    const auto now = monotonic_now_ns();
+    std::size_t count = 0;
+    auto cmp = [](const uring_timer_entry& a, const uring_timer_entry& b) noexcept
+    {
+        return a.deadline_ns > b.deadline_ns;
+    };
+    while (!timers_.empty() && timers_.front().deadline_ns <= now)
+    {
+        std::pop_heap(timers_.begin(), timers_.end(), cmp);
+        const auto h = timers_.back().handle;
+        timers_.pop_back();
+        if (h)
+            h.resume();
+        ++count;
+    }
+    return count;
+}
+
 auto io_uring_context::run_one_impl(bool blocking) -> std::size_t
 {
     ensure_ring();
+    std::size_t handled = 0;
+    if (!timers_.empty())
+    {
+        const auto fired = drain_expired_timers();
+        if (fired > 0)
+        {
+            handled += fired;
+            blocking = false;
+        }
+    }
     if (cancel_head_)
         drain_cancellations();
     const bool had_wake_read = wake_read_pending_;
@@ -478,16 +530,42 @@ auto io_uring_context::run_one_impl(bool blocking) -> std::size_t
         {
             // Merge pending SQE submission and CQE waiting into a single
             // io_uring_enter syscall to halve kernel transitions on hot loops.
-            const int ret = ::io_uring_submit_and_wait(&ring_, 1U);
+            int ret = 0;
+            if (timers_.empty())
+            {
+                ret = ::io_uring_submit_and_wait(&ring_, 1U);
+            }
+            else
+            {
+                const auto now = monotonic_now_ns();
+                const auto next_deadline = timers_.front().deadline_ns;
+                const auto delta_ns = next_deadline > now
+                    ? next_deadline - now
+                    : 1ULL;
+                __kernel_timespec ts{};
+                ts.tv_sec = static_cast<__kernel_time64_t>(
+                    delta_ns / 1'000'000'000ULL);
+                ts.tv_nsec = static_cast<long long>(
+                    delta_ns % 1'000'000'000ULL);
+                ::io_uring_cqe* ignored_cqe = nullptr;
+                ret = ::io_uring_submit_and_wait_timeout(
+                    &ring_, &ignored_cqe, 1U, &ts, nullptr);
+            }
             pending_sqes_ = (ring_.flags & IORING_SETUP_SQPOLL)
                 ? ring_.sq.sqe_tail - ring_.sq.sqe_head
                 : ::io_uring_sq_ready(&ring_);
             if (ret < 0)
             {
                 const int err = -ret;
+                if (err == ETIME)
+                {
+                    submission_error_.clear();
+                    handled += drain_expired_timers();
+                    return handled;
+                }
                 if (err != EINTR && err != EAGAIN && err != EBUSY)
                     submission_error_ = std::error_code(err, std::generic_category());
-                return 0;
+                return handled;
             }
             submission_error_.clear();
         }
@@ -516,7 +594,6 @@ auto io_uring_context::run_one_impl(bool blocking) -> std::size_t
                 enter_flags, nullptr, 0U);
         }
     }
-    std::size_t handled = 0;
     unsigned reaped = 0;
     while (reaped < cqe_tick_limit_)
     {
@@ -569,6 +646,8 @@ auto io_uring_context::run_one_impl(bool blocking) -> std::size_t
             ++handled;
         }
     }
+    if (!timers_.empty())
+        handled += drain_expired_timers();
     if (deferred_completion_head_)
         handled += drain_deferred_completions();
     if (sqpoll_)

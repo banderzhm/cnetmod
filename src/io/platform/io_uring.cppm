@@ -79,6 +79,11 @@ public:
     /// fully dispatched. Owner-thread only; unlike post_node_raw this does not
     /// write the wake pipe.
     void defer_completion(post_node& continuation) noexcept;
+    /// Schedule a userspace timer on this owning io_uring worker loop without
+    /// submitting a kernel IORING_OP_TIMEOUT SQE/CQE. Owner-thread only.
+    void schedule_timer(std::uint64_t deadline_ns, std::coroutine_handle<> handle);
+    /// Current CLOCK_MONOTONIC timestamp in nanoseconds (vDSO fast path).
+    [[nodiscard]] static auto monotonic_now_ns() noexcept -> std::uint64_t;
 
 protected:
     void wake() override;
@@ -101,6 +106,14 @@ private:
     void submit_wake_read();
     void drain_cancellations();
     auto drain_deferred_completions() noexcept -> std::size_t;
+    auto drain_expired_timers() noexcept -> std::size_t;
+
+    struct uring_timer_entry
+    {
+        std::uint64_t deadline_ns{};
+        std::coroutine_handle<> handle{};
+    };
+    std::vector<uring_timer_entry> timers_;
 
     ::io_uring ring_{};
     std::atomic<bool> stopped_{false};
