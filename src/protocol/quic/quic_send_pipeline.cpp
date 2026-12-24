@@ -144,9 +144,20 @@ auto quic_send_frame::shared_stream_with_prefix(
         body_size > std::numeric_limits<std::size_t>::max() - header.size() - prefix.size())
         std::terminate();
     quic_send_frame result;
-    result.owned_bytes_.reserve(header.size() + prefix.size());
-    result.owned_bytes_.insert(result.owned_bytes_.end(), header.begin(), header.end());
-    result.owned_bytes_.insert(result.owned_bytes_.end(), prefix.begin(), prefix.end());
+    if (header.size() + prefix.size() <= inline_capacity)
+    {
+        std::memcpy(result.stream_header_.data(), header.data(), header.size());
+        if (!prefix.empty())
+            std::memcpy(result.stream_header_.data() + header.size(),
+                prefix.data(), prefix.size());
+        result.stream_header_size_ = header.size() + prefix.size();
+    }
+    else
+    {
+        result.owned_bytes_.reserve(header.size() + prefix.size());
+        result.owned_bytes_.insert(result.owned_bytes_.end(), header.begin(), header.end());
+        result.owned_bytes_.insert(result.owned_bytes_.end(), prefix.begin(), prefix.end());
+    }
     result.shared_bytes_ = std::move(body);
     result.shared_offset_ = body_offset;
     result.shared_size_ = body_size;
@@ -363,14 +374,26 @@ public:
             const auto prefix_count = std::min(count, prefix_left);
             if (prefix_count == count)
             {
-                std::vector<std::byte> encoded;
-                encoded.reserve(header_size + count);
-                encoded.insert(encoded.end(), header.begin(), header.begin() + header_size);
-                if (count != 0U)
-                    encoded.insert(encoded.end(), prefix.begin() + cursor,
-                        prefix.begin() + cursor + count);
-                // Match the existing owned-prefix fragment's wire strategy.
-                frame = quic_send_frame{std::move(encoded)};
+                if (header_size + count <= quic_send_frame::inline_capacity)
+                {
+                    frame = quic_send_frame::inline_stream(
+                        std::span{header}.first(header_size),
+                        count != 0U
+                            ? std::span<const std::byte>{prefix}.subspan(cursor, count)
+                            : std::span<const std::byte>{},
+                        stream);
+                }
+                else
+                {
+                    std::vector<std::byte> encoded;
+                    encoded.reserve(header_size + count);
+                    encoded.insert(encoded.end(), header.begin(), header.begin() + header_size);
+                    if (count != 0U)
+                        encoded.insert(encoded.end(), prefix.begin() + cursor,
+                            prefix.begin() + cursor + count);
+                    // Match the existing owned-prefix fragment's wire strategy.
+                    frame = quic_send_frame{std::move(encoded)};
+                }
             }
             else if (prefix_count != 0U)
             {

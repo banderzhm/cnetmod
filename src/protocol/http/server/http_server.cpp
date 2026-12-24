@@ -847,7 +847,9 @@ struct server::recv_service_state
     {
         std::atomic<std::uint64_t> window_id{0};
         std::atomic<std::uint32_t> window_reqs{0};
-        std::atomic<std::uint32_t> incoming{0};
+        // Packed (window_id_lo32 << 32) | incoming_count so remote workers
+        // never overwrite the target's window_id or window_reqs.
+        std::atomic<std::uint64_t> incoming_packed{0};
     };
 
     struct shard
@@ -872,8 +874,9 @@ struct server::recv_service_state
         return shards.size();
     }
 
-    /// Record completed requests for `my_idx` (amortized every 64 requests) and
-    /// return an idle sibling worker when severe load skew is detected.
+    /// Record completed requests for `my_idx` (amortized every 64 requests,
+    /// accelerating to every 16 while actively draining skew) and return the
+    /// least-loaded sibling worker when load skew is detected.
     [[nodiscard]] auto maybe_pick_migration_target(
         std::size_t my_idx, std::uint32_t& local_tick,
         std::size_t& probe_cursor) noexcept -> std::pair<io_context*, std::size_t>
@@ -885,13 +888,13 @@ struct server::recv_service_state
         const auto now_win = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count()) >> 4U;
+        const auto win32 = static_cast<std::uint32_t>(now_win);
 
         auto& me = *shards[my_idx].load;
         std::uint32_t my_reqs{};
         if (me.window_id.load(std::memory_order_relaxed) != now_win)
         {
             me.window_id.store(now_win, std::memory_order_relaxed);
-            me.incoming.store(0U, std::memory_order_relaxed);
             me.window_reqs.store(64U, std::memory_order_relaxed);
             my_reqs = 64U;
         }
@@ -903,35 +906,54 @@ struct server::recv_service_state
         if (my_reqs < 128U)
             return {nullptr, my_idx};
 
+        // Power-of-K Choices: probe up to 8 siblings and pick the least-loaded
+        // candidate rather than the first one under threshold.
         const auto probes = std::min<std::size_t>(count - 1U, 8U);
+        std::size_t best_idx = count;
+        std::uint32_t best_eff = std::numeric_limits<std::uint32_t>::max();
         for (std::size_t p = 0; p < probes; ++p)
         {
             probe_cursor = (probe_cursor + 1U) % count;
             if (probe_cursor == my_idx)
                 probe_cursor = (probe_cursor + 1U) % count;
-            auto& sib = *shards[probe_cursor].load;
+            const auto& sib = *shards[probe_cursor].load;
             const auto sib_win = sib.window_id.load(std::memory_order_relaxed);
             const auto sib_reqs = (sib_win == now_win || sib_win + 1U == now_win)
                 ? sib.window_reqs.load(std::memory_order_relaxed)
                 : 0U;
-            const auto sib_in = (sib_win == now_win)
-                ? sib.incoming.load(std::memory_order_relaxed)
+            const auto packed = sib.incoming_packed.load(std::memory_order_relaxed);
+            const auto sib_in = (static_cast<std::uint32_t>(packed >> 32U) == win32)
+                ? static_cast<std::uint32_t>(packed)
                 : 0U;
             const auto sib_eff = sib_reqs + sib_in * 64U;
-            if (sib_eff * 3U < my_reqs)
+            if (sib_eff < best_eff)
             {
-                if (sib_win != now_win)
-                {
-                    sib.window_id.store(now_win, std::memory_order_relaxed);
-                    sib.window_reqs.store(0U, std::memory_order_relaxed);
-                    sib.incoming.store(1U, std::memory_order_relaxed);
-                }
-                else
-                {
-                    sib.incoming.fetch_add(1U, std::memory_order_relaxed);
-                }
-                return {shards[probe_cursor].owner, probe_cursor};
+                best_eff = sib_eff;
+                best_idx = probe_cursor;
             }
+        }
+
+        if (best_idx < count && best_eff * 5U < my_reqs * 3U)
+        {
+            auto& sib = *shards[best_idx].load;
+            auto expected = sib.incoming_packed.load(std::memory_order_relaxed);
+            for (int tries = 0; tries < 4; ++tries)
+            {
+                const auto cur_in =
+                    (static_cast<std::uint32_t>(expected >> 32U) == win32)
+                    ? static_cast<std::uint32_t>(expected)
+                    : 0U;
+                const auto desired =
+                    (static_cast<std::uint64_t>(win32) << 32U) |
+                    static_cast<std::uint64_t>(cur_in + 1U);
+                if (sib.incoming_packed.compare_exchange_weak(
+                        expected, desired, std::memory_order_relaxed))
+                    break;
+            }
+            // Drain skewed bursts 4x faster (every 16 reqs) while imbalanced;
+            // balanced workers never enter here and stay on the 64-req cadence.
+            local_tick = 48U;
+            return {shards[best_idx].owner, best_idx};
         }
         return {nullptr, my_idx};
     }
