@@ -182,6 +182,7 @@ auto try_uring_sendmsg_zc_batch(io_uring_context& uring_ctx, socket& sock,
     state.ov.completion = [](uring_overlapped& ov, int32_t res, std::uint32_t flags) noexcept
     {
         auto& st = *static_cast<zc_state*>(ov.completion_context);
+#ifdef IORING_CQE_F_NOTIF
         if ((flags & IORING_CQE_F_NOTIF) != 0U)
         {
             st.done = true;
@@ -196,6 +197,10 @@ auto try_uring_sendmsg_zc_batch(io_uring_context& uring_ctx, socket& sock,
         st.send_res = res;
         if ((flags & IORING_CQE_F_MORE) != 0U)
             return; // Wait for final NOTIF CQE before releasing buffers
+#else
+        (void)flags;
+        st.send_res = res;
+#endif
         st.done = true;
         if (st.waiter)
         {
@@ -209,8 +214,13 @@ auto try_uring_sendmsg_zc_batch(io_uring_context& uring_ctx, socket& sock,
     if (sqe == nullptr)
         co_return std::unexpected(make_error_code(errc::no_buffer_space));
 
+#ifdef IORING_CQE_F_NOTIF
     ::io_uring_prep_sendmsg_zc(sqe, static_cast<int>(sock.native_handle()),
         &msg, MSG_NOSIGNAL);
+#else
+    ::io_uring_prep_sendmsg(sqe, static_cast<int>(sock.native_handle()),
+        &msg, MSG_NOSIGNAL);
+#endif
     ::io_uring_sqe_set_data(sqe, &state.ov);
 
     if (auto sub = uring_ctx.submit(); !sub)
