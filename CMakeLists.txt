@@ -92,7 +92,7 @@ option(CNETMOD_USE_REDUCED_BMI
     "Enable Clang -fmodules-reduced-bmi to reduce downstream rebuilds on module interface changes" ON)
 set(_cnetmod_compiler_cache "")
 if(CNETMOD_USE_CCACHE)
-    find_program(_cnetmod_compiler_cache NAMES sccache ccache)
+    find_program(_cnetmod_compiler_cache NAMES ccache sccache)
     if(_cnetmod_compiler_cache)
         if(NOT CMAKE_C_COMPILER_LAUNCHER)
             set(CMAKE_C_COMPILER_LAUNCHER "${_cnetmod_compiler_cache}")
