@@ -390,6 +390,25 @@ if(MSVC AND TARGET test_openai)
     unset(_group)
     unset(_suffix)
     unset(_target)
+elseif(TARGET test_openai)
+    # Compile test_openai.cpp as 4 parallel OBJECT shards linked into the single
+    # test_openai binary so multi-core builds eliminate the ~12s single-TU tail
+    # without multiplying executables or link work.
+    target_compile_definitions(test_openai PRIVATE CNETMOD_OPENAI_TEST_SHARD=1)
+    foreach(_shard IN ITEMS 2 3 4)
+        add_library(test_openai_shard${_shard} OBJECT test_openai.cpp)
+        target_link_libraries(test_openai_shard${_shard} PRIVATE cnetmod_application)
+        target_include_directories(test_openai_shard${_shard} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR})
+        target_compile_definitions(test_openai_shard${_shard} PRIVATE
+            CNETMOD_OPENAI_TEST_SHARD=${_shard}
+            CNETMOD_OPENAI_NO_MAIN=1)
+        set_property(TARGET test_openai_shard${_shard} PROPERTY
+            CXX_MODULE_GENERATION_MODE "SEPARATE")
+        target_sources(test_openai PRIVATE
+            $<TARGET_OBJECTS:test_openai_shard${_shard}>)
+    endforeach()
+    unset(_shard)
 endif()
 
 # One dependency root lets Visual Studio evaluate the module graph once while

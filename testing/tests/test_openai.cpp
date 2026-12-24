@@ -23,8 +23,25 @@ import cnetmod.json;
 #ifndef CNETMOD_OPENAI_TEST_GROUP
 #define CNETMOD_OPENAI_TEST_GROUP 0
 #endif
+#ifndef CNETMOD_OPENAI_TEST_SHARD
+#define CNETMOD_OPENAI_TEST_SHARD 0
+#endif
 
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 8
+#if CNETMOD_OPENAI_TEST_GROUP != 0
+#define CNETMOD_OPENAI_GROUP_ENABLED(g) (CNETMOD_OPENAI_TEST_GROUP == (g))
+#elif CNETMOD_OPENAI_TEST_SHARD == 1
+#define CNETMOD_OPENAI_GROUP_ENABLED(g) ((g) >= 1 && (g) <= 6)
+#elif CNETMOD_OPENAI_TEST_SHARD == 2
+#define CNETMOD_OPENAI_GROUP_ENABLED(g) ((g) >= 7 && (g) <= 12)
+#elif CNETMOD_OPENAI_TEST_SHARD == 3
+#define CNETMOD_OPENAI_GROUP_ENABLED(g) ((g) >= 13 && (g) <= 17)
+#elif CNETMOD_OPENAI_TEST_SHARD == 4
+#define CNETMOD_OPENAI_GROUP_ENABLED(g) ((g) >= 18 && (g) <= 22)
+#else
+#define CNETMOD_OPENAI_GROUP_ENABLED(g) 1
+#endif
+
+#if CNETMOD_OPENAI_GROUP_ENABLED(8)
 TEST(openai_aggregate_import_preserves_narrow_std_format_visibility)
 {
     const auto formatted = std::format("openai-request-{}", 22);
@@ -34,7 +51,7 @@ TEST(openai_aggregate_import_preserves_narrow_std_format_visibility)
 
 namespace openai = cnetmod::openai;
 
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 8
+#if CNETMOD_OPENAI_GROUP_ENABLED(8)
 TEST(openai_native_endpoint_json_preserves_wire_fields)
 {
     openai::tts_request speech{.input = "Line\n\"quoted\"", .speed = 1.25};
@@ -388,7 +405,7 @@ public:
 };
 } // namespace
 
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 1
+#if CNETMOD_OPENAI_GROUP_ENABLED(1)
 TEST(openai_prompt_template_formats_and_escapes)
 {
     openai::prompt_template prompt{"Hello {name}, use {{json}}."};
@@ -493,7 +510,7 @@ TEST(openai_json_schema_enforces_scalar_and_collection_bounds)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 9
+#if CNETMOD_OPENAI_GROUP_ENABLED(9)
 TEST(openai_model_stream_supports_provider_neutral_backpressure)
 {
     scripted_model model;
@@ -663,7 +680,7 @@ TEST(openai_prompt_runnable_accepts_rich_prompt_context)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 10
+#if CNETMOD_OPENAI_GROUP_ENABLED(10)
 TEST(openai_agent_executes_validated_tool_loop)
 {
     scripted_model model;
@@ -875,7 +892,7 @@ TEST(openai_agent_refreshes_dynamic_tools_and_supports_immediate_return)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 11
+#if CNETMOD_OPENAI_GROUP_ENABLED(11)
 TEST(openai_contextual_tool_receives_invocation_configuration)
 {
     openai::tool_registry tools;
@@ -1044,7 +1061,7 @@ TEST(openai_agent_skill_reveals_instructions_resources_and_scoped_tools)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 12
+#if CNETMOD_OPENAI_GROUP_ENABLED(12)
 TEST(openai_filesystem_skill_loader_preloads_bounded_resources_off_event_loop)
 {
     auto context = cnetmod::make_io_context();
@@ -1070,7 +1087,7 @@ TEST(openai_filesystem_skill_loader_preloads_bounded_resources_off_event_loop)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 2
+#if CNETMOD_OPENAI_GROUP_ENABLED(2)
 TEST(openai_retrieval_chain_injects_ranked_context)
 {
     fixed_retriever retriever;
@@ -1283,7 +1300,7 @@ TEST(openai_citation_context_injector_preserves_source_provenance)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 13
+#if CNETMOD_OPENAI_GROUP_ENABLED(13)
 TEST(openai_scoring_reranker_orders_and_filters_documents)
 {
     openai::functional_scoring_model scoring{
@@ -1529,7 +1546,7 @@ TEST(openai_long_term_store_enforces_ttl_and_semantic_search)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 3
+#if CNETMOD_OPENAI_GROUP_ENABLED(3)
 TEST(openai_run_config_cancels_before_model_execution)
 {
     scripted_model model;
@@ -1687,7 +1704,7 @@ TEST(openai_lazy_notification_skips_disabled_and_isolates_factory_failure)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 14
+#if CNETMOD_OPENAI_GROUP_ENABLED(14)
 TEST(openai_event_dispatch_borrows_complete_events_and_preserves_overrides)
 {
     openai::run_event event{.run_id = "explicit-run", .name = "model", .attributes = {{"tags", {"explicit-tag"}}, {"metadata", {{"tenant", "explicit"}}}}, .trace_parent = cnetmod::http::tracing::new_root_context(), .parent_operation_id = "explicit-parent"};
@@ -1888,7 +1905,7 @@ TEST(openai_telemetry_listener_exports_metrics_cost_and_correlated_spans)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 15
+#if CNETMOD_OPENAI_GROUP_ENABLED(15)
 TEST(openai_telemetry_preserves_nested_agent_model_hierarchy)
 {
     cnetmod::metrics::registry metrics;
@@ -2079,7 +2096,7 @@ TEST(openai_telemetry_exports_only_allowlisted_scalar_attributes)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 16
+#if CNETMOD_OPENAI_GROUP_ENABLED(16)
 TEST(openai_governed_model_opens_circuit_after_provider_failure)
 {
     failing_model provider;
@@ -2224,7 +2241,7 @@ TEST(openai_rejection_observation_preserves_results_and_stream_attributes)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 4
+#if CNETMOD_OPENAI_GROUP_ENABLED(4)
 TEST(openai_memory_persists_sessions_and_applies_windows)
 {
     openai::in_memory_chat_memory_store store;
@@ -2387,7 +2404,7 @@ TEST(openai_chat_record_store_supports_paging_count_and_classified_errors)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 17
+#if CNETMOD_OPENAI_GROUP_ENABLED(17)
 TEST(openai_trim_messages_is_reusable_without_persistence)
 {
     std::vector<openai::message> messages{
@@ -2723,7 +2740,7 @@ TEST(openai_moderation_guardrail_accepts_provider_neutral_model)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 18
+#if CNETMOD_OPENAI_GROUP_ENABLED(18)
 TEST(openai_ai_service_composes_memory_retrieval_and_guardrails)
 {
     scripted_model model;
@@ -2883,7 +2900,7 @@ TEST(openai_service_method_maps_typed_request_and_response)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 5
+#if CNETMOD_OPENAI_GROUP_ENABLED(5)
 TEST(openai_agentic_runtime_executes_parallel_plan_and_checkpoints)
 {
     auto context = cnetmod::make_io_context();
@@ -3059,7 +3076,7 @@ TEST(openai_agentic_runtime_validates_and_resumes_human_input)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 19
+#if CNETMOD_OPENAI_GROUP_ENABLED(19)
 TEST(openai_file_agentic_store_round_trips_suspended_checkpoint)
 {
     auto context = cnetmod::make_io_context();
@@ -3242,7 +3259,7 @@ TEST(openai_mcp_client_supports_resource_completion_logging_and_ping)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 20
+#if CNETMOD_OPENAI_GROUP_ENABLED(20)
 TEST(openai_mcp_tool_provider_filters_and_executes_remote_tools)
 {
     scripted_mcp_transport transport;
@@ -3325,7 +3342,7 @@ TEST(openai_mcp_stdio_transport_exchanges_json_rpc)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 6
+#if CNETMOD_OPENAI_GROUP_ENABLED(6)
 TEST(openai_ingestion_pipeline_splits_and_indexes_documents)
 {
     auto context = cnetmod::make_io_context();
@@ -3426,7 +3443,7 @@ TEST(openai_text_file_source_uses_async_file_io)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 21
+#if CNETMOD_OPENAI_GROUP_ENABLED(21)
 TEST(openai_directory_document_source_filters_and_orders_files)
 {
     auto context = cnetmod::make_io_context();
@@ -3552,7 +3569,7 @@ TEST(openai_document_parser_registry_prefers_media_type_and_adapts_handlers)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 22
+#if CNETMOD_OPENAI_GROUP_ENABLED(22)
 TEST(openai_url_document_source_fetches_metadata_and_selects_parser)
 {
     scripted_document_fetcher fetcher;
@@ -3626,7 +3643,7 @@ TEST(openai_model_judge_uses_strict_schema_and_application_threshold)
 }
 
 #endif
-#if CNETMOD_OPENAI_TEST_GROUP == 0 || CNETMOD_OPENAI_TEST_GROUP == 7
+#if CNETMOD_OPENAI_GROUP_ENABLED(7)
 TEST(openai_stream_finishes_without_done_or_connection_close)
 {
     cnetmod::net_init network;
@@ -3923,4 +3940,6 @@ TEST(openai_non_stream_eof_invalidates_connection_and_next_call_reconnects)
 }
 #endif
 
+#ifndef CNETMOD_OPENAI_NO_MAIN
 RUN_TESTS()
+#endif

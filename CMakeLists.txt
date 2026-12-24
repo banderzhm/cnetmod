@@ -365,6 +365,12 @@ set_source_files_properties(
     PROPERTIES
         OBJECT_DEPENDS
             "${CMAKE_CURRENT_SOURCE_DIR}/src/protocol/quic/quic_connection_impl.inc")
+set_source_files_properties(
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/protocol/quic/quic_crypto.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/protocol/quic/quic_crypto_aead.cpp"
+    PROPERTIES
+        OBJECT_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/protocol/quic/quic_crypto_shared.inc")
 
 cnetmod_filter_disabled_protocol_sources(
     VARIABLES
