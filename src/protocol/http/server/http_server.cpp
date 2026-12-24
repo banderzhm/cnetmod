@@ -6,6 +6,7 @@ module;
 #if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING)
     #include <cstdlib>
     #include <liburing.h>
+    #include <sys/socket.h>
 #endif
 
 module cnetmod.protocol.http;
@@ -2274,9 +2275,72 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                 // pending SEND. Avoid registering the connection-level token
                 // for every ordinary response; request-scoped and streaming
                 // writes retain their explicit cancellation path.
-                auto written = co_await async_write(*cur_io, client,
-                    const_buffer{pending_responses.data(),
-                        pending_responses.size()});
+                std::expected<std::size_t, std::error_code> written;
+#if defined(CNETMOD_HAS_IO_URING) &&             \
+    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) &&            \
+    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
+                if (recv_stream)
+                {
+                    struct uring_send_awaitable
+                    {
+                        io_uring_context& uring;
+                        int fd;
+                        const void* data;
+                        std::size_t size;
+                        uring_overlapped ov{};
+                        std::error_code immediate_err{};
+                        bool ready{false};
+
+                        auto await_ready() noexcept -> bool
+                        {
+                            auto* sqe = uring.prepare_sqe();
+                            if (!sqe)
+                            {
+                                immediate_err = std::make_error_code(
+                                    std::errc::no_buffer_space);
+                                ready = true;
+                                return true;
+                            }
+                            ::io_uring_prep_send(sqe, fd, data, size,
+                                MSG_NOSIGNAL);
+                            ::io_uring_sqe_set_data(sqe, &ov);
+                            if (auto r = uring.flush(); !r)
+                            {
+                                immediate_err = r.error();
+                                ready = true;
+                                return true;
+                            }
+                            return false;
+                        }
+                        void await_suspend(std::coroutine_handle<> h) noexcept
+                        {
+                            ov.coroutine = h;
+                        }
+                        auto await_resume() const noexcept
+                            -> std::expected<std::size_t, std::error_code>
+                        {
+                            if (ready)
+                                return std::unexpected(immediate_err);
+                            if (ov.result < 0)
+                                return std::unexpected(std::error_code(
+                                    -ov.result, std::generic_category()));
+                            return static_cast<std::size_t>(ov.result);
+                        }
+                    };
+                    written = co_await uring_send_awaitable{
+                        static_cast<io_uring_context&>(*cur_io),
+                        static_cast<int>(client.native_handle()),
+                        pending_responses.data(),
+                        pending_responses.size()};
+                }
+                else
+#endif
+                {
+                    written = co_await async_write(*cur_io, client,
+                        const_buffer{pending_responses.data(),
+                            pending_responses.size()});
+                }
                 if (!written)
                     co_return;
                 if (*written < pending_responses.size())

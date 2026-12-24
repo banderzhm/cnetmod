@@ -54,11 +54,16 @@ private:
 export class quic_send_frame
 {
 public:
+    static constexpr std::size_t inline_capacity{64U};
+
     quic_send_frame() = default;
     quic_send_frame(std::vector<std::byte> bytes);
 
     [[nodiscard]] static auto owned(std::vector<std::byte> bytes,
         std::optional<std::uint64_t> stream = std::nullopt) -> quic_send_frame;
+    [[nodiscard]] static auto inline_stream(std::span<const std::byte> header,
+        std::span<const std::byte> payload, std::uint64_t stream) noexcept
+        -> quic_send_frame;
     [[nodiscard]] static auto shared_stream(std::span<const std::byte> header,
         std::shared_ptr<const std::string> body, std::size_t body_offset,
         std::size_t body_size, std::uint64_t stream) -> quic_send_frame;
@@ -90,7 +95,7 @@ public:
 private:
     std::vector<std::byte> owned_bytes_;
     std::shared_ptr<const std::string> shared_bytes_;
-    std::array<std::byte, 32> stream_header_{};
+    std::array<std::byte, inline_capacity> stream_header_{};
     std::size_t stream_header_size_{};
     std::size_t shared_offset_{};
     std::size_t shared_size_{};

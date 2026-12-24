@@ -97,6 +97,24 @@ auto quic_send_frame::owned(std::vector<std::byte> bytes,
     return result;
 }
 
+auto quic_send_frame::inline_stream(std::span<const std::byte> header,
+    std::span<const std::byte> payload, std::uint64_t stream) noexcept
+    -> quic_send_frame
+{
+    if (header.size() > inline_capacity ||
+        payload.size() > inline_capacity - header.size())
+        std::terminate();
+    quic_send_frame result;
+    if (!header.empty())
+        std::memcpy(result.stream_header_.data(), header.data(), header.size());
+    if (!payload.empty())
+        std::memcpy(result.stream_header_.data() + header.size(),
+            payload.data(), payload.size());
+    result.stream_header_size_ = header.size() + payload.size();
+    result.stream_ = stream;
+    return result;
+}
+
 auto quic_send_frame::shared_stream(std::span<const std::byte> header,
     std::shared_ptr<const std::string> body, std::size_t body_offset,
     std::size_t body_size, std::uint64_t stream) -> quic_send_frame
@@ -144,7 +162,8 @@ auto quic_send_frame::empty() const noexcept -> bool
 auto quic_send_frame::size() const noexcept -> std::size_t
 {
     const auto owned_size = owned_bytes_.size();
-    return shared_bytes_ ? owned_size + stream_header_size_ + shared_size_ : owned_size;
+    return shared_bytes_ ? owned_size + stream_header_size_ + shared_size_
+                         : owned_size + stream_header_size_;
 }
 
 auto quic_send_frame::stream() const noexcept -> std::optional<std::uint64_t>
@@ -192,6 +211,13 @@ auto quic_send_frame::release_owned_bytes() noexcept -> std::vector<std::byte>
 {
     if (shared_bytes_)
         return {};
+    if (stream_header_size_ != 0U)
+    {
+        std::vector<std::byte> copy(stream_header_.begin(),
+            stream_header_.begin() + stream_header_size_);
+        stream_header_size_ = 0U;
+        return copy;
+    }
     return std::move(owned_bytes_);
 }
 
@@ -199,7 +225,11 @@ auto quic_send_frame::append_to(std::vector<std::byte>& output) const -> void
 {
     if (!shared_bytes_)
     {
-        output.insert(output.end(), owned_bytes_.begin(), owned_bytes_.end());
+        if (stream_header_size_ != 0U)
+            output.insert(output.end(), stream_header_.begin(),
+                stream_header_.begin() + stream_header_size_);
+        else
+            output.insert(output.end(), owned_bytes_.begin(), owned_bytes_.end());
         return;
     }
     if (!owned_bytes_.empty())
@@ -232,6 +262,12 @@ auto operator==(const quic_send_frame& lhs,
             lhs.shared_size_ == rhs.shared_size_ &&
             lhs.stream_ == rhs.stream_ &&
             lhs.stream_header_size_ == rhs.stream_header_size_ &&
+            std::equal(lhs.stream_header_.begin(),
+                lhs.stream_header_.begin() + lhs.stream_header_size_,
+                rhs.stream_header_.begin());
+    if (lhs.stream_header_size_ != 0U || rhs.stream_header_size_ != 0U)
+        return lhs.stream_header_size_ == rhs.stream_header_size_ &&
+            lhs.owned_bytes_ == rhs.owned_bytes_ &&
             std::equal(lhs.stream_header_.begin(),
                 lhs.stream_header_.begin() + lhs.stream_header_size_,
                 rhs.stream_header_.begin());

@@ -94,7 +94,11 @@ void retired_stream_history::insert(stream_id id, final_sizes sizes)
 auto retired_stream_history::contains(stream_id id) const -> bool
 {
     const auto& ranges = ranges_[id & 3U];
+    if (ranges.empty())
+        return false;
     const auto sequence = id / 4U;
+    if (ranges.size() == 1U)
+        return sequence >= ranges[0].low && sequence <= ranges[0].high;
     const auto next = std::upper_bound(ranges.begin(), ranges.end(), sequence,
         [](std::uint64_t value, const closed_stream_range& range)
         { return value < range.low; });

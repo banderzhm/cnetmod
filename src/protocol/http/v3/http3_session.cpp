@@ -1649,10 +1649,14 @@ void http3_server_session::finish_peer_stream(stream_id id, bool unidirectional)
     // operator[] during header decoding also inserts an empty queue
     // for unblocked requests. Release it on every exit, including
     // cancellation/error paths, rather than retaining one per request.
-    completed_headers_.erase(id);
-    if (qpack_waiters_.contains(id))
-        (void)decoder_.cancel_blocked_stream(id);
-    qpack_waiters_.erase(id);
+    if (!completed_headers_.empty())
+        completed_headers_.erase(id);
+    if (!qpack_waiters_.empty())
+    {
+        if (qpack_waiters_.contains(id))
+            (void)decoder_.cancel_blocked_stream(id);
+        qpack_waiters_.erase(id);
+    }
     (void)conn_.retire_stream(id);
     if (unidirectional)
     {
@@ -2754,23 +2758,39 @@ void http3_server_session::serve_peer_stream(stream_id id)
     bool hit_wire_cache = false;
     if (cacheable_wire && stateless_wire_cache_any_)
     {
-        const auto& slot =
-            stateless_wire_cache_[wire_hash & (stateless_wire_cache_slots - 1U)];
+        const auto slot_idx = wire_hash & (stateless_wire_cache_slots - 1U);
+        const auto& slot = stateless_wire_cache_[slot_idx];
         if (slot.hash == wire_hash && slot.wire.size() == wire_view.size() &&
             std::memcmp(slot.wire.data(), wire_view.data(), wire_view.size()) == 0)
         {
-            inline_cached_request_.method = slot.request.method;
-            inline_cached_request_.path.assign(slot.request.path);
-            inline_cached_request_.scheme.assign(slot.request.scheme);
-            inline_cached_request_.host.assign(slot.request.host);
-            inline_cached_request_.port = slot.request.port;
-            inline_cached_request_.protocol.assign(slot.request.protocol);
-            inline_cached_request_.version = slot.request.version;
-            inline_cached_request_.headers = slot.request.headers;
-            inline_cached_request_.priority = slot.request.priority;
+            const bool reusable =
+                inline_cached_slot_idx_ == slot_idx &&
+                inline_cached_hash_ == wire_hash &&
+                inline_cached_request_.method == slot.request.method &&
+                inline_cached_request_.path == slot.request.path &&
+                inline_cached_request_.headers.size() == slot.request.headers.size() &&
+                std::equal(inline_cached_request_.headers.begin(),
+                    inline_cached_request_.headers.end(),
+                    slot.request.headers.begin()) &&
+                inline_cached_request_.body.empty() &&
+                inline_cached_request_.trailers.empty();
+            if (!reusable)
+            {
+                inline_cached_request_.method = slot.request.method;
+                inline_cached_request_.path.assign(slot.request.path);
+                inline_cached_request_.scheme.assign(slot.request.scheme);
+                inline_cached_request_.host.assign(slot.request.host);
+                inline_cached_request_.port = slot.request.port;
+                inline_cached_request_.protocol.assign(slot.request.protocol);
+                inline_cached_request_.version = slot.request.version;
+                inline_cached_request_.headers = slot.request.headers;
+                inline_cached_request_.priority = slot.request.priority;
+                inline_cached_request_.body.clear();
+                inline_cached_request_.trailers.clear();
+                inline_cached_slot_idx_ = slot_idx;
+                inline_cached_hash_ = wire_hash;
+            }
             inline_cached_request_.request_stream = id;
-            inline_cached_request_.body.clear();
-            inline_cached_request_.trailers.clear();
             active_request = &inline_cached_request_;
             hit_wire_cache = true;
         }
@@ -2856,7 +2876,8 @@ void http3_server_session::serve_peer_stream(stream_id id)
         spawn_local(conn_.context(), cancel_owned(id, 0x107U));
         return;
     }
-    http3_response response;
+    inline_response_.reset_for_reuse();
+    auto& response = inline_response_;
     if (handler_(*active_request, response))
     {
         response.status = status::internal_server_error;

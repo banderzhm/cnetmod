@@ -1567,9 +1567,19 @@ auto quic_connection::apply_stream_write(stream_id sid,
             payload_size, fin);
         if (header_size == 0U)
             return std::unexpected(std::make_error_code(std::errc::message_size));
-        prefix.insert(prefix.begin(), header.begin(), header.begin() +
-            static_cast<std::ptrdiff_t>(header_size));
-        impl_->enqueue_stream_frame(sid, quic_send_frame{std::move(prefix)});
+        if (header_size + payload_size <= quic_send_frame::inline_capacity)
+        {
+            impl_->enqueue_stream_frame(sid,
+                quic_send_frame::inline_stream(
+                    std::span{header}.first(header_size),
+                    std::span{prefix}, sid));
+        }
+        else
+        {
+            prefix.insert(prefix.begin(), header.begin(), header.begin() +
+                static_cast<std::ptrdiff_t>(header_size));
+            impl_->enqueue_stream_frame(sid, quic_send_frame{std::move(prefix)});
+        }
     }
     else
     {
@@ -2377,9 +2387,11 @@ auto quic_connection::retire_stream(stream_id sid)
     impl_->retired_streams.insert(sid,
         retired_stream_history::final_sizes{
             stream->second.value->bytes_received(), stream->second.value->bytes_sent()});
-    impl_->remotely_cancelled_streams.erase(sid);
+    if (!impl_->remotely_cancelled_streams.empty())
+        impl_->remotely_cancelled_streams.erase(sid);
     impl_->stream_scheduler.retire_stream(sid);
-    impl_->pending_priority_streams.erase(sid);
+    if (!impl_->pending_priority_streams.empty())
+        impl_->pending_priority_streams.erase(sid);
     auto readiness = stream->second.readiness;
     if (impl_->stream_node_pool.size() < quic_connection_impl::stream_node_pool_capacity &&
         is_client_initiated(sid) != (impl_->connection_role == quic_role::client))

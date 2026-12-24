@@ -68,10 +68,26 @@ quic_stream::~quic_stream() = default;
 
 auto quic_stream::reset(stream_id id, quic_role owner, bool bidirectional) noexcept -> void
 {
-    impl_.state = impl{};
-    impl_->id_ = id;
-    impl_->owner_ = owner;
-    impl_->bidirectional_ = bidirectional;
+    auto& state = *impl_;
+    state.id_ = id;
+    state.owner_ = owner;
+    state.bidirectional_ = bidirectional;
+    state.state_ = stream_state::idle;
+    state.in_order_.begin = 0U;
+    state.in_order_.end = 0U;
+    if (!state.in_order_.heap.empty())
+        state.in_order_.clear();
+    if (!state.receive_buffer_.empty())
+        state.receive_buffer_.clear();
+    state.next_expected_offset_ = 0U;
+    state.highest_received_offset_ = 0U;
+    state.final_size_.reset();
+    state.receive_abandoned_ = false;
+    if (!state.send_queue_.empty())
+        state.send_queue_.clear();
+    state.total_sent_ = 0U;
+    state.max_data_ = 65536U;
+    state.max_send_data_ = 262144U;
 }
 
 auto quic_stream::init() -> void
