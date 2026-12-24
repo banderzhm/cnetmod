@@ -136,14 +136,14 @@ macro(cnetmod_configure_boringssl_submodule)
             # keeps compatibility no-op parameters, so do not promote its
             # third-party warnings to build failures.
             if(TARGET fipsmodule)
-                set_target_properties(fipsmodule PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+                cnetmod_configure_third_party_cxx_target(fipsmodule)
                 if(NOT MSVC)
                     target_compile_options(fipsmodule PRIVATE -Wno-error)
                 endif()
             endif()
             foreach(_boringssl_target IN ITEMS crypto ssl)
                 if(TARGET ${_boringssl_target})
-                    set_target_properties(${_boringssl_target} PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+                    cnetmod_configure_third_party_cxx_target(${_boringssl_target})
                     if(NOT MSVC)
                         target_compile_options(${_boringssl_target} PRIVATE
                             -Wno-error

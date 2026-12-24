@@ -57,6 +57,12 @@ macro(cnetmod_configure_yaml_cpp_modules)
         if(NOT TARGET yaml-cpp::yaml-cpp)
             message(FATAL_ERROR "yaml-cpp did not provide yaml-cpp::yaml-cpp")
         endif()
+        if(TARGET yaml-cpp)
+            cnetmod_configure_third_party_cxx_target(yaml-cpp)
+            if(CNETMOD_UNITY_THIRD_PARTY)
+                set_target_properties(yaml-cpp PROPERTIES UNITY_BUILD ON)
+            endif()
+        endif()
         set(YAML_CPP_MODULES_BUILD_TESTS OFF CACHE BOOL
             "Build yaml-cpp module smoke tests" FORCE)
         set(YAML_CPP_MODULES_INSTALL ON CACHE BOOL
