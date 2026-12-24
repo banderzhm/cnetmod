@@ -21,6 +21,50 @@ namespace {
 [[nodiscard]] auto parse_query_integer(std::string_view encoded) noexcept
     -> std::optional<std::int64_t>
 {
+    if (encoded.empty())
+        return std::nullopt;
+    // Fast path: plain ASCII digits (with optional leading '-'), avoiding
+    // std::string construction and find_first_of("%+") on 99.9% of queries.
+    const char* p = encoded.data();
+    const char* const end_ptr = p + encoded.size();
+    bool neg = false;
+    if (*p == '-')
+    {
+        neg = true;
+        ++p;
+    }
+    if (p < end_ptr && static_cast<unsigned char>(*p - '0') <= 9U)
+    {
+        std::uint64_t acc = 0;
+        const char* cur = p;
+        bool overflow = false;
+        while (cur < end_ptr)
+        {
+            const unsigned d = static_cast<unsigned char>(*cur - '0');
+            if (d > 9U)
+                break;
+            if (acc > (std::numeric_limits<std::uint64_t>::max() - d) / 10U)
+                overflow = true;
+            else
+                acc = acc * 10U + d;
+            ++cur;
+        }
+        if (cur == end_ptr)
+        {
+            if (overflow)
+                return std::nullopt;
+            if (!neg)
+            {
+                if (acc > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                    return std::nullopt;
+                return static_cast<std::int64_t>(acc);
+            }
+            if (acc > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1ULL)
+                return std::nullopt;
+            return static_cast<std::int64_t>(0ULL - acc);
+        }
+    }
+
     std::string decoded_storage;
     auto value = encoded;
     if (encoded.find_first_of("%+") != std::string_view::npos)

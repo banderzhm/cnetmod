@@ -1621,7 +1621,7 @@ auto server::make_h2_sync_handler(io_context& io, socket& client)
 
         std::string_view method = "GET";
         std::string_view uri = "/";
-        std::array<request_header_view, 32> headers{};
+        std::array<request_header_view, 32> headers;
         std::size_t header_count{};
         for (const auto& field : request.headers)
         {
@@ -1689,7 +1689,7 @@ auto server::make_h2_sync_handler_into(io_context& io, socket& client)
 
         std::string_view method = "GET";
         std::string_view uri = "/";
-        std::array<request_header_view, 32> headers{};
+        std::array<request_header_view, 32> headers;
         std::size_t header_count{};
         for (const auto& field : req_headers)
         {
@@ -2162,7 +2162,12 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                                     token);
                             });
                         if (middlewares_.empty())
-                            co_await handler_for_chain()(rctx);
+                        {
+                            if (mr)
+                                co_await mr->route->handler(rctx);
+                            else
+                                co_await handler_for_chain()(rctx);
+                        }
                         else
                         {
                             handler_fn adapted;

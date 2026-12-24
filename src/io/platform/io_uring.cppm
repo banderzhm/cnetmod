@@ -82,6 +82,8 @@ public:
     /// Schedule a userspace timer on this owning io_uring worker loop without
     /// submitting a kernel IORING_OP_TIMEOUT SQE/CQE. Owner-thread only.
     void schedule_timer(std::uint64_t deadline_ns, std::coroutine_handle<> handle);
+    auto try_schedule_local_timer(std::uint64_t delay_ns,
+        std::coroutine_handle<> handle) -> bool override;
     /// Current CLOCK_MONOTONIC timestamp in nanoseconds (vDSO fast path).
     [[nodiscard]] static auto monotonic_now_ns() noexcept -> std::uint64_t;
 
@@ -113,7 +115,18 @@ private:
         std::uint64_t deadline_ns{};
         std::coroutine_handle<> handle{};
     };
-    std::vector<uring_timer_entry> timers_;
+    [[nodiscard]] auto has_timers() const noexcept -> bool
+    {
+        return has_timers_;
+    }
+    [[nodiscard]] auto next_timer_deadline() const noexcept -> std::uint64_t
+    {
+        if (fifo_timers_.empty())
+            return timers_.front().deadline_ns;
+        if (timers_.empty())
+            return fifo_timers_.front().deadline_ns;
+        return std::min(fifo_timers_.front().deadline_ns, timers_.front().deadline_ns);
+    }
 
     ::io_uring ring_{};
     std::atomic<bool> stopped_{false};
@@ -139,6 +152,9 @@ private:
     std::vector<std::shared_ptr<void>> owner_resources_;
     inline static std::atomic<std::uint64_t> next_instance_id_{0};
     std::uint64_t instance_id_ = 0;
+    bool has_timers_ = false;
+    std::deque<uring_timer_entry> fifo_timers_;
+    std::vector<uring_timer_entry> timers_;
 };
 
 } // namespace cnetmod

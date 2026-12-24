@@ -42,17 +42,31 @@ void retired_stream_history::insert(stream_id id, final_sizes sizes)
         slot.sizes = sizes;
     };
 
-    // Request streams normally retire in increasing ID order. Avoid a
-    // lower_bound and its comparator traffic for that append/coalesce path;
-    // out-of-order completions still use the general range merge below.
-    if (!ranges.empty() && sequence > ranges.back().high)
+    // Request streams normally retire in increasing ID order (or filling a
+    // 1-gap right behind ranges[0].high). Handle both in O(1) without calling
+    // lower_bound.
+    if (!ranges.empty())
     {
-        if (ranges.back().high + 1U == sequence)
-            ranges.back().high = sequence;
-        else
-            ranges.push_back({sequence, sequence});
-        remember_sizes();
-        return;
+        if (sequence > ranges.back().high)
+        {
+            if (ranges.back().high + 1U == sequence)
+                ranges.back().high = sequence;
+            else
+                ranges.push_back({sequence, sequence});
+            remember_sizes();
+            return;
+        }
+        if (sequence == ranges.front().high + 1U)
+        {
+            ranges.front().high = sequence;
+            if (ranges.size() > 1U && sequence + 1U == ranges[1].low)
+            {
+                ranges.front().high = ranges[1].high;
+                ranges.erase(ranges.begin() + 1);
+            }
+            remember_sizes();
+            return;
+        }
     }
     const auto next = std::lower_bound(ranges.begin(), ranges.end(), sequence,
         [](const closed_stream_range& range, std::uint64_t value)

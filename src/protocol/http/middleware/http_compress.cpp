@@ -203,6 +203,13 @@ namespace {
         // ("gzip" and "gzip, deflate") when gzip is preferred or brotli is off.
         if (accept_encoding == "gzip" || accept_encoding == "gzip, deflate")
             return content_coding::gzip;
+#ifdef CNETMOD_HAS_BROTLI
+        if (options.brotli_quality >= 0 &&
+            (accept_encoding == "gzip, br" || accept_encoding == "br"))
+            return (options.prefer_gzip && accept_encoding == "gzip, br")
+                ? content_coding::gzip
+                : content_coding::brotli;
+#endif
         if (options.prefer_gzip && accept_encoding == "gzip, deflate, br")
             return content_coding::gzip;
         const auto preferences = parse_coding_preferences(accept_encoding);
@@ -415,14 +422,16 @@ namespace {
             }
             const auto bound = ::libdeflate_gzip_compress_bound(
                 compressor_, input.size());
-            output.resize(bound);
-            const auto produced = ::libdeflate_gzip_compress(
-                compressor_, input.data(), input.size(),
-                output.data(), output.size());
+            std::size_t produced = 0U;
+            output.resize_and_overwrite(bound, [&](char* buf, std::size_t cap) noexcept
+            {
+                produced = ::libdeflate_gzip_compress(
+                    compressor_, input.data(), input.size(), buf, cap);
+                return produced;
+            });
             if (produced == 0U)
                 return std::unexpected(
                     std::make_error_code(std::errc::io_error));
-            output.resize(produced);
             return {};
         }
 
@@ -547,15 +556,20 @@ namespace {
         const auto maximum = ::BrotliEncoderMaxCompressedSize(input.size());
         if (maximum == 0U)
             return std::unexpected(std::make_error_code(std::errc::value_too_large));
-        output.resize(maximum);
-        auto size = maximum;
-        if (::BrotliEncoderCompress(std::clamp(quality, BROTLI_MIN_QUALITY, BROTLI_MAX_QUALITY),
+        bool ok = false;
+        output.resize_and_overwrite(maximum, [&](char* buf, std::size_t cap) noexcept
+        {
+            auto size = cap;
+            ok = ::BrotliEncoderCompress(
+                std::clamp(quality, BROTLI_MIN_QUALITY, BROTLI_MAX_QUALITY),
                 std::clamp(window, BROTLI_MIN_WINDOW_BITS, BROTLI_MAX_WINDOW_BITS),
                 BROTLI_MODE_TEXT, input.size(),
                 reinterpret_cast<const std::uint8_t*>(input.data()), &size,
-                reinterpret_cast<std::uint8_t*>(output.data())) != BROTLI_TRUE)
+                reinterpret_cast<std::uint8_t*>(buf)) == BROTLI_TRUE;
+            return ok ? size : 0U;
+        });
+        if (!ok)
             return std::unexpected(std::make_error_code(std::errc::io_error));
-        output.resize(size);
         return {};
     }
 
@@ -859,6 +873,78 @@ auto set_compressed_body_sync(http::request_context& context,
         const auto coding = negotiate(context.get_header("Accept-Encoding"), options);
         if (coding != content_coding::none)
         {
+            const int codec_level = (coding == content_coding::brotli)
+                ? options.brotli_quality
+                : options.level;
+            if (options.cache_capacity != 0U)
+            {
+                struct tls_compressed_entry
+                {
+                    std::uint64_t hash{};
+                    content_coding coding{content_coding::none};
+                    int level{};
+                    std::string source;
+                    std::string encoded;
+                };
+                static constexpr std::size_t k_slots = 64U;
+                thread_local std::array<tls_compressed_entry, k_slots> tls_cache{};
+
+                // Fast 64-bit FNV-1a over input bytes + coding/level
+                std::uint64_t h = 14695981039346656037ULL;
+                h ^= static_cast<std::uint64_t>(coding);
+                h *= 1099511628211ULL;
+                h ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(codec_level));
+                h *= 1099511628211ULL;
+                const auto* p = reinterpret_cast<const unsigned char*>(input.data());
+                std::size_t n = input.size();
+                while (n >= 8U)
+                {
+                    std::uint64_t w{};
+                    std::memcpy(&w, p, 8U);
+                    h ^= w;
+                    h *= 1099511628211ULL;
+                    p += 8U;
+                    n -= 8U;
+                }
+                while (n-- > 0U)
+                {
+                    h ^= *p++;
+                    h *= 1099511628211ULL;
+                }
+
+                auto& slot = tls_cache[static_cast<std::size_t>(h) & (k_slots - 1U)];
+                if (slot.hash == h && slot.coding == coding && slot.level == codec_level &&
+                    slot.source.size() == input.size() &&
+                    std::memcmp(slot.source.data(), input.data(), input.size()) == 0)
+                {
+                    context.resp().set_body(std::string_view{slot.encoded});
+                    context.resp().set_header("Content-Encoding", coding_name(coding));
+                    merge_vary(context.resp(), "Accept-Encoding");
+                    return true;
+                }
+
+                std::string encoded;
+                std::expected<void, std::error_code> compressed;
+    #ifdef CNETMOD_HAS_BROTLI
+                if (coding == content_coding::brotli)
+                    compressed = brotli_compress_into(
+                        input, options.brotli_quality, options.brotli_window, encoded);
+                else
+    #endif
+                    compressed = gzip_compress_into(input, options.level, encoded);
+                if (compressed && encoded.size() < input.size())
+                {
+                    slot.hash = h;
+                    slot.coding = coding;
+                    slot.level = codec_level;
+                    slot.source.assign(input.data(), input.size());
+                    slot.encoded = std::move(encoded);
+                    context.resp().set_body(std::string_view{slot.encoded});
+                    context.resp().set_header("Content-Encoding", coding_name(coding));
+                    merge_vary(context.resp(), "Accept-Encoding");
+                    return true;
+                }
+            }
             bool shrank = false;
             try
             {

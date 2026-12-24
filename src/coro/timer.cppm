@@ -255,4 +255,45 @@ auto with_deadline(io_context& ctx, deadline value,
     co_return std::move(result);
 }
 
+/// Zero-allocation direct awaitable for sleeping on an io_context.
+/// On io_uring owner threads, schedules directly into the loop's userspace
+/// timer queue with zero child coroutine frame allocation; otherwise falls
+/// back to async_timer_wait().
+export class sleep_awaitable
+{
+public:
+    sleep_awaitable(io_context& ctx, std::chrono::steady_clock::duration duration) noexcept
+        : ctx_(ctx),
+          delay_ns_(std::max<std::int64_t>(0,
+              std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count()))
+    {
+    }
+
+    [[nodiscard]] auto await_ready() const noexcept -> bool
+    {
+        return delay_ns_ <= 0;
+    }
+
+    auto await_suspend(std::coroutine_handle<> handle) -> std::coroutine_handle<>
+    {
+        if (ctx_.try_schedule_local_timer(static_cast<std::uint64_t>(delay_ns_), handle))
+            return std::noop_coroutine();
+        fallback_.emplace(async_timer_wait(ctx_, std::chrono::nanoseconds{delay_ns_}));
+        return fallback_->operator co_await().await_suspend(handle);
+    }
+
+    void await_resume() noexcept {}
+
+private:
+    io_context& ctx_;
+    std::int64_t delay_ns_{};
+    std::optional<task<std::expected<void, std::error_code>>> fallback_;
+};
+
+export [[nodiscard]] inline auto async_sleep_fast(io_context& ctx,
+    std::chrono::steady_clock::duration duration) noexcept -> sleep_awaitable
+{
+    return sleep_awaitable{ctx, duration};
+}
+
 } // namespace cnetmod

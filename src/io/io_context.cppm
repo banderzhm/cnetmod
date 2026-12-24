@@ -99,6 +99,17 @@ public:
      */
     void post_node_raw(post_node* node);
 
+    /// Owner-thread zero-allocation userspace timer hook. Returns true if
+    /// scheduled inline on the calling loop; false if caller should fall back
+    /// to async_timer_wait().
+    virtual auto try_schedule_local_timer(std::uint64_t delay_ns,
+        std::coroutine_handle<> handle) -> bool
+    {
+        (void)delay_ns;
+        (void)handle;
+        return false;
+    }
+
 protected:
     io_context() = default;
 

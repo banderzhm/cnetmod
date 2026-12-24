@@ -193,10 +193,25 @@ auto session::pending_outbound_bytes() const noexcept -> std::size_t
 void session::queue_frame(frame_header header,
     std::span<const std::byte> payload)
 {
-    header.length = static_cast<std::uint32_t>(payload.size());
-    const auto encoded = encode_frame_header(header);
-    outbound_.insert(outbound_.end(), encoded.begin(), encoded.end());
-    outbound_.insert(outbound_.end(), payload.begin(), payload.end());
+    const auto len = static_cast<std::uint32_t>(payload.size());
+    const auto old_size = outbound_.size();
+    const auto need = old_size + 9U + payload.size();
+    if (outbound_.capacity() < need)
+        outbound_.reserve(std::max(need, std::max<std::size_t>(outbound_.capacity() * 2U, 131072U)));
+    outbound_.resize(need);
+    auto* dst = outbound_.data() + old_size;
+    dst[0] = static_cast<std::byte>((len >> 16U) & 0xFFU);
+    dst[1] = static_cast<std::byte>((len >> 8U) & 0xFFU);
+    dst[2] = static_cast<std::byte>(len & 0xFFU);
+    dst[3] = static_cast<std::byte>(header.type);
+    dst[4] = static_cast<std::byte>(header.flags);
+    const auto sid = header.stream_id & 0x7FFF'FFFFU;
+    dst[5] = static_cast<std::byte>((sid >> 24U) & 0xFFU);
+    dst[6] = static_cast<std::byte>((sid >> 16U) & 0xFFU);
+    dst[7] = static_cast<std::byte>((sid >> 8U) & 0xFFU);
+    dst[8] = static_cast<std::byte>(sid & 0xFFU);
+    if (!payload.empty())
+        std::memcpy(dst + 9U, payload.data(), payload.size());
 }
 
 void session::queue_borrowed_frame(frame_header header,
@@ -346,7 +361,7 @@ void session::queue_response(std::uint32_t stream_id, server_response& response,
            response.inline_headers[0].name == "content-type")
             ? std::string_view{response.inline_headers[0].value}
             : std::string_view{};
-    std::array<std::byte, 192> fast_header_block{};
+    std::array<std::byte, 192> fast_header_block;
     if (use_preencoded)
     {
         // A cached static response reuses its completely encoded header block,

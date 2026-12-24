@@ -456,6 +456,15 @@ auto io_uring_context::monotonic_now_ns() noexcept -> std::uint64_t
 void io_uring_context::schedule_timer(std::uint64_t deadline_ns,
     std::coroutine_handle<> handle)
 {
+    has_timers_ = true;
+    // O(1) FIFO fast path for monotonically non-decreasing deadlines (e.g.
+    // uniform-delay requests like /delay/10), falling back to min-heap only
+    // when an earlier deadline arrives out of order.
+    if (fifo_timers_.empty() || deadline_ns >= fifo_timers_.back().deadline_ns)
+    {
+        fifo_timers_.push_back({deadline_ns, handle});
+        return;
+    }
     timers_.push_back({deadline_ns, handle});
     std::push_heap(timers_.begin(), timers_.end(),
         [](const uring_timer_entry& a, const uring_timer_entry& b) noexcept
@@ -464,25 +473,46 @@ void io_uring_context::schedule_timer(std::uint64_t deadline_ns,
         });
 }
 
+auto io_uring_context::try_schedule_local_timer(std::uint64_t delay_ns,
+    std::coroutine_handle<> handle) -> bool
+{
+    if (!running_in_this_thread())
+        return false;
+    schedule_timer(monotonic_now_ns() + delay_ns, handle);
+    return true;
+}
+
 auto io_uring_context::drain_expired_timers() noexcept -> std::size_t
 {
-    if (timers_.empty())
+    if (!has_timers())
         return 0;
     const auto now = monotonic_now_ns();
     std::size_t count = 0;
-    auto cmp = [](const uring_timer_entry& a, const uring_timer_entry& b) noexcept
+    while (!fifo_timers_.empty() && fifo_timers_.front().deadline_ns <= now)
     {
-        return a.deadline_ns > b.deadline_ns;
-    };
-    while (!timers_.empty() && timers_.front().deadline_ns <= now)
-    {
-        std::pop_heap(timers_.begin(), timers_.end(), cmp);
-        const auto h = timers_.back().handle;
-        timers_.pop_back();
+        const auto h = fifo_timers_.front().handle;
+        fifo_timers_.pop_front();
         if (h)
             h.resume();
         ++count;
     }
+    if (!timers_.empty())
+    {
+        auto cmp = [](const uring_timer_entry& a, const uring_timer_entry& b) noexcept
+        {
+            return a.deadline_ns > b.deadline_ns;
+        };
+        while (!timers_.empty() && timers_.front().deadline_ns <= now)
+        {
+            std::pop_heap(timers_.begin(), timers_.end(), cmp);
+            const auto h = timers_.back().handle;
+            timers_.pop_back();
+            if (h)
+                h.resume();
+            ++count;
+        }
+    }
+    has_timers_ = !fifo_timers_.empty() || !timers_.empty();
     return count;
 }
 
@@ -490,7 +520,7 @@ auto io_uring_context::run_one_impl(bool blocking) -> std::size_t
 {
     ensure_ring();
     std::size_t handled = 0;
-    if (!timers_.empty())
+    if (has_timers())
     {
         const auto fired = drain_expired_timers();
         if (fired > 0)
@@ -531,14 +561,14 @@ auto io_uring_context::run_one_impl(bool blocking) -> std::size_t
             // Merge pending SQE submission and CQE waiting into a single
             // io_uring_enter syscall to halve kernel transitions on hot loops.
             int ret = 0;
-            if (timers_.empty())
+            if (!has_timers())
             {
                 ret = ::io_uring_submit_and_wait(&ring_, 1U);
             }
             else
             {
                 const auto now = monotonic_now_ns();
-                const auto next_deadline = timers_.front().deadline_ns;
+                const auto next_deadline = next_timer_deadline();
                 const auto delta_ns = next_deadline > now
                     ? next_deadline - now
                     : 1ULL;
@@ -653,7 +683,7 @@ auto io_uring_context::run_one_impl(bool blocking) -> std::size_t
             ++handled;
         }
     }
-    if (!timers_.empty())
+    if (has_timers())
         handled += drain_expired_timers();
     if (deferred_completion_head_)
         handled += drain_deferred_completions();
