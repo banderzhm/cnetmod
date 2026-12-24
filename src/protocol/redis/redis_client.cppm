@@ -13,6 +13,7 @@ import cnetmod.core.dns;
 import cnetmod.io.io_context;
 import cnetmod.coro.task;
 import cnetmod.coro.cancel;
+import cnetmod.coro.generator;
 import cnetmod.coro.mutex;
 import cnetmod.executor.async_op;
 import cnetmod.instrumentation.tracing;
@@ -157,6 +158,15 @@ public:
     void on_push(push_callback cb);
     auto receive_push()
         -> task<std::expected<std::vector<resp3_node>, std::string>>;
+    /**
+     * @brief Pull-based C++23 async_generator over Redis Pub/Sub / RESP3 pushes.
+     *
+     * Repeatedly awaits receive_push() and lazily yields each push payload.
+     * Composes with `| filter(...) | map(...) | take(n)` and stops cleanly when
+     * cancelled, closed, or destroyed early.
+     */
+    auto pushes(cancel_token* = nullptr)
+        -> async_generator<std::expected<std::vector<resp3_node>, std::string>>;
     [[nodiscard]] auto is_resp3() const noexcept -> bool;
     [[nodiscard]] static auto key_slot(std::string_view key) noexcept
         -> std::uint16_t;

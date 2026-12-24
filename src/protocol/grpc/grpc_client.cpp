@@ -10,6 +10,7 @@ import cnetmod.protocol.http;
 import cnetmod.io.io_context;
 import cnetmod.coro.task;
 import cnetmod.coro.cancel;
+import cnetmod.coro.generator;
 import cnetmod.protocol.http.semantics;
 import cnetmod.protocol.http.middleware.tracing;
 import cnetmod.protocol.grpc.types;
@@ -416,6 +417,32 @@ auto client::bidi_streaming(streaming_request req)
     -> task<std::expected<streaming_response, status>>
 {
     co_return co_await send_streaming(std::move(req));
+}
+
+auto client::server_stream_messages(unary_request req)
+    -> async_generator<std::expected<byte_buffer, status>>
+{
+    auto resp = co_await server_streaming(std::move(req));
+    if (!resp)
+    {
+        co_yield std::unexpected(std::move(resp.error()));
+        co_return;
+    }
+    for (auto& msg : resp->messages)
+        co_yield std::move(msg);
+}
+
+auto client::bidi_stream_messages(streaming_request req)
+    -> async_generator<std::expected<byte_buffer, status>>
+{
+    auto resp = co_await bidi_streaming(std::move(req));
+    if (!resp)
+    {
+        co_yield std::unexpected(std::move(resp.error()));
+        co_return;
+    }
+    for (auto& msg : resp->messages)
+        co_yield std::move(msg);
 }
 
 } // namespace cnetmod::grpc

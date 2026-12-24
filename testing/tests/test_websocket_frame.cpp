@@ -6,6 +6,7 @@ import cnetmod.core.net_init;
 import cnetmod.core.log;
 import cnetmod.core.socket;
 import cnetmod.coro.cancel;
+import cnetmod.coro.generator;
 import cnetmod.coro.task;
 import cnetmod.io.io_context;
 import cnetmod.executor.pool;
@@ -341,6 +342,62 @@ void check_http_route_upgrade_preserves_first_frame()
     cnetmod::spawn(context.accept_io(), exercise());
     context.run();
 }
+
+void check_client_messages_async_generator()
+{
+    auto io = cnetmod::make_io_context();
+    auto listener = cnetmod::socket::create(
+        cnetmod::address_family::ipv4, cnetmod::socket_type::stream);
+    require(listener.has_value(), "ws listener create failed");
+    require(listener->apply_options({.reuse_address = true, .non_blocking = true}).has_value(),
+        "ws listener options failed");
+    require(listener->bind(
+        cnetmod::endpoint{cnetmod::ip_address::from_string("127.0.0.1").value(), 0}).has_value(),
+        "ws listener bind failed");
+    require(listener->listen().has_value(), "ws listener listen failed");
+    const auto port = listener->local_endpoint()->port();
+
+    auto server_task = [&]() -> cnetmod::task<void>
+    {
+        auto accepted = co_await cnetmod::async_accept(*io, *listener);
+        if (!accepted)
+            co_return;
+        ws::connection conn{*io};
+        if (!(co_await conn.async_accept(std::move(*accepted))))
+            co_return;
+        (void)co_await conn.async_send_text("alpha");
+        (void)co_await conn.async_send_text("beta");
+        (void)co_await conn.async_send_text("gamma");
+        (void)co_await conn.async_close();
+    };
+
+    std::vector<std::string> texts;
+    auto client_task = [&]() -> cnetmod::task<void>
+    {
+        ws::client cli{*io};
+        auto connected = co_await cli.connect(std::format("ws://127.0.0.1:{}/", port));
+        require(connected.has_value(), "ws client connect failed");
+        texts = co_await (
+            cli.messages()
+            | cnetmod::filter([](const std::expected<ws::ws_message, std::error_code>& r) {
+                return r.has_value() && r->op == ws::opcode::text;
+            })
+            | cnetmod::map([](std::expected<ws::ws_message, std::error_code> r) {
+                return std::string{r->as_string()};
+            })
+            | cnetmod::take(2)
+        ).collect();
+        (void)co_await cli.close();
+        io->stop();
+    };
+
+    cnetmod::spawn(*io, server_task());
+    cnetmod::spawn(*io, client_task());
+    io->run();
+
+    require(texts.size() == 2 && texts[0] == "alpha" && texts[1] == "beta",
+        "ws client::messages() async_generator should yield alpha, beta");
+}
 } // namespace
 
 auto main() -> int
@@ -356,6 +413,7 @@ auto main() -> int
         check_sharded_stop();
         check_cancelled_accept_releases_token();
         check_http_route_upgrade_preserves_first_frame();
+        check_client_messages_async_generator();
         logger::info{"WebSocket mask, frame reuse, boundaries and control regressions passed"};
     }
     catch (const std::exception& error)

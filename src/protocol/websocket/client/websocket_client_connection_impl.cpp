@@ -9,6 +9,7 @@ import std;
 import cnetmod.core.buffer;
 import cnetmod.core.dns;
 import cnetmod.coro.cancel;
+import cnetmod.coro.generator;
 import cnetmod.coro.task;
 import cnetmod.executor.async_op;
 import cnetmod.io.io_context;
@@ -1429,6 +1430,24 @@ void connection::store_server_request_metadata(
         handshake_query_.clear();
     }
     handshake_headers_ = req_parser.headers();
+}
+
+auto connection::messages()
+    -> async_generator<std::expected<ws_message, std::error_code>>
+{
+    while (is_open())
+    {
+        auto msg = co_await async_recv();
+        if (!msg)
+        {
+            if (close_received_ || !is_open() ||
+                msg.error() == make_error_code(errc::end_of_file))
+                co_return;
+            co_yield std::unexpected(msg.error());
+            co_return;
+        }
+        co_yield std::move(*msg);
+    }
 }
 
 } // namespace cnetmod::ws

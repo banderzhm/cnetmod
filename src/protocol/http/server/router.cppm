@@ -17,6 +17,7 @@ import cnetmod.core.socket;
 import cnetmod.io.io_context;
 import cnetmod.coro.task;
 import cnetmod.coro.cancel;
+import cnetmod.coro.generator;
 import cnetmod.coro.timer;
 import cnetmod.utils.flat_map;
 import cnetmod.utils.concurrent_containers.atomic_rw_latch;
@@ -624,6 +625,16 @@ public:
      */
     [[nodiscard]] auto callback(std::string event = {})
         -> std::function<task<bool>(std::string_view)>;
+
+    /**
+     * @brief Pipes payloads from a C++23 async_generator<std::string> directly
+     *        into this SSE response stream with backpressure.
+     *
+     * Stops pulling immediately if the client disconnects, destroying `source`
+     * so upstream producers (e.g. OpenAI `chat_chunks`, Kafka `records`) abort.
+     */
+    auto pipe_from(async_generator<std::string> source,
+        std::string_view event = {}, bool finish_on_end = true) -> task<bool>;
 
 private:
     request_context* context_;

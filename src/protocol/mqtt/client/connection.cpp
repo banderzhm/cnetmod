@@ -14,6 +14,8 @@ import cnetmod.coro.task;
 import cnetmod.coro.spawn;
 import cnetmod.coro.timer;
 import cnetmod.coro.cancel;
+import cnetmod.coro.channel;
+import cnetmod.coro.generator;
 import cnetmod.coro.mutex;
 import cnetmod.executor.async_op;
 import cnetmod.core.log;
@@ -121,6 +123,7 @@ struct client::impl
     std::chrono::seconds retry_interval_{20};
     std::uint8_t max_retries_ = 5;
     message_callback msg_cb_;
+    std::shared_ptr<channel<publish_message>> stream_channel_;
     disconnect_callback disconnect_cb_;
     auth_callback auth_cb_;
     reconnect_options reconnect_opts_;
@@ -700,6 +703,8 @@ auto client::impl::dispatch_frame(const mqtt_frame& frame) -> task<void>
                 qos2_pending_publish_.erase(pending);
                 if (msg_cb_)
                     msg_cb_(msg);
+                if (stream_channel_)
+                    (void)stream_channel_->try_send(msg);
             }
             auto pkt = encode_pubcomp(ack_r->packet_id, version_);
             (void)co_await do_write(const_buffer{pkt.data(), pkt.size()});
@@ -824,6 +829,8 @@ auto client::impl::handle_publish(const mqtt_frame& frame) -> task<void>
 
     if (msg_cb_)
         msg_cb_(msg);
+    if (stream_channel_)
+        (void)stream_channel_->try_send(msg);
     co_return;
 }
 
@@ -913,6 +920,8 @@ void client::impl::resume_pending_waiters() noexcept
         if (waiter)
             waiter.resume();
     }
+    if (stream_channel_)
+        stream_channel_->close();
 }
 
 auto client::impl::wait_for_ack(std::uint16_t pid)
@@ -1308,6 +1317,39 @@ auto client::disconnect(std::uint8_t reason_code, const properties& props)
 void client::on_message(message_callback cb)
 {
     impl_->on_message(std::move(cb));
+}
+
+auto client::messages(std::size_t buffer_capacity)
+    -> async_generator<publish_message>
+{
+    auto ch = std::make_shared<channel<publish_message>>(
+        std::max<std::size_t>(1, buffer_capacity));
+    if (impl_->stream_channel_)
+        impl_->stream_channel_->close();
+    impl_->stream_channel_ = ch;
+
+    auto owner = impl_.get();
+    auto pump = [](client::impl* owner_ptr,
+        std::shared_ptr<channel<publish_message>> chan)
+        -> async_generator<publish_message>
+    {
+        struct stream_guard
+        {
+            client::impl* owner;
+            std::shared_ptr<channel<publish_message>> ch;
+            ~stream_guard()
+            {
+                if (owner != nullptr && owner->stream_channel_ == ch)
+                    owner->stream_channel_.reset();
+                if (ch)
+                    ch->close();
+            }
+        } guard{owner_ptr, chan};
+
+        while (auto msg = co_await chan->receive())
+            co_yield std::move(*msg);
+    };
+    return pump(owner, std::move(ch));
 }
 
 void client::on_disconnect(disconnect_callback cb)

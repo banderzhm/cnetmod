@@ -6,6 +6,7 @@ import cnetmod.core;
 import cnetmod.core.ssl;
 import cnetmod.coro.spawn;
 import cnetmod.coro.task;
+import cnetmod.coro.generator;
 import cnetmod.coro.timer;
 import cnetmod.executor.async_op;
 import cnetmod.io;
@@ -801,5 +802,72 @@ TEST(buffered_chunked_tls_response_preserves_body_and_pipeline)
     ASSERT_TRUE(buffered_chunked_pipeline_is_intact(true));
 }
 #endif
+
+TEST(http_sse_stream_pipe_from_async_generator_delivers_events_and_done)
+{
+    cnetmod::net_init network;
+    auto io = cnetmod::make_io_context();
+    server http_server{*io};
+    router routes;
+    int produced = 0;
+
+    routes.get("/stream",
+        [&produced](request_context& ctx) -> cnetmod::task<void>
+        {
+            auto make_tokens = [&produced]() -> cnetmod::async_generator<std::string>
+            {
+                for (int i = 0; i < 10; ++i)
+                {
+                    ++produced;
+                    co_yield std::format("tok-{}", i);
+                }
+            };
+            sse_stream sse{ctx};
+            (void)co_await sse.pipe_from(make_tokens() | cnetmod::take(2), "token");
+        });
+
+    http_server.set_router(std::move(routes));
+    ASSERT_TRUE(http_server.listen("127.0.0.1", 0, {.reuse_address = true}, 1024).has_value());
+    const auto endpoint = http_server.local_endpoint();
+    ASSERT_TRUE(endpoint.has_value());
+    const auto port = endpoint->port();
+    ASSERT_TRUE(port != 0);
+
+    std::string raw_response;
+    auto client_task = [&]() -> cnetmod::task<void>
+    {
+        auto sock = cnetmod::socket::create(
+            cnetmod::address_family::ipv4, cnetmod::socket_type::stream);
+        ASSERT_TRUE(sock.has_value());
+        auto connected = co_await cnetmod::async_connect(
+            *io, *sock,
+            cnetmod::endpoint{cnetmod::ip_address::from_string("127.0.0.1").value(), port});
+        ASSERT_TRUE(connected.has_value());
+        const std::string req =
+            "GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        (void)co_await cnetmod::async_write_all(
+            *io, *sock, cnetmod::const_buffer{req.data(), req.size()});
+        std::array<char, 1024> buf{};
+        for (;;)
+        {
+            auto n = co_await cnetmod::async_read(
+                *io, *sock, cnetmod::mutable_buffer{buf.data(), buf.size()});
+            if (!n || *n == 0)
+                break;
+            raw_response.append(buf.data(), *n);
+        }
+        http_server.stop();
+        io->stop();
+    };
+
+    cnetmod::spawn(*io, http_server.run());
+    cnetmod::spawn(*io, client_task());
+    io->run();
+
+    ASSERT_EQ(produced, 2);
+    ASSERT_TRUE(raw_response.find("event: token\ndata: tok-0\n\n") != std::string::npos);
+    ASSERT_TRUE(raw_response.find("event: token\ndata: tok-1\n\n") != std::string::npos);
+    ASSERT_TRUE(raw_response.find("data: {\"done\":true}\n\n") != std::string::npos);
+}
 
 RUN_TESTS()

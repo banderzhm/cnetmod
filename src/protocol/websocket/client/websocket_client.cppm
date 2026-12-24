@@ -9,6 +9,7 @@ import :types;
 import :connection;
 import cnetmod.io.io_context;
 import cnetmod.coro.task;
+import cnetmod.coro.generator;
 
 namespace cnetmod::ws {
 
@@ -39,6 +40,9 @@ public:
     [[nodiscard]] auto ping(std::span<const std::byte> payload = {})
         -> task<std::expected<void, std::error_code>>;
     [[nodiscard]] auto recv() -> task<std::expected<ws_message, std::error_code>>;
+    /// Pull-based C++23 async_generator over incoming WebSocket messages.
+    [[nodiscard]] auto messages()
+        -> async_generator<std::expected<ws_message, std::error_code>>;
     [[nodiscard]] auto close(std::uint16_t code = close_code::normal,
         std::string_view reason = "")
         -> task<std::expected<void, std::error_code>>;

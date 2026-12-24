@@ -57,4 +57,17 @@ auto sse_stream::callback(std::string event)
     };
 }
 
+auto sse_stream::pipe_from(async_generator<std::string> source,
+    std::string_view event, bool finish_on_end) -> task<bool>
+{
+    while (auto item = co_await source.next())
+    {
+        if (!(co_await send(*item, event)))
+            co_return false;
+    }
+    if (finish_on_end)
+        co_return co_await finish();
+    co_return true;
+}
+
 } // namespace cnetmod::http

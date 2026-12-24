@@ -2,6 +2,7 @@ module cnetmod.protocol.websocket; // implementation unit
 
 import :client;
 import cnetmod.coro.task;
+import cnetmod.coro.generator;
 import cnetmod.coro.timer;
 import cnetmod.io.io_context;
 
@@ -37,6 +38,12 @@ auto client::ping(std::span<const std::byte> payload)
 auto client::recv() -> task<std::expected<ws_message, std::error_code>>
 {
     co_return co_await conn_.async_recv();
+}
+
+auto client::messages()
+    -> async_generator<std::expected<ws_message, std::error_code>>
+{
+    return conn_.messages();
 }
 
 auto client::close(std::uint16_t code, std::string_view reason)

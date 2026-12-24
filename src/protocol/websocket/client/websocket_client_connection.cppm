@@ -18,6 +18,7 @@ import cnetmod.core.address;
 import cnetmod.core.dns;
 import cnetmod.io.io_context;
 import cnetmod.coro.task;
+import cnetmod.coro.generator;
 import cnetmod.executor.async_op;
 import cnetmod.coro.cancel;
 #ifdef CNETMOD_HAS_SSL
@@ -113,6 +114,9 @@ public:
         -> task<std::expected<void, std::error_code>>;
 
     auto async_recv() -> task<std::expected<ws_message, std::error_code>>;
+    /// Pull-based C++23 async_generator over incoming WebSocket messages.
+    auto messages()
+        -> async_generator<std::expected<ws_message, std::error_code>>;
     auto async_process_messages(message_handler_fn handler,
         std::size_t max_message_size = 16 * 1024 * 1024)
         -> task<std::expected<void, std::error_code>>;

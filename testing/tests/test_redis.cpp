@@ -12,6 +12,7 @@ import cnetmod.core.buffer;
 import cnetmod.executor.async_op;
 import cnetmod.coro.spawn;
 import cnetmod.coro.cancel;
+import cnetmod.coro.generator;
 import cnetmod.coro.timer;
 
 using namespace cnetmod::redis;
@@ -1358,6 +1359,64 @@ TEST(redis_cluster_slots_parse_and_cache_ipv6)
     ASSERT_TRUE(last.has_value());
     ASSERT_EQ(first->port, 7000);
     ASSERT_EQ(last->host, std::string("2001:db8::10"));
+}
+
+TEST(redis_client_pushes_async_generator_streams_and_stops_early)
+{
+    cnetmod::net_init network;
+    auto io = cnetmod::make_io_context();
+    auto listener = cnetmod::socket::create(
+        cnetmod::address_family::ipv4, cnetmod::socket_type::stream);
+    ASSERT_TRUE(listener.has_value());
+    ASSERT_TRUE(listener->apply_options({.reuse_address = true, .non_blocking = true}).has_value());
+    ASSERT_TRUE(listener->bind(
+        cnetmod::endpoint{cnetmod::ip_address::from_string("127.0.0.1").value(), 0}).has_value());
+    ASSERT_TRUE(listener->listen().has_value());
+    const auto port = listener->local_endpoint()->port();
+
+    auto server = [&]() -> cnetmod::task<void>
+    {
+        auto accepted = co_await cnetmod::async_accept(*io, *listener);
+        if (!accepted)
+            co_return;
+        // Send 3 RESP3 push frames back-to-back once connected (resp3=false skips HELLO)
+        const std::string pushes =
+            "*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$2\r\nm1\r\n"
+            "*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$2\r\nm2\r\n"
+            "*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$2\r\nm3\r\n";
+        (void)co_await cnetmod::async_write_all(
+            *io, *accepted, cnetmod::const_buffer{pushes.data(), pushes.size()});
+    };
+
+    std::vector<std::string> payloads;
+    auto consumer = [&]() -> cnetmod::task<void>
+    {
+        client cli{*io};
+        auto connected = co_await cli.connect({.host = "127.0.0.1", .port = port, .resp3 = false});
+        ASSERT_TRUE(connected.has_value());
+        if (connected)
+        {
+            auto pipe = cli.pushes()
+                | cnetmod::filter([](const std::expected<std::vector<resp3_node>, std::string>& item) {
+                    return item.has_value() && item->size() >= 4;
+                })
+                | cnetmod::map([](std::expected<std::vector<resp3_node>, std::string> item) {
+                    return std::move((*item)[3].value);
+                })
+                | cnetmod::take(2);
+            payloads = co_await pipe.collect();
+        }
+        cli.close();
+        io->stop();
+    };
+
+    cnetmod::spawn(*io, server());
+    cnetmod::spawn(*io, consumer());
+    io->run();
+
+    ASSERT_EQ(payloads.size(), std::size_t{2});
+    ASSERT_EQ(payloads[0], std::string{"m1"});
+    ASSERT_EQ(payloads[1], std::string{"m2"});
 }
 
 RUN_TESTS()

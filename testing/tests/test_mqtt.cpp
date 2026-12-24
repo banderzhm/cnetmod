@@ -1,6 +1,14 @@
 #include "test_framework.hpp"
 
 import std;
+import cnetmod.core.address;
+import cnetmod.core.buffer;
+import cnetmod.core.net_init;
+import cnetmod.core.socket;
+import cnetmod.coro.generator;
+import cnetmod.coro.spawn;
+import cnetmod.coro.task;
+import cnetmod.executor.async_op;
 import cnetmod.io.io_context;
 import cnetmod.protocol.mqtt;
 
@@ -203,6 +211,79 @@ TEST(mqtt_persistence_roundtrip_sessions_and_retained) {
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+}
+
+TEST(mqtt_client_messages_async_generator_streams_and_stops_early)
+{
+    cnetmod::net_init network;
+    auto io = cnetmod::make_io_context();
+    auto listener = cnetmod::socket::create(
+        cnetmod::address_family::ipv4, cnetmod::socket_type::stream);
+    ASSERT_TRUE(listener.has_value());
+    ASSERT_TRUE(listener->apply_options({.reuse_address = true, .non_blocking = true}).has_value());
+    ASSERT_TRUE(listener->bind(
+        cnetmod::endpoint{cnetmod::ip_address::from_string("127.0.0.1").value(), 0}).has_value());
+    ASSERT_TRUE(listener->listen().has_value());
+    const auto port = listener->local_endpoint()->port();
+
+    auto broker = [&]() -> cnetmod::task<void>
+    {
+        auto accepted = co_await cnetmod::async_accept(*io, *listener);
+        if (!accepted)
+            co_return;
+        std::array<char, 512> buf{};
+        (void)co_await cnetmod::async_read(
+            *io, *accepted, cnetmod::mutable_buffer{buf.data(), buf.size()});
+        // MQTT v3.1.1 CONNACK (0x20, 0x02, 0x00, 0x00) + 3 PUBLISH QoS 0 frames
+        std::string wire;
+        wire.push_back(static_cast<char>(0x20));
+        wire.push_back(static_cast<char>(0x02));
+        wire.push_back(static_cast<char>(0x00));
+        wire.push_back(static_cast<char>(0x00));
+        wire += cnetmod::mqtt::encode_publish("sensors/a", "10",
+            cnetmod::mqtt::qos::at_most_once, false, false, 0,
+            cnetmod::mqtt::protocol_version::v3_1_1);
+        wire += cnetmod::mqtt::encode_publish("sensors/b", "20",
+            cnetmod::mqtt::qos::at_most_once, false, false, 0,
+            cnetmod::mqtt::protocol_version::v3_1_1);
+        wire += cnetmod::mqtt::encode_publish("sensors/c", "30",
+            cnetmod::mqtt::qos::at_most_once, false, false, 0,
+            cnetmod::mqtt::protocol_version::v3_1_1);
+        (void)co_await cnetmod::async_write_all(
+            *io, *accepted, cnetmod::const_buffer{wire.data(), wire.size()});
+    };
+
+    std::vector<std::string> payloads;
+    auto consumer = [&]() -> cnetmod::task<void>
+    {
+        cnetmod::mqtt::client cli{*io};
+        auto stream = cli.messages(16)
+            | cnetmod::map([](cnetmod::mqtt::publish_message m) {
+                return m.topic + "=" + std::string(
+                    reinterpret_cast<const char*>(m.payload.data()), m.payload.size());
+            })
+            | cnetmod::take(2);
+
+        auto connected = co_await cli.connect({
+            .host = "127.0.0.1",
+            .port = port,
+            .client_id = "gen-test",
+            .version = cnetmod::mqtt::protocol_version::v3_1_1,
+        });
+        ASSERT_TRUE(connected.has_value());
+        if (connected)
+            payloads = co_await stream.collect();
+        cli.close();
+        io->stop();
+    };
+
+    cnetmod::spawn(*io, broker());
+    cnetmod::spawn(*io, consumer());
+    io->run();
+
+    ASSERT_EQ(payloads.size(), std::size_t{2});
+    ASSERT_EQ(payloads[0], std::string{"sensors/a=10"});
+    ASSERT_EQ(payloads[1], std::string{"sensors/b=20"});
 }
 
 RUN_TESTS()

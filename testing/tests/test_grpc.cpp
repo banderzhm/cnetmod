@@ -3,6 +3,8 @@
 import std;
 import cnetmod.core.socket;
 import cnetmod.coro.cancel;
+import cnetmod.coro.generator;
+import cnetmod.coro.spawn;
 import cnetmod.coro.task;
 import cnetmod.io.io_context;
 import cnetmod.instrumentation.metric;
@@ -668,6 +670,66 @@ TEST(grpc_client_observation_preserves_cancelled_terminal_status)
         });
     ASSERT_TRUE(status != measurements.front().attributes.end());
     ASSERT_EQ(status->second, "1");
+}
+
+TEST(grpc_client_server_stream_messages_async_generator_yields_lazily)
+{
+    auto io = cnetmod::make_io_context();
+    cnetmod::grpc::service_router grpc_router;
+    grpc_router.add_server_streaming("example.Stream", "Ticks",
+        [](std::span<const std::byte>, const call_context&)
+            -> cnetmod::task<std::expected<std::vector<byte_buffer>, status>>
+        {
+            std::vector<byte_buffer> out;
+            for (std::uint8_t v : {std::uint8_t{11}, std::uint8_t{22}, std::uint8_t{33}})
+                out.push_back(byte_buffer{std::byte{v}});
+            co_return out;
+        });
+
+    cnetmod::http::router http_router;
+    http_router.post("/example.Stream/Ticks", grpc_router.make_http_handler());
+    cnetmod::http::server http_server{*io};
+    http_server.set_router(std::move(http_router));
+    ASSERT_TRUE(http_server.listen("127.0.0.1", 0, {.reuse_address = true}, 1024).has_value());
+    const auto endpoint = http_server.local_endpoint();
+    ASSERT_TRUE(endpoint.has_value());
+    const auto port = endpoint->port();
+    ASSERT_TRUE(port != 0);
+
+    std::vector<std::uint8_t> received;
+    std::string stream_error;
+    auto listener = http_server.run();
+    listener.handle().resume();
+    auto run_client = [&]() -> cnetmod::task<void>
+    {
+        cnetmod::grpc::client cli{*io, std::format("http://127.0.0.1:{}", port),
+            cnetmod::http::client_options{
+                .version_pref = cnetmod::http::http_version_preference::http2_only}};
+        auto stream = cli.server_stream_messages({.service = "example.Stream", .method = "Ticks"})
+            | cnetmod::take(2);
+        while (auto item = co_await stream.next())
+        {
+            if (!*item)
+            {
+                stream_error = item->error().message;
+                break;
+            }
+            if (!item->value().empty())
+                received.push_back(static_cast<std::uint8_t>(item->value()[0]));
+        }
+        cli.close();
+        http_server.stop();
+        io->stop();
+    };
+
+    auto client_task = run_client();
+    client_task.handle().resume();
+    io->run();
+
+    ASSERT_EQ(stream_error, std::string{});
+    ASSERT_EQ(received.size(), std::size_t{2});
+    ASSERT_EQ(received[0], std::uint8_t{11});
+    ASSERT_EQ(received[1], std::uint8_t{22});
 }
 
 RUN_TESTS()

@@ -10,6 +10,7 @@ import cnetmod.protocol.http;
 import cnetmod.io.io_context;
 import cnetmod.coro.task;
 import cnetmod.coro.cancel;
+import cnetmod.coro.generator;
 import cnetmod.protocol.http.middleware.tracing;
 import cnetmod.protocol.grpc.types;
 
@@ -71,6 +72,14 @@ public:
 
     [[nodiscard]] auto bidi_streaming(streaming_request req)
         -> task<std::expected<streaming_response, status>>;
+
+    /// Pull-based C++23 async_generator over gRPC server-streaming messages.
+    [[nodiscard]] auto server_stream_messages(unary_request req)
+        -> async_generator<std::expected<byte_buffer, status>>;
+
+    /// Pull-based C++23 async_generator over gRPC bidi-streaming response messages.
+    [[nodiscard]] auto bidi_stream_messages(streaming_request req)
+        -> async_generator<std::expected<byte_buffer, status>>;
 
     void close() noexcept;
 

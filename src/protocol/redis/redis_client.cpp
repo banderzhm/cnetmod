@@ -9,6 +9,7 @@ import cnetmod.core.buffer;
 import cnetmod.core.dns;
 import cnetmod.coro.task;
 import cnetmod.coro.cancel;
+import cnetmod.coro.generator;
 import cnetmod.executor.async_op;
 import cnetmod.io.io_context;
 #ifdef CNETMOD_HAS_SSL
@@ -553,6 +554,23 @@ auto client::receive_push()
     -> task<std::expected<std::vector<resp3_node>, std::string>>
 {
     co_return co_await parse_one_response();
+}
+
+auto client::pushes(cancel_token* cancellation)
+    -> async_generator<std::expected<std::vector<resp3_node>, std::string>>
+{
+    while (is_open() && (cancellation == nullptr || !cancellation->is_cancelled()))
+    {
+        auto msg = co_await receive_push();
+        if (!msg)
+        {
+            if (cancellation != nullptr && cancellation->is_cancelled())
+                co_return;
+            co_yield std::unexpected(std::move(msg.error()));
+            co_return;
+        }
+        co_yield std::move(*msg);
+    }
 }
 
 auto client::is_resp3() const noexcept -> bool

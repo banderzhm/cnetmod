@@ -10,6 +10,7 @@ export module cnetmod.protocol.mqtt:client;
 import std;
 import cnetmod.io.io_context;
 import cnetmod.coro.task;
+import cnetmod.coro.generator;
 import :types;
 
 namespace cnetmod::mqtt {
@@ -59,6 +60,15 @@ public:
     auto disconnect(std::uint8_t reason_code = 0, const properties& props = {})
         -> task<std::expected<void, std::string>>;
     void on_message(message_callback cb);
+    /**
+     * @brief Pull-based C++23 async_generator over incoming MQTT PUBLISH messages.
+     *
+     * Backed by a bounded async channel fed by the client read loop. Composes
+     * with `| filter(...) | map(...) | take(n)` and automatically unregisters
+     * when the generator stops or the client disconnects.
+     */
+    auto messages(std::size_t buffer_capacity = 64)
+        -> async_generator<publish_message>;
     void on_disconnect(disconnect_callback cb);
     void on_auth(auth_callback cb);
     void set_reconnect(reconnect_options opts);
