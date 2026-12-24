@@ -548,8 +548,15 @@ auto io_uring_context::run_one_impl(bool blocking) -> std::size_t
                 ts.tv_nsec = static_cast<long long>(
                     delta_ns % 1'000'000'000ULL);
                 ::io_uring_cqe* ignored_cqe = nullptr;
+#ifdef CNETMOD_HAS_IO_URING_SUBMIT_WAIT_TIMEOUT
                 ret = ::io_uring_submit_and_wait_timeout(
                     &ring_, &ignored_cqe, 1U, &ts, nullptr);
+#else
+                if (pending_sqes_ > 0)
+                    ret = ::io_uring_submit(&ring_);
+                if (ret >= 0)
+                    ret = ::io_uring_wait_cqe_timeout(&ring_, &ignored_cqe, &ts);
+#endif
             }
             pending_sqes_ = (ring_.flags & IORING_SETUP_SQPOLL)
                 ? ring_.sq.sqe_tail - ring_.sq.sqe_head

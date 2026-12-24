@@ -331,6 +331,9 @@ elseif(UNIX)
         check_cxx_source_compiles(
             "#include <liburing.h>\nint main() { io_uring_buf_reg reg{}; io_uring_buf_ring* ring = nullptr; return sizeof(reg) + sizeof(*ring); }"
             CNETMOD_HAS_IO_URING_BUFFER_RING)
+        check_cxx_source_compiles(
+            "#include <liburing.h>\nint main() { using fn_t = decltype(&::io_uring_submit_and_wait_timeout); fn_t fn = nullptr; return fn == nullptr ? 0 : 1; }"
+            CNETMOD_HAS_IO_URING_SUBMIT_WAIT_TIMEOUT)
     endif()
     # epoll is always available on Linux
     set(CNETMOD_HAS_EPOLL ON)
@@ -640,6 +643,7 @@ target_compile_definitions(cnetmod_runtime PUBLIC
     $<$<BOOL:${CNETMOD_HAS_IOCP}>:CNETMOD_HAS_IOCP>
     $<$<BOOL:${CNETMOD_HAS_IO_URING}>:CNETMOD_HAS_IO_URING>
     $<$<BOOL:${CNETMOD_HAS_IO_URING_BUFFER_RING}>:CNETMOD_HAS_IO_URING_BUFFER_RING>
+    $<$<BOOL:${CNETMOD_HAS_IO_URING_SUBMIT_WAIT_TIMEOUT}>:CNETMOD_HAS_IO_URING_SUBMIT_WAIT_TIMEOUT>
     $<$<BOOL:${CNETMOD_HAS_EPOLL}>:CNETMOD_HAS_EPOLL>
     $<$<BOOL:${CNETMOD_HAS_KQUEUE}>:CNETMOD_HAS_KQUEUE>
     $<$<BOOL:${CNETMOD_USE_LIBKQUEUE}>:CNETMOD_DISABLE_EPOLL>
