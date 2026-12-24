@@ -2,6 +2,7 @@ module;
 #include <cnetmod/config.hpp>
 #if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING)
     #include <liburing.h>
+    #include <sys/socket.h>
 #endif
 module cnetmod.protocol.websocket;
 
@@ -25,6 +26,53 @@ import :connection;
 
 namespace cnetmod::ws {
 namespace {
+#if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING)
+    struct ws_uring_send_awaitable
+    {
+        io_uring_context& uring;
+        int fd;
+        const void* data;
+        std::size_t size;
+        uring_overlapped ov{};
+        std::error_code immediate_err{};
+        bool ready{false};
+
+        auto await_ready() noexcept -> bool
+        {
+            auto* sqe = uring.prepare_sqe();
+            if (!sqe)
+            {
+                immediate_err = std::make_error_code(std::errc::no_buffer_space);
+                ready = true;
+                return true;
+            }
+            ::io_uring_prep_send(sqe, fd, data, size, MSG_NOSIGNAL);
+            ::io_uring_sqe_set_data(sqe, &ov);
+            if (auto r = uring.flush(); !r)
+            {
+                immediate_err = r.error();
+                ready = true;
+                return true;
+            }
+            return false;
+        }
+        void await_suspend(std::coroutine_handle<> h) noexcept
+        {
+            ov.coroutine = h;
+        }
+        auto await_resume() const noexcept
+            -> std::expected<std::size_t, std::error_code>
+        {
+            if (ready)
+                return std::unexpected(immediate_err);
+            if (ov.result < 0)
+                return std::unexpected(std::error_code(
+                    -ov.result, std::generic_category()));
+            return static_cast<std::size_t>(ov.result);
+        }
+    };
+#endif
+
     auto valid_message_utf8(std::span<const std::byte> text) noexcept -> bool
     {
         for (std::size_t i = 0; i < text.size();)
@@ -261,7 +309,9 @@ auto connection::async_process_messages(message_handler_fn handler,
             receive_service.reset();
         }
     };
-    auto process = [&]() -> task<std::expected<void, std::error_code>>
+    std::expected<void, std::error_code> result;
+    std::exception_ptr exception;
+    try
     {
 #endif
         struct parse_result
@@ -552,8 +602,19 @@ auto connection::async_process_messages(message_handler_fn handler,
                     const auto len = buffers.front().size;
                     if (direct_plain_write)
                     {
+#if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) && defined(IORING_CQE_F_BUFFER) &&             \
+    defined(IORING_CQE_F_MORE)
+                        auto sent = multishot_eligible
+                            ? co_await ws_uring_send_awaitable{
+                                  static_cast<io_uring_context&>(ctx_),
+                                  sock_.native_handle(), ptr, len}
+                            : co_await cnetmod::async_write(
+                                  ctx_, sock_, const_buffer{ptr, len});
+#else
                         auto sent = co_await cnetmod::async_write(
                             ctx_, sock_, const_buffer{ptr, len});
+#endif
                         if (!sent)
                             written = std::unexpected(sent.error());
                         else if (*sent < len)
@@ -597,8 +658,19 @@ auto connection::async_process_messages(message_handler_fn handler,
                     const auto* ptr = reinterpret_cast<const char*>(send_buf_.data());
                     if (direct_plain_write)
                     {
+#if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) && defined(IORING_CQE_F_BUFFER) &&             \
+    defined(IORING_CQE_F_MORE)
+                        auto sent = multishot_eligible
+                            ? co_await ws_uring_send_awaitable{
+                                  static_cast<io_uring_context&>(ctx_),
+                                  sock_.native_handle(), ptr, total}
+                            : co_await cnetmod::async_write(
+                                  ctx_, sock_, const_buffer{ptr, total});
+#else
                         auto sent = co_await cnetmod::async_write(
                             ctx_, sock_, const_buffer{ptr, total});
+#endif
                         if (!sent)
                             written = std::unexpected(sent.error());
                         else if (*sent < total)
@@ -621,7 +693,14 @@ auto connection::async_process_messages(message_handler_fn handler,
                 if (!written)
                 {
                     connected_ = false;
+#if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) && defined(IORING_CQE_F_BUFFER) &&             \
+    defined(IORING_CQE_F_MORE)
+                    result = std::unexpected(written.error());
+                    break;
+#else
                     co_return std::unexpected(written.error());
+#endif
                 }
             }
             else if (!send_buf_.empty())
@@ -646,8 +725,19 @@ auto connection::async_process_messages(message_handler_fn handler,
                     ;
                 if (direct_plain_write)
                 {
+#if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) && defined(IORING_CQE_F_BUFFER) &&             \
+    defined(IORING_CQE_F_MORE)
+                    auto sent = multishot_eligible
+                        ? co_await ws_uring_send_awaitable{
+                              static_cast<io_uring_context&>(ctx_),
+                              sock_.native_handle(), ptr, total}
+                        : co_await cnetmod::async_write(
+                              ctx_, sock_, const_buffer{ptr, total});
+#else
                     auto sent = co_await cnetmod::async_write(
                         ctx_, sock_, const_buffer{ptr, total});
+#endif
                     if (!sent)
                         written = std::unexpected(sent.error());
                     else if (*sent < total)
@@ -663,7 +753,14 @@ auto connection::async_process_messages(message_handler_fn handler,
                 if (!written)
                 {
                     connected_ = false;
+#if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) && defined(IORING_CQE_F_BUFFER) &&             \
+    defined(IORING_CQE_F_MORE)
+                    result = std::unexpected(written.error());
+                    break;
+#else
                     co_return std::unexpected(written.error());
+#endif
                 }
             }
 #if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
@@ -679,9 +776,17 @@ auto connection::async_process_messages(message_handler_fn handler,
             if (failure || received_close)
             {
                 connected_ = false;
+#if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) && defined(IORING_CQE_F_BUFFER) &&             \
+    defined(IORING_CQE_F_MORE)
+                if (failure)
+                    result = std::unexpected(failure);
+                break;
+#else
                 if (failure)
                     co_return std::unexpected(failure);
                 co_return {};
+#endif
             }
             if (recv_buf_.readable_bytes()
 #if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
@@ -720,12 +825,14 @@ auto connection::async_process_messages(message_handler_fn handler,
                         continue;
                     }
                     connected_ = false;
-                    co_return std::unexpected(error);
+                    result = std::unexpected(error);
+                    break;
                 }
                 if (block->size() == 0)
                 {
                     connected_ = false;
-                    co_return std::unexpected(make_error_code(errc::connection_reset));
+                    result = std::unexpected(make_error_code(errc::connection_reset));
+                    break;
                 }
 
                 if (!recv_buf_.readable_bytes())
@@ -795,23 +902,24 @@ auto connection::async_process_messages(message_handler_fn handler,
             if (!read || *read == 0)
             {
                 connected_ = false;
-                co_return std::unexpected(read
-                        ? make_error_code(errc::connection_reset)
-                        : read.error());
-            }
-            recv_buf_.commit(*read);
-        }
-        co_return {};
 #if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
     defined(IORING_RECV_MULTISHOT) && defined(IORING_CQE_F_BUFFER) &&             \
     defined(IORING_CQE_F_MORE)
-    };
-
-    std::expected<void, std::error_code> result;
-    std::exception_ptr exception;
-    try
-    {
-        result = co_await process();
+                result = std::unexpected(read
+                        ? make_error_code(errc::connection_reset)
+                        : read.error());
+                break;
+#else
+                co_return std::unexpected(read
+                        ? make_error_code(errc::connection_reset)
+                        : read.error());
+#endif
+            }
+            recv_buf_.commit(*read);
+        }
+#if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) && defined(IORING_CQE_F_BUFFER) &&             \
+    defined(IORING_CQE_F_MORE)
     }
     catch (...)
     {
@@ -826,6 +934,8 @@ auto connection::async_process_messages(message_handler_fn handler,
     if (exception)
         std::rethrow_exception(exception);
     co_return result;
+#else
+        co_return {};
 #endif
 }
 
