@@ -1644,8 +1644,7 @@ auto server::make_h2_buffered_request_filter() -> v2::buffered_request_filter
                 uri = field.value;
         }
         const auto path = uri.substr(0, uri.find('?'));
-        auto match = router_.match_borrowed(method, path);
-        return match && match->route->sync_handler && !match->route->request_stream;
+        return router_.is_sync_non_stream(method, path);
     };
 }
 

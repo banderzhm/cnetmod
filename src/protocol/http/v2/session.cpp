@@ -335,11 +335,45 @@ void session::queue_response(std::uint32_t stream_id, server_response response, 
         response.inline_header_count == 0 &&
         response.headers.empty() && response.static_headers.empty() &&
         response.body_source == nullptr;
+    std::array<std::byte, 192> fast_header_block{};
     if (use_preencoded)
     {
         // A cached static response reuses its completely encoded header block,
         // skipping the status string, field vector and HPACK encoding.
         header_block = preencoded->block;
+    }
+    else if (response.status == 200U &&
+        response.inline_header_count == 1U &&
+        response.headers.empty() && response.static_headers.fields().empty() &&
+        response.inline_headers[0].name == "content-type" &&
+        response.inline_headers[0].value.size() < 127U &&
+        response.automatic_content_length)
+    {
+        // Stateless RFC 7541 §6.1 / §6.2.2 fast path for standard 200 OK
+        // responses with a single content-type header (e.g. JSON/HTML/text):
+        // encodes directly onto the stack without touching the dynamic table,
+        // response_headers_, or std::to_string().
+        std::size_t pos = 0;
+        fast_header_block[pos++] = std::byte{0x88}; // :status: 200 (static index 8)
+        const auto& ct = response.inline_headers[0].value;
+        fast_header_block[pos++] = std::byte{0x0f}; // content-type (static index 31 = 15 + 16)
+        fast_header_block[pos++] = std::byte{0x10};
+        fast_header_block[pos++] = static_cast<std::byte>(ct.size());
+        std::memcpy(fast_header_block.data() + pos, ct.data(), ct.size());
+        pos += ct.size();
+        if (!body.empty())
+        {
+            char len_buf[24];
+            const auto [end, ec] =
+                std::to_chars(len_buf, len_buf + sizeof(len_buf), body.size());
+            const auto len_digits = static_cast<std::size_t>(end - len_buf);
+            fast_header_block[pos++] = std::byte{0x0f}; // content-length (static index 28 = 15 + 13)
+            fast_header_block[pos++] = std::byte{0x0d};
+            fast_header_block[pos++] = static_cast<std::byte>(len_digits);
+            std::memcpy(fast_header_block.data() + pos, len_buf, len_digits);
+            pos += len_digits;
+        }
+        header_block = std::span<const std::byte>{fast_header_block.data(), pos};
     }
     else
     {

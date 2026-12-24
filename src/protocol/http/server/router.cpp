@@ -1264,6 +1264,52 @@ auto router::match_borrowed(std::string_view m, std::string_view p) const
     return x ? match_borrowed(*x, p) : std::nullopt;
 }
 
+auto router::is_sync_non_stream(std::string_view m, std::string_view p) const noexcept
+    -> bool
+{
+    const auto method = string_to_method(m);
+    if (!method)
+        return false;
+    if (auto x = find_exact(*method, p))
+        return static_cast<bool>(x->sync_handler) && !x->request_stream;
+    const auto split = detail::split_path_fast(p);
+    const auto parts = split.view();
+    if (!detail::is_canonical_path(p))
+    {
+        auto canonical = detail::canonical_from_parts(parts);
+        if (auto x = find_exact(*method, canonical))
+            return static_cast<bool>(x->sync_handler) && !x->request_stream;
+    }
+    const route_entry* best = nullptr;
+    auto consider = [&](std::size_t i)
+    {
+        const auto& e = entries_[i];
+        if ((!best || detail::better_score(e.score, best->score)) &&
+            detail::segments_match_only(e.segments, parts))
+            best = &e;
+    };
+    auto bucket = [&](std::optional<http_method> x, std::string_view first)
+    {
+        auto it = first_literal_index_.find(literal_bucket_view{x, first});
+        if (it != first_literal_index_.end())
+            for (auto i : it->second)
+                consider(i);
+    };
+    if (!parts.empty())
+    {
+        bucket(*method, parts.front());
+        bucket({}, parts.front());
+    }
+    for (auto i : generic_indices_)
+    {
+        const auto& e = entries_[i];
+        if (!e.method || *e.method == *method)
+            consider(i);
+    }
+    return best != nullptr && static_cast<bool>(best->sync_handler) &&
+        !best->request_stream;
+}
+
 auto router::match(http_method m, std::string_view p) const
     -> std::optional<match_result>
 {

@@ -845,6 +845,8 @@ private:
         std::string_view path) const -> std::optional<borrowed_match_result>;
     [[nodiscard]] auto match_borrowed(std::string_view method,
         std::string_view path) const -> std::optional<borrowed_match_result>;
+    [[nodiscard]] auto is_sync_non_stream(std::string_view method,
+        std::string_view path) const noexcept -> bool;
     static auto try_match(const std::vector<detail::segment>& segs,
         const std::vector<std::string_view>& parts,
         route_params& out) -> bool;
