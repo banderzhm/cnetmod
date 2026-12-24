@@ -1,4 +1,5 @@
 [package]
+license-file = "LICENSE"
 name = "cnetmod-crosslang-rust"
 version = "0.1.0"
 edition = "2024"
