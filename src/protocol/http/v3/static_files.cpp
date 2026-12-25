@@ -335,11 +335,11 @@ auto serve_dir(static_file_options options) -> static_file_handler
         }
 
         // Single-flight periodic revalidation using coarse monotonic clock (~4ns vDSO),
-        // amortized every 64 requests via bitmask.
-        if ((++pin.req_tick & 63U) == 0U)
+        // amortized every 64 requests via bitmask when revalidate_interval > 0.
+        const auto interval_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            shared->options.revalidate_interval).count();
+        if (interval_ns <= 0 || (++pin.req_tick & 63U) == 0U)
         {
-            const auto interval_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                shared->options.revalidate_interval).count();
             const auto now_ns = steady_now_ns();
             if (now_ns >= pin.next_check_ns)
             {
