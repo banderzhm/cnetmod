@@ -114,10 +114,11 @@ namespace {
                 else if (ns_rr_type(record) == ns_t_txt)
                 {
                     std::string text;
-                    for (std::size_t pos{}; pos < length;)
+                    const auto txt_length = static_cast<std::size_t>(length);
+                    for (std::size_t pos{}; pos < txt_length;)
                     {
                         const auto part = data[pos++];
-                        if (part > length - pos)
+                        if (part > txt_length - pos)
                             return std::unexpected(make_error(error_code::server_selection_failed, "truncated MongoDB TXT character string"));
                         text.append(reinterpret_cast<const char*>(data + pos), part);
                         pos += part;

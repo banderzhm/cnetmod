@@ -294,7 +294,10 @@ cnetmod_configure_third_party_dependencies()
 if(CNETMOD_USE_REDUCED_BMI AND NOT MSVC AND
         CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
         CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "19.0")
-    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fmodules-reduced-bmi>)
+    add_compile_options(
+        $<$<COMPILE_LANGUAGE:CXX>:-fmodules-reduced-bmi>
+        $<$<COMPILE_LANGUAGE:CXX>:-Wno-unknown-warning-option>
+        $<$<COMPILE_LANGUAGE:CXX>:-Wno-reduced-bmi-output-overrided>)
 endif()
 
 # QUIC requires BoringSSL's QUIC API (SSL_QUIC_METHOD with

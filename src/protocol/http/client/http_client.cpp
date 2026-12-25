@@ -1790,7 +1790,7 @@ auto client::send_with_redirects(const request& req, std::size_t redirect_count,
         raced_use_http3_)
         use_http3 = *raced_use_http3_;
 #endif
-    std::uint16_t http3_peer_port{};
+    [[maybe_unused]] std::uint16_t http3_peer_port{};
 #if defined(CNETMOD_HAS_SSL) && defined(CNETMOD_ENABLE_QUIC)
     if (options_.version_pref == http_version_preference::http2_preferred &&
         options_.enable_alt_svc_http3)

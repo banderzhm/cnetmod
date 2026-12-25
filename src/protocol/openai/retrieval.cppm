@@ -138,7 +138,7 @@ public:
         embedding_model& embeddings);
 
     auto add_documents(std::vector<document> documents)
-        -> task<std::expected<void, std::string>>;
+        -> task<std::expected<void, std::string>> override;
     auto retrieve(std::string query, std::size_t limit = 4,
         float minimum_score = -1.0F)
         -> task<std::expected<std::vector<document_match>, std::string>> override;

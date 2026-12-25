@@ -648,6 +648,10 @@ namespace {
                         std::string_view input, std::string& output)
                         -> std::expected<bool, std::error_code>
                     {
+                        (void)coding;
+                        (void)level;
+                        (void)quality;
+                        (void)window;
                         std::expected<void, std::error_code> compressed;
     #ifdef CNETMOD_HAS_BROTLI
                         if (coding == content_coding::brotli)
@@ -954,6 +958,10 @@ auto set_compressed_body_sync(http::request_context& context,
                         window = options.brotli_window, &shrank](
                         std::string& output) -> std::expected<void, std::error_code>
                     {
+                        (void)coding;
+                        (void)level;
+                        (void)quality;
+                        (void)window;
                         std::expected<void, std::error_code> compressed;
     #ifdef CNETMOD_HAS_BROTLI
                         if (coding == content_coding::brotli)

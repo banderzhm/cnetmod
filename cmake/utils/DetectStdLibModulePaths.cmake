@@ -136,7 +136,6 @@ function(detect_stdlib_module_paths)
                 message(STATUS "LLVM libunwind library path: ${LLVM_UNWIND_PATH}")
 
                 add_compile_options(
-                    "$<$<COMPILE_LANGUAGE:CXX>:-stdlib=libc++>"
                     "$<$<COMPILE_LANGUAGE:CXX>:-nostdinc++>"
                     "$<$<COMPILE_LANGUAGE:CXX>:-isystem${STDLIB_INCLUDE_DIRS}>"
                     "$<$<COMPILE_LANGUAGE:CXX>:-isysroot${MACOS_SDK_PATH}>"
@@ -152,7 +151,6 @@ function(detect_stdlib_module_paths)
             else()
                 # Linux
                 add_compile_options(
-                    "$<$<COMPILE_LANGUAGE:CXX>:-stdlib=libc++>"
                     "$<$<COMPILE_LANGUAGE:CXX>:-nostdinc++>"
                     "$<$<COMPILE_LANGUAGE:CXX>:-isystem${STDLIB_INCLUDE_DIRS}>"
                 )
@@ -299,11 +297,11 @@ function(configure_cxx_modules)
         # Without these target options the libc++ std.cppm can accidentally
         # include the host libstdc++ headers.
         target_compile_options(${CFG_TARGET} PUBLIC
-            -stdlib=libc++
             -nostdinc++
             "SHELL:-isystem ${STDLIB_INCLUDE_DIRS}"
             -Wno-unused-command-line-argument
         )
+        target_link_options(${CFG_TARGET} INTERFACE -stdlib=libc++)
         target_include_directories(${CFG_TARGET} SYSTEM PUBLIC
             "$<BUILD_INTERFACE:${STDLIB_INCLUDE_DIRS}>"
         )

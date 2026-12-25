@@ -41,7 +41,7 @@ namespace {
         }
     }
 
-    auto parse(std::string_view traceparent, std::string_view tracestate)
+    [[maybe_unused]] auto parse(std::string_view traceparent, std::string_view tracestate)
         -> std::optional<http::tracing::trace_context>
     {
         return http::tracing::parse_traceparent(traceparent, tracestate);

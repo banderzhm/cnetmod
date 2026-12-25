@@ -30,7 +30,7 @@ namespace {
         return true;
     }
 
-    void lowercase_ascii(std::string& value) noexcept
+    [[maybe_unused]] void lowercase_ascii(std::string& value) noexcept
     {
         for (auto& character : value)
         {
