@@ -18,7 +18,7 @@ env:
   SCCACHE_GHA_ENABLED: "true"
   SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
   # C++ module caches embed interface paths; bump this after module moves.
-  SCCACHE_C_CUSTOM_CACHE_BUSTER: "cnetmod-module-layout-v2"
+  SCCACHE_C_CUSTOM_CACHE_BUSTER: "cnetmod-module-layout-v3-clang23"
 
 jobs:
   build-clang-linux:
@@ -42,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        clang_version: [22]
+        clang_version: [23]
         build_type: [Release, Debug]
 
     steps:
@@ -68,10 +68,10 @@ jobs:
 
     - name: Install Clang ${{ matrix.clang_version }}
       run: |
-        wget https://apt.llvm.org/llvm.sh
+        wget -q https://apt.llvm.org/llvm.sh
         chmod +x llvm.sh
-        sudo ./llvm.sh ${{ matrix.clang_version }} all
-        sudo apt-get install -y libc++-${{ matrix.clang_version }}-dev libc++abi-${{ matrix.clang_version }}-dev
+        sudo ./llvm.sh ${{ matrix.clang_version }}
+        sudo apt-get install -y clang-tools-${{ matrix.clang_version }} lld-${{ matrix.clang_version }} libc++-${{ matrix.clang_version }}-dev libc++abi-${{ matrix.clang_version }}-dev
         clang++-${{ matrix.clang_version }} --version
         ls -la /usr/lib/llvm-${{ matrix.clang_version }}/
 
@@ -81,16 +81,28 @@ jobs:
           --retries 5 --timeout 60 cmake==4.1.2
         cmake --version
 
+    - name: Restore cached libkqueue compatibility backend
+      id: libkqueue_cache
+      if: matrix.build_type == 'Release'
+      uses: actions/cache@v4
+      with:
+        path: /tmp/libkqueue-prefix
+        key: libkqueue-ubuntu22-46a3e130f88b0b0742575dcb01d77e336538024b
+
     - name: Install pinned libkqueue compatibility backend
       if: matrix.build_type == 'Release'
       run: |
-        git clone https://github.com/mheily/libkqueue.git /tmp/libkqueue
-        git -C /tmp/libkqueue checkout 46a3e130f88b0b0742575dcb01d77e336538024b
-        cmake -S /tmp/libkqueue -B /tmp/libkqueue-build -G Ninja \
-          -DCMAKE_BUILD_TYPE=Release -DENABLE_STATIC=OFF -DENABLE_SHARED=ON
-        cmake --build /tmp/libkqueue-build --parallel 2
-        ctest --test-dir /tmp/libkqueue-build --output-on-failure
-        sudo cmake --install /tmp/libkqueue-build
+        if [ "${{ steps.libkqueue_cache.outputs.cache-hit }}" != "true" ]; then
+          git clone https://github.com/mheily/libkqueue.git /tmp/libkqueue
+          git -C /tmp/libkqueue checkout 46a3e130f88b0b0742575dcb01d77e336538024b
+          cmake -S /tmp/libkqueue -B /tmp/libkqueue-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DENABLE_STATIC=OFF -DENABLE_SHARED=ON \
+            -DCMAKE_INSTALL_PREFIX=/tmp/libkqueue-prefix
+          cmake --build /tmp/libkqueue-build --parallel $(nproc)
+          ctest --test-dir /tmp/libkqueue-build --output-on-failure
+          cmake --install /tmp/libkqueue-build
+        fi
+        sudo cp -a /tmp/libkqueue-prefix/. /usr/local/
         sudo ldconfig
 
     - name: Check libc++ modules availability
@@ -143,6 +155,8 @@ jobs:
           -DCMAKE_C_COMPILER=clang-${{ matrix.clang_version }} \
           -DCMAKE_C_COMPILER_LAUNCHER=sccache \
           -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+          -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld-${{ matrix.clang_version }}" \
+          -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld-${{ matrix.clang_version }}" \
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
           -DCNETMOD_DEPENDENCY_MODE=system \
           -DLIBCXX_MODULE_DIRS=/usr/lib/llvm-${{ matrix.clang_version }}/share/libc++/v1 \
@@ -158,7 +172,7 @@ jobs:
         CXX: clang++-${{ matrix.clang_version }}
 
     - name: Build
-      run: cmake --build ${{ github.workspace }}/build --target ${{ github.event_name == 'workflow_dispatch' && 'cnetmod_build_all' || 'cnetmod_core' }} --parallel 2
+      run: cmake --build ${{ github.workspace }}/build --target ${{ github.event_name == 'workflow_dispatch' && 'cnetmod_build_all' || 'cnetmod_core' }} --parallel $(nproc)
 
     - name: Install complete interoperability runtime
       if: github.event_name == 'workflow_dispatch'
@@ -187,6 +201,8 @@ jobs:
           -DCMAKE_C_COMPILER=clang-${{ matrix.clang_version }} \
           -DCMAKE_C_COMPILER_LAUNCHER=sccache \
           -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+          -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld-${{ matrix.clang_version }}" \
+          -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld-${{ matrix.clang_version }}" \
           -DCMAKE_BUILD_TYPE=Release \
           -DCNETMOD_DEPENDENCY_MODE=system \
           -DLIBCXX_MODULE_DIRS=/usr/lib/llvm-${{ matrix.clang_version }}/share/libc++/v1 \
@@ -195,7 +211,7 @@ jobs:
           -DCNETMOD_BUILD_TESTS=OFF -DCNETMOD_BUILD_EXAMPLES=OFF \
           -S ${{ github.workspace }}
         cmake --build ${{ github.workspace }}/build-core-only \
-          --target cnetmod_core --parallel 2
+          --target cnetmod_core --parallel $(nproc)
 
     - name: Configure minimal PostgreSQL feature probe
       if: github.event_name == 'workflow_dispatch' && matrix.build_type == 'Release'
@@ -225,7 +241,7 @@ jobs:
       run: |
         cmake --build ${{ github.workspace }}/build-postgresql-minimal \
           --target postgresql_interoperability_driver test_task test_orm_json_result_map \
-          --parallel 2
+          --parallel $(nproc)
         ctest --test-dir ${{ github.workspace }}/build-postgresql-minimal \
           --output-on-failure \
           -R '^(test_task|test_orm_json_result_map)$'
@@ -255,7 +271,7 @@ jobs:
         CNETMOD_MYSQL_TEST_PASSWORD: disposable-test-password
         CNETMOD_MYSQL_TEST_DATABASE: cnetmod_test
       run: |
-        cmake --build "${{ github.workspace }}/build" --target test_application_mysql_live --parallel 2
+        cmake --build "${{ github.workspace }}/build" --target test_application_mysql_live --parallel $(nproc)
         python testing/database/check_mysql_live_configuration.py "${{ github.workspace }}/build/testing/tests/test_application_mysql_live"
         ctest --test-dir "${{ github.workspace }}/build" --output-on-failure --no-tests=error --timeout 30 -R '^test_application_mysql_live$'
 
@@ -264,7 +280,7 @@ jobs:
       env:
         CNETMOD_MYSQL_ROOT_PASSWORD: disposable-root-password
       run: |
-        cmake --build "${{ github.workspace }}/build" --target test_application_mysql_sharding_live --parallel 2
+        cmake --build "${{ github.workspace }}/build" --target test_application_mysql_sharding_live --parallel $(nproc)
         bash testing/database/run_mysql_sharding_ci.sh \
           "${{ github.workspace }}/build/testing/tests/test_application_mysql_sharding_live"
 
@@ -298,14 +314,14 @@ jobs:
         fi
         export CNETMOD_REDIS_TEST_PORT=$(docker port "$container" 6379/tcp | sed -n 's/^127\.0\.0\.1://p')
         test -n "$CNETMOD_REDIS_TEST_PORT"
-        cmake --build "${{ github.workspace }}/build" --target test_application_redis_live --parallel 2
+        cmake --build "${{ github.workspace }}/build" --target test_application_redis_live --parallel $(nproc)
         # Invoke the executable directly: an unexpected skip (77) fails this gate.
         timeout 30 "${{ github.workspace }}/build/testing/tests/test_application_redis_live"
 
     - name: Run isolated Redis Cluster lifecycle
       if: github.event_name == 'workflow_dispatch' && matrix.build_type == 'Release'
       run: |
-        cmake --build "${{ github.workspace }}/build" --target test_application_redis_cluster_live --parallel 2
+        cmake --build "${{ github.workspace }}/build" --target test_application_redis_cluster_live --parallel $(nproc)
         bash testing/redis/run_cluster_ci.sh \
           "${{ github.workspace }}/build/testing/tests/test_application_redis_cluster_live"
 
@@ -316,7 +332,7 @@ jobs:
         python -m pip install --requirement testing/database/requirements.txt
         python -m unittest discover -s testing/database -p test_required_runner.py
         cmake --build "${{ github.workspace }}/build" \
-          --target postgresql_interoperability_driver mongodb_interoperability_driver --parallel 2
+          --target postgresql_interoperability_driver mongodb_interoperability_driver --parallel $(nproc)
         bash testing/database/run_linux_ci.sh "${{ github.workspace }}/build"
 
     - name: Install messaging interoperability libraries

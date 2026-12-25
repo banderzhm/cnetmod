@@ -14,6 +14,11 @@ concurrency:
   group: develop-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  SCCACHE_GHA_ENABLED: "true"
+  SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
+  SCCACHE_C_CUSTOM_CACHE_BUSTER: "cnetmod-module-layout-v3-clang23"
+
 jobs:
   linux-small-platform:
     runs-on: ubuntu-22.04
@@ -28,17 +33,22 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install Clang 22 and build tools
+      - name: Install Clang 23 and build tools
         run: |
           sudo apt-get update
           sudo apt-get install -y wget ninja-build python3-pip python3-venv libicu-dev liburing-dev
           wget -q https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
-          sudo ./llvm.sh 22 all
-          sudo apt-get install -y libc++-22-dev libc++abi-22-dev
+          sudo ./llvm.sh 23
+          sudo apt-get install -y clang-tools-23 lld-23 libc++-23-dev libc++abi-23-dev
           sudo python3 -m pip install --only-binary=:all: \
             --retries 5 --timeout 60 cmake==4.1.2
           cmake --version
+
+      - name: Enable compiler cache
+        uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          version: "v0.16.0"
 
       - name: Check version contract
         run: python3 tools/release/check_version.py
@@ -82,11 +92,15 @@ jobs:
         run: |
           cmake -S . -B "build-${{ matrix.profile }}" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=clang-22 \
-            -DCMAKE_CXX_COMPILER=clang++-22 \
+            -DCMAKE_C_COMPILER=clang-23 \
+            -DCMAKE_CXX_COMPILER=clang++-23 \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld-23" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld-23" \
             -DPython3_EXECUTABLE="$GITHUB_WORKSPACE/.venv-tests/bin/python" \
-            -DLIBCXX_MODULE_DIRS=/usr/lib/llvm-22/share/libc++/v1 \
-            -DLIBCXX_INCLUDE_DIRS=/usr/lib/llvm-22/include/c++/v1 \
+            -DLIBCXX_MODULE_DIRS=/usr/lib/llvm-23/share/libc++/v1 \
+            -DLIBCXX_INCLUDE_DIRS=/usr/lib/llvm-23/include/c++/v1 \
             -DCNETMOD_DEPENDENCY_MODE=system \
             -DCNETMOD_BUILD_TESTS=ON \
             -DCNETMOD_BUILD_BENCH=OFF \
@@ -99,9 +113,9 @@ jobs:
         shell: bash
         run: |
           if [[ "${{ matrix.profile }}" == core ]]; then
-            cmake --build "build-${{ matrix.profile }}" --target cnetmod_core --parallel 2
+            cmake --build "build-${{ matrix.profile }}" --target cnetmod_core --parallel $(nproc)
           else
-            cmake --build "build-${{ matrix.profile }}" --parallel 2
+            cmake --build "build-${{ matrix.profile }}" --parallel $(nproc)
           fi
 
       - name: Test
@@ -113,5 +127,5 @@ jobs:
           # release gates in the full platform workflows.
           .venv-tests/bin/python testing/run_required_ctest.py \
             --test-dir "build-${{ matrix.profile }}" \
-            --output-on-failure --timeout 180 -j2 \
+            --output-on-failure --timeout 180 -j$(nproc) \
             -E '^(test_http_disabled_overhead|test_application_mysql_live|test_application_mysql_sharding_live|test_orm_tenant_live|test_application_redis_live|test_application_redis_cluster_live|test_mongodb_integration|test_clickhouse_live|test_application_clickhouse|python_amqp091_interoperability|python_amqp10_interoperability|python_kafka_interoperability|python_postgresql_interoperability|python_mongodb_interoperability|python_mongodb_production_example_e2e)$'
