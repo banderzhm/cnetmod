@@ -991,7 +991,7 @@ auto validate_peer_uni_stream(quic_connection& connection,
 
 struct webtransport_session_state
 {
-    webtransport_session_state(quic_connection& connection, stream_id id) noexcept
+    inline webtransport_session_state(quic_connection& connection, stream_id id) noexcept
         : connection(&connection), session_id(id), streams(64), datagrams(256), closes(1) {}
 
     quic_connection* connection{};
