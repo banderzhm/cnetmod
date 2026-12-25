@@ -14,6 +14,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  SCCACHE_GHA_ENABLED: "true"
+  SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
+
 jobs:
   build-msvc:
     runs-on: windows-latest
@@ -29,16 +33,34 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install CMake 4.2.3
-        run: |
-          choco install cmake --version=4.2.3 -y --force
-          cmake --version
-
-      - name: Setup MSBuild (VS 2026 / VS18)
-        uses: microsoft/setup-msbuild@v3
+      - name: Setup MSVC x64 Developer Environment (VS 2026 / VS18)
+        uses: ilammy/msvc-dev-cmd@v1
         with:
-          vs-version: "18.0"
-          msbuild-architecture: x86
+          arch: x64
+
+      - name: Restore cached CMake 4.2.3
+        id: cmake_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cmake-4.2.3
+          key: cmake-4.2.3-windows-x86_64
+
+      - name: Install CMake 4.2.3
+        shell: pwsh
+        run: |
+          $cmakeRoot = Join-Path $env:RUNNER_TEMP "cmake-4.2.3"
+          $cmakeBin = Join-Path $cmakeRoot "cmake-4.2.3-windows-x86_64/bin"
+          if (-not (Test-Path (Join-Path $cmakeBin "cmake.exe"))) {
+            $zip = Join-Path $env:RUNNER_TEMP "cmake-4.2.3-windows-x86_64.zip"
+            Invoke-WebRequest -Uri "https://github.com/Kitware/CMake/releases/download/v4.2.3/cmake-4.2.3-windows-x86_64.zip" -OutFile $zip
+            Expand-Archive -LiteralPath $zip -DestinationPath $cmakeRoot -Force
+          }
+          $cmakeBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $cmakeBin "cmake.exe") --version
+          ninja --version
+
+      - name: Enable sccache for C/third-party targets (BoringSSL, zlib, nghttp2)
+        uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Set up Python interoperability runtime
         uses: actions/setup-python@v6
@@ -74,13 +96,15 @@ jobs:
           python -m unittest discover -s testing/messaging -p test_runner_gate.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Configure CMake
+      - name: Configure CMake (Ninja Multi-Config + sccache)
         shell: pwsh
         run: |
           cmake -B "${{ github.workspace }}/build" `
-            -G "Visual Studio 18 2026" `
-            -A x64 `
-            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} `
+            -G "Ninja Multi-Config" `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CONFIGURATION_TYPES=${{ matrix.build_type }} `
             -DCNETMOD_DEPENDENCY_MODE=system `
             -DCNETMOD_USE_SYSTEM_DEPS=OFF `
             -DCNETMOD_ENABLE_ALL_PROTOCOLS=ON `
@@ -93,8 +117,13 @@ jobs:
             -DCNETMOD_ENABLE_BORINGSSL_QUIC=ON `
             -S "${{ github.workspace }}"
 
-      - name: Build
-        run: cmake --build ${{ github.workspace }}/build --target ${{ github.event_name == 'workflow_dispatch' && 'cnetmod_build_all' || 'cnetmod_core' }} --config ${{ matrix.build_type }} -- /m:1
+      - name: Build (parallel Ninja -j4)
+        shell: pwsh
+        run: |
+          cmake --build "${{ github.workspace }}/build" `
+            --target ${{ github.event_name == 'workflow_dispatch' && 'cnetmod_build_all' || 'cnetmod_core' }} `
+            --config ${{ matrix.build_type }} `
+            --parallel 4
 
       - name: Install complete interoperability runtime
         if: github.event_name == 'workflow_dispatch'
@@ -122,21 +151,29 @@ jobs:
         shell: pwsh
         run: |
           cmake -B "${{ github.workspace }}/build-core-only" `
-            -G "Visual Studio 18 2026" -A x64 `
+            -G "Ninja Multi-Config" `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CONFIGURATION_TYPES=Release `
             -DCNETMOD_DEPENDENCY_MODE=system `
             -DCNETMOD_USE_SYSTEM_DEPS=OFF `
             -DCNETMOD_ENABLE_ALL_PROTOCOLS=OFF -DCNETMOD_ENABLE_ORM=OFF `
             -DCNETMOD_BUILD_TESTS=OFF -DCNETMOD_BUILD_EXAMPLES=OFF `
             -S "${{ github.workspace }}"
           cmake --build "${{ github.workspace }}/build-core-only" `
-            --target cnetmod_core --config Release -- /m:1
+            --target cnetmod_core --config Release --parallel 4
 
       - name: Verify ORM instrumentation without HTTP or OTEL transport
         if: github.event_name == 'workflow_dispatch' && matrix.build_type == 'Release'
         shell: pwsh
         run: |
           cmake -B "${{ github.workspace }}/build-mysql-no-http" `
-            -G "Visual Studio 18 2026" -A x64 `
+            -G "Ninja Multi-Config" `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CONFIGURATION_TYPES=Release `
             -DCNETMOD_DEPENDENCY_MODE=system `
             -DCNETMOD_ENABLE_ALL_PROTOCOLS=OFF `
             -DCNETMOD_ENABLE_MYSQL=ON -DCNETMOD_ENABLE_ORM=ON `
@@ -146,7 +183,7 @@ jobs:
             -S "${{ github.workspace }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build "${{ github.workspace }}/build-mysql-no-http" `
-            --target test_orm_json_result_map test_instrumentation test_mysql_pool --config Release -- /m:1
+            --target test_orm_json_result_map test_instrumentation test_mysql_pool --config Release --parallel 4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir "${{ github.workspace }}/build-mysql-no-http" `
             -C Release -R '^(test_orm_json_result_map|test_instrumentation|test_mysql_pool)$' --output-on-failure --no-tests=error
@@ -156,7 +193,7 @@ jobs:
           cmake -B "${{ github.workspace }}/build-mysql-no-http" -DCNETMOD_ENABLE_ORM=OFF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build "${{ github.workspace }}/build-mysql-no-http" `
-            --target test_mysql_pool --config Release -- /m:1
+            --target test_mysql_pool --config Release --parallel 4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir "${{ github.workspace }}/build-mysql-no-http" `
             -C Release -R '^test_mysql_pool$' --output-on-failure --no-tests=error
@@ -199,12 +236,17 @@ jobs:
         run: |
           Write-Host "=== Running cnetmod_app ==="
           & "${{ github.workspace }}/build/${{ matrix.build_type }}/cnetmod_app.exe"
-          
+
           Write-Host "=== Running channel_demo ==="
           & "${{ github.workspace }}/build/examples/concurrency/${{ matrix.build_type }}/example_channel_demo.exe"
-          
+
           Write-Host "=== Running stdexec_bridge ==="
           & "${{ github.workspace }}/build/examples/concurrency/${{ matrix.build_type }}/example_stdexec_bridge.exe"
+
+      - name: Show sccache statistics
+        if: always()
+        shell: pwsh
+        run: sccache --show-stats
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -225,7 +267,7 @@ jobs:
           Write-Host "Build Summary for Windows MSVC VS2026"
           Write-Host "========================================="
           Write-Host "Build Type: ${{ matrix.build_type }}"
-          Write-Host "Generator: Visual Studio 18 2026"
+          Write-Host "Generator: Ninja Multi-Config + sccache"
           Write-Host "CMake Version: 4.2.3"
           Write-Host "Runner: windows-latest"
-          Write-Host "=========================================" 
+          Write-Host "========================================="
