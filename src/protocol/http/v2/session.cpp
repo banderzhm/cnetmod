@@ -158,6 +158,11 @@ void session::set_gather_writer(transport_gather_writer writer)
     gather_writer_ = std::move(writer);
 }
 
+void session::set_direct_writer(direct_transport_writer writer)
+{
+    direct_writer_ = std::move(writer);
+}
+
 void session::set_sync_handler_into(sync_server_handler_into handler)
 {
     sync_handler_into_ = std::move(handler);
@@ -714,6 +719,31 @@ auto session::flush_outbound()
     co_return co_await write_outbound_locked();
 }
 
+auto session::try_flush_direct()
+    -> std::expected<bool, std::error_code>
+{
+    if (outbound_.empty())
+        return true;
+    if (!direct_writer_ || !outbound_borrowed_.empty() ||
+        (writer_active_ && !writer_waiter_))
+        return false;
+    auto sent = direct_writer_({outbound_.data(), outbound_.size()});
+    if (!sent)
+        return std::unexpected(sent.error());
+    if (*sent == outbound_.size())
+    {
+        outbound_.clear();
+        return true;
+    }
+    if (*sent > 0U)
+    {
+        const auto rem = outbound_.size() - *sent;
+        std::memmove(outbound_.data(), outbound_.data() + *sent, rem);
+        outbound_.resize_uninitialized(rem);
+    }
+    return false;
+}
+
 auto session::flush_batched_outbound()
     -> cnetmod::task<std::expected<void, std::error_code>>
 {
@@ -823,6 +853,10 @@ auto session::write_outbound_locked()
         result = co_await gather_writer_(write_parts_);
     }
     write_buffer_.clear();
+    // Release oversized write slabs so high-concurrency sessions (e.g. 1024c
+    // static-h2) do not permanently hoard hundreds of megabytes of peak buffers.
+    if (write_buffer_.capacity() > 131072U)
+        write_buffer_ = raw_byte_buffer{};
     // Release the shared bodies only after the transport is done with them.
     write_borrowed_.clear();
     if (outbound_.empty())
@@ -1222,9 +1256,13 @@ auto session::dispatch_ready() -> cnetmod::task<void>
                         response_batch_max_age;
                 if (size_limit_reached || time_limit_reached)
                 {
-                    if (!(co_await flush_batched_outbound()))
+                    const auto direct = try_flush_direct();
+                    if (!direct)
                         co_return;
-                    batch_started = std::chrono::steady_clock::now();
+                    if (!*direct && !(co_await flush_batched_outbound()))
+                        co_return;
+                    if (check_batch_age)
+                        batch_started = std::chrono::steady_clock::now();
                     batched_responses = 0;
                 }
                 continue;
@@ -1747,7 +1785,13 @@ auto session::run(std::span<const std::byte> initial) -> cnetmod::task<void>
             if (receive(initial))
             {
                 co_await dispatch_ready();
-                running = (co_await flush_batched_outbound()).has_value();
+                const auto direct = try_flush_direct();
+                if (!direct)
+                    running = false;
+                else if (*direct)
+                    running = true;
+                else
+                    running = (co_await flush_batched_outbound()).has_value();
             }
             else
             {
@@ -1772,7 +1816,13 @@ auto session::run(std::span<const std::byte> initial) -> cnetmod::task<void>
                 break;
             }
             co_await dispatch_ready();
-            running = (co_await flush_batched_outbound()).has_value();
+            const auto direct = try_flush_direct();
+            if (!direct)
+                running = false;
+            else if (*direct)
+                running = true;
+            else
+                running = (co_await flush_batched_outbound()).has_value();
         }
     }
     catch (...)

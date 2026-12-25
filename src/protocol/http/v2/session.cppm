@@ -157,6 +157,9 @@ using transport_writer =
 using transport_gather_writer =
     std::function<cnetmod::task<std::expected<void, std::error_code>>(
         std::span<const cnetmod::const_buffer>)>;
+using direct_transport_writer =
+    std::function<std::expected<std::size_t, std::error_code>(
+        cnetmod::const_buffer)>;
 
 /// RFC 9113 connection state machine.  It is transport-neutral at the frame
 /// layer and owns all stream and HPACK state on the connection's io_context.
@@ -181,6 +184,9 @@ public:
     /// Install a vectored writer used whenever borrowed body segments are
     /// queued. Call before run(); the regular writer remains the fallback.
     void set_gather_writer(transport_gather_writer writer);
+    /// Install a non-blocking direct writer for small contiguous flushes when
+    /// no background write is in flight. Returns 0 on EAGAIN/would-block.
+    void set_direct_writer(direct_transport_writer writer);
     /// Install a zero-move synchronous handler that writes into the session's
     /// reusable `server_response`.
     void set_sync_handler_into(sync_server_handler_into handler);
@@ -228,6 +234,8 @@ private:
         -> std::expected<void, std::error_code>;
     [[nodiscard]] auto flush_outbound()
         -> cnetmod::task<std::expected<void, std::error_code>>;
+    [[nodiscard]] auto try_flush_direct()
+        -> std::expected<bool, std::error_code>;
     [[nodiscard]] auto flush_batched_outbound()
         -> cnetmod::task<std::expected<void, std::error_code>>;
     [[nodiscard]] auto write_outbound_locked()
@@ -258,6 +266,7 @@ private:
     cnetmod::socket* socket_{};
     transport_reader reader_;
     transport_writer writer_;
+    direct_transport_writer direct_writer_;
     settings local_{};
     settings peer_{};
     header_compression decoder_{};

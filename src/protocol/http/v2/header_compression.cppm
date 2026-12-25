@@ -76,7 +76,7 @@ private:
         std::vector<header_field> fields;
         bool validated{};
     };
-    static constexpr std::size_t decoded_cache_slots = 64U;
+    static constexpr std::size_t decoded_cache_slots = 16U;
     std::deque<entry> dynamic_table_;
     std::vector<std::byte> huffman_scratch_;
     std::array<cached_block_entry, decoded_cache_slots> decoded_cache_{};

@@ -1929,6 +1929,35 @@ auto server::handle_h2(socket& client, io_context& io,
         std::move(reader), std::move(writer),
         make_h2_sync_handler(io, client), buffer_complete, std::move(filter));
     session.set_sync_handler_into(make_h2_sync_handler_into(io, client));
+#if defined(CNETMOD_PLATFORM_LINUX) && defined(CNETMOD_HAS_IO_URING) && \
+    defined(CNETMOD_HAS_IO_URING_BUFFER_RING)
+    session.set_direct_writer(
+        [&client, &write_cancellation](const_buffer buffer)
+            -> std::expected<std::size_t, std::error_code>
+        {
+            if (write_cancellation.is_cancelled())
+                return std::unexpected(
+                    std::make_error_code(std::errc::operation_canceled));
+            // Keep large >= 32KB writes on the async SEND_ZC path.
+            if (buffer.size >= 32768U)
+                return std::size_t{0};
+            for (;;)
+            {
+                const auto rc = ::send(
+                    static_cast<int>(client.native_handle()),
+                    buffer.data, buffer.size, MSG_DONTWAIT | MSG_NOSIGNAL);
+                if (rc >= 0)
+                    return static_cast<std::size_t>(rc);
+                const int err = errno;
+                if (err == EINTR)
+                    continue;
+                if (err == EAGAIN || err == EWOULDBLOCK)
+                    return std::size_t{0};
+                return std::unexpected(
+                    std::error_code(err, std::generic_category()));
+            }
+        });
+#endif
     session.set_gather_writer(
         [&io, &client](std::span<const const_buffer> parts)
             -> task<std::expected<void, std::error_code>>
@@ -2569,7 +2598,7 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
     defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
     defined(IORING_RECV_MULTISHOT) &&            \
     defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
-            if (keep_alive && recv_stream)
+            if (keep_alive && recv_stream && sync_route != nullptr)
             {
                 thread_local std::uint32_t worker_req_tick = 0;
                 thread_local std::size_t worker_probe_cursor = 0;
