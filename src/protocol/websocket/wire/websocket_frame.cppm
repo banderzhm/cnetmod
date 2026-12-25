@@ -14,38 +14,62 @@ namespace detail {
     auto apply_mask_impl(std::span<std::byte> data, std::uint32_t key) noexcept
         -> bool
     {
+        auto* p = data.data();
+        std::size_t n = data.size();
         const auto wide_key = static_cast<std::uint64_t>(key) |
-            (static_cast<std::uint64_t>(key) << 32);
+            (static_cast<std::uint64_t>(key) << 32U);
         std::uint64_t high_bits{};
-        while (data.size() >= 8)
+        while (n >= 32U)
+        {
+            std::uint64_t v0, v1, v2, v3;
+            std::memcpy(&v0, p, 8U);
+            std::memcpy(&v1, p + 8U, 8U);
+            std::memcpy(&v2, p + 16U, 8U);
+            std::memcpy(&v3, p + 24U, 8U);
+            v0 ^= wide_key;
+            v1 ^= wide_key;
+            v2 ^= wide_key;
+            v3 ^= wide_key;
+            if constexpr (CheckAscii)
+                high_bits |= (v0 | v1 | v2 | v3);
+            std::memcpy(p, &v0, 8U);
+            std::memcpy(p + 8U, &v1, 8U);
+            std::memcpy(p + 16U, &v2, 8U);
+            std::memcpy(p + 24U, &v3, 8U);
+            p += 32U;
+            n -= 32U;
+        }
+        while (n >= 8U)
         {
             std::uint64_t value;
-            std::memcpy(&value, data.data(), sizeof(value));
+            std::memcpy(&value, p, 8U);
             value ^= wide_key;
             if constexpr (CheckAscii)
                 high_bits |= value;
-            std::memcpy(data.data(), &value, sizeof(value));
-            data = data.subspan(8);
+            std::memcpy(p, &value, 8U);
+            p += 8U;
+            n -= 8U;
         }
-        if (data.size() >= 4)
+        if (n >= 4U)
         {
             std::uint32_t value;
-            std::memcpy(&value, data.data(), sizeof(value));
+            std::memcpy(&value, p, 4U);
             value ^= key;
             if constexpr (CheckAscii)
                 high_bits |= value;
-            std::memcpy(data.data(), &value, sizeof(value));
-            data = data.subspan(4);
+            std::memcpy(p, &value, 4U);
+            p += 4U;
+            n -= 4U;
         }
-        const auto mask = reinterpret_cast<const std::byte*>(&key);
-        for (std::size_t i = 0; i < data.size(); ++i)
+        const auto* mask = reinterpret_cast<const std::byte*>(&key);
+        for (std::size_t i = 0; i < n; ++i)
         {
-            data[i] ^= mask[i & 3];
+            p[i] ^= mask[i & 3U];
             if constexpr (CheckAscii)
-                high_bits |= std::to_integer<std::uint8_t>(data[i]);
+                high_bits |= std::to_integer<std::uint8_t>(p[i]);
         }
         if constexpr (CheckAscii)
-            return (high_bits & 0x8080808080808080ULL) == 0;
+            return (high_bits & 0x8080808080808080ULL) == 0ULL;
         return false;
     }
 } // namespace detail

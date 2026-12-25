@@ -339,6 +339,8 @@ auto connection::async_process_messages(message_handler_fn handler,
         auto parse_available = [&](std::span<std::byte> input) -> parse_result
         {
             parse_result result;
+            const std::uint8_t expected_mask_bit = is_server_ ? 0x80U : 0x00U;
+            const std::size_t fast_header_size = is_server_ ? 6U : 2U;
             while (result.consumed < input.size() && result.processed < 512 &&
                 writer.queued_size() < 65536)
             {
@@ -351,23 +353,22 @@ auto connection::async_process_messages(message_handler_fn handler,
                 {
                     const auto b0 = static_cast<std::uint8_t>(remaining[0]);
                     const auto b1 = static_cast<std::uint8_t>(remaining[1]);
-                    const bool masked = (b1 & 0x80U) != 0U;
                     const auto len = static_cast<std::size_t>(b1 & 0x7FU);
-                    if ((b0 == 0x81U || b0 == 0x82U) && masked == is_server_ &&
+                    if (static_cast<unsigned>(b0 - 0x81U) <= 1U &&
+                        (b1 & 0x80U) == expected_mask_bit &&
                         len <= 125U && len <= max_message_size)
                     {
-                        const std::size_t header_size = masked ? 6U : 2U;
-                        const std::size_t frame_size = header_size + len;
+                        const std::size_t frame_size = fast_header_size + len;
                         if (remaining.size() < frame_size)
                         {
                             result.need_more = true;
                             result.missing = frame_size - remaining.size();
                             break;
                         }
-                        auto payload = remaining.subspan(header_size, len);
-                        const auto op = b0 == 0x81U ? opcode::text : opcode::binary;
+                        auto payload = remaining.subspan(fast_header_size, len);
+                        const auto op = static_cast<opcode>(b0 & 0x0FU);
                         bool validated_ascii = false;
-                        if (masked)
+                        if (is_server_)
                         {
                             std::uint32_t key{};
                             std::memcpy(&key, remaining.data() + 2U, 4U);
@@ -412,10 +413,9 @@ auto connection::async_process_messages(message_handler_fn handler,
                 const auto [header, header_size] = *parsed;
                 const auto op = header.op;
                 const bool control = is_control(op);
+                constexpr std::uint16_t valid_op_mask = 0x0707U; // 0,1,2,8,9,10
                 if (header.rsv1 || header.rsv2 || header.rsv3 ||
-                    (op != opcode::continuation && op != opcode::text &&
-                        op != opcode::binary && op != opcode::close &&
-                        op != opcode::ping && op != opcode::pong) ||
+                    ((valid_op_mask >> static_cast<unsigned>(op)) & 1U) == 0U ||
                     header.masked != is_server_ ||
                     (!control && ((op == opcode::continuation) != (fragmented_op != opcode::continuation))))
                 {

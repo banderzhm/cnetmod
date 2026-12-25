@@ -33,9 +33,11 @@ auto parse_frame_header(std::span<const std::byte> data)
     {
         if (data.size() < 4)
             return std::unexpected(make_error_code(ws_errc::need_more_data));
-        hdr.payload_length =
-            (static_cast<std::uint16_t>(static_cast<std::uint8_t>(data[2])) << 8) |
-            static_cast<std::uint16_t>(static_cast<std::uint8_t>(data[3]));
+        std::uint16_t raw16{};
+        std::memcpy(&raw16, data.data() + 2U, 2U);
+        if constexpr (std::endian::native == std::endian::little)
+            raw16 = std::byteswap(raw16);
+        hdr.payload_length = raw16;
         if (hdr.payload_length < 126)
             return std::unexpected(make_error_code(ws_errc::invalid_frame));
         header_size = 4;
@@ -44,13 +46,13 @@ auto parse_frame_header(std::span<const std::byte> data)
     {
         if (data.size() < 10)
             return std::unexpected(make_error_code(ws_errc::need_more_data));
-        if ((static_cast<std::uint8_t>(data[2]) & 0x80) != 0)
+        std::uint64_t raw64{};
+        std::memcpy(&raw64, data.data() + 2U, 8U);
+        if constexpr (std::endian::native == std::endian::little)
+            raw64 = std::byteswap(raw64);
+        if ((raw64 >> 63U) != 0U || raw64 <= 0xffffU)
             return std::unexpected(make_error_code(ws_errc::invalid_frame));
-        for (auto i = 0; i < 8; ++i)
-            hdr.payload_length =
-                (hdr.payload_length << 8) | static_cast<std::uint8_t>(data[2 + i]);
-        if (hdr.payload_length <= 0xffff)
-            return std::unexpected(make_error_code(ws_errc::invalid_frame));
+        hdr.payload_length = raw64;
         header_size = 10;
     }
     if (hdr.masked)
