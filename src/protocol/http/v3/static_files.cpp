@@ -62,6 +62,7 @@ namespace {
         std::shared_ptr<const v3_catalog_snapshot> current;
         std::uint64_t local_gen{0};
         std::int64_t next_check_ns{0};
+        std::uint32_t req_tick{0};
     };
 
     inline std::atomic<std::uint64_t> g_next_static_state_id{1U};
@@ -333,49 +334,53 @@ auto serve_dir(static_file_options options) -> static_file_handler
             pin.local_gen = gen;
         }
 
-        // Single-flight periodic revalidation using coarse monotonic clock (~4ns vDSO).
-        const auto interval_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            shared->options.revalidate_interval).count();
-        const auto now_ns = steady_now_ns();
-        if (now_ns >= pin.next_check_ns)
+        // Single-flight periodic revalidation using coarse monotonic clock (~4ns vDSO),
+        // amortized every 64 requests via bitmask.
+        if ((++pin.req_tick & 63U) == 0U)
         {
-            pin.next_check_ns = now_ns + interval_ns;
-            auto expected = shared->next_revalidate_ns.load(std::memory_order_relaxed);
-            if (now_ns >= expected &&
-                shared->next_revalidate_ns.compare_exchange_strong(
-                    expected, now_ns + interval_ns, std::memory_order_relaxed))
+            const auto interval_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                shared->options.revalidate_interval).count();
+            const auto now_ns = steady_now_ns();
+            if (now_ns >= pin.next_check_ns)
             {
-                std::lock_guard lock{shared->mutex};
-                bool any_stale = false;
-                for (const auto& [k, entry] : shared->published->entries)
+                pin.next_check_ns = now_ns + interval_ns;
+                auto expected = shared->next_revalidate_ns.load(std::memory_order_relaxed);
+                if (now_ns >= expected &&
+                    shared->next_revalidate_ns.compare_exchange_strong(
+                        expected, now_ns + interval_ns, std::memory_order_relaxed))
                 {
-                    std::error_code ec;
-                    const auto sz = std::filesystem::file_size(entry->selected_path, ec);
-                    const auto mt = ec ? std::filesystem::file_time_type{}
-                                       : std::filesystem::last_write_time(entry->selected_path, ec);
-                    if (ec || sz != entry->size || mt != entry->modified_at)
-                    {
-                        any_stale = true;
-                        break;
-                    }
-                }
-                if (any_stale)
-                {
-                    auto next = std::make_shared<v3_catalog_snapshot>();
-                    next->generation = shared->published->generation + 1U;
+                    std::lock_guard lock{shared->mutex};
+                    bool any_stale = false;
                     for (const auto& [k, entry] : shared->published->entries)
                     {
                         std::error_code ec;
                         const auto sz = std::filesystem::file_size(entry->selected_path, ec);
                         const auto mt = ec ? std::filesystem::file_time_type{}
                                            : std::filesystem::last_write_time(entry->selected_path, ec);
-                        if (!ec && sz == entry->size && mt == entry->modified_at)
-                            next->entries.emplace(k, entry);
+                        if (ec || sz != entry->size || mt != entry->modified_at)
+                        {
+                            any_stale = true;
+                            break;
+                        }
                     }
-                    shared->published = std::move(next);
-                    shared->generation.store(shared->published->generation, std::memory_order_release);
-                    pin.current = shared->published;
-                    pin.local_gen = shared->published->generation;
+                    if (any_stale)
+                    {
+                        auto next = std::make_shared<v3_catalog_snapshot>();
+                        next->generation = shared->published->generation + 1U;
+                        for (const auto& [k, entry] : shared->published->entries)
+                        {
+                            std::error_code ec;
+                            const auto sz = std::filesystem::file_size(entry->selected_path, ec);
+                            const auto mt = ec ? std::filesystem::file_time_type{}
+                                               : std::filesystem::last_write_time(entry->selected_path, ec);
+                            if (!ec && sz == entry->size && mt == entry->modified_at)
+                                next->entries.emplace(k, entry);
+                        }
+                        shared->published = std::move(next);
+                        shared->generation.store(shared->published->generation, std::memory_order_release);
+                        pin.current = shared->published;
+                        pin.local_gen = shared->published->generation;
+                    }
                 }
             }
         }

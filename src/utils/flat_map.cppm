@@ -310,7 +310,7 @@ public:
         -> std::pair<iterator, bool>
     {
         auto position = lower_bound(key);
-        if (position != end() && equivalent(position->first, key))
+        if (position != end() && !compare_(key, position->first))
             return {position, false};
         position = values_.emplace(position,
             std::piecewise_construct,
@@ -324,7 +324,7 @@ public:
         -> std::pair<iterator, bool>
     {
         auto position = lower_bound(key);
-        if (position != end() && equivalent(position->first, key))
+        if (position != end() && !compare_(key, position->first))
         {
             position->second = std::forward<ValueArgument>(value);
             return {position, false};
@@ -381,6 +381,17 @@ private:
     template <class Lookup>
     [[nodiscard]] auto lower_bound_impl(const Lookup& key) -> iterator
     {
+        const auto n = values_.size();
+        if (n == 0U)
+            return values_.end();
+        if (n <= 8U)
+        {
+            auto it = values_.begin();
+            const auto last = values_.end();
+            while (it != last && compare_(it->first, key))
+                ++it;
+            return it;
+        }
         return std::lower_bound(values_.begin(), values_.end(), key,
             [this](const value_type& value, const Lookup& lookup)
             {
@@ -391,6 +402,17 @@ private:
     template <class Lookup>
     [[nodiscard]] auto lower_bound_impl(const Lookup& key) const -> const_iterator
     {
+        const auto n = values_.size();
+        if (n == 0U)
+            return values_.end();
+        if (n <= 8U)
+        {
+            auto it = values_.begin();
+            const auto last = values_.end();
+            while (it != last && compare_(it->first, key))
+                ++it;
+            return it;
+        }
         return std::lower_bound(values_.begin(), values_.end(), key,
             [this](const value_type& value, const Lookup& lookup)
             {
@@ -407,26 +429,30 @@ private:
     template <class Lookup>
     [[nodiscard]] auto find_impl(const Lookup& key) -> iterator
     {
+        if (values_.empty())
+            return values_.end();
         const auto position = lower_bound_impl(key);
-        return position != end() && equivalent(position->first, key)
+        return position != values_.end() && !compare_(key, position->first)
             ? position
-            : end();
+            : values_.end();
     }
 
     template <class Lookup>
     [[nodiscard]] auto find_impl(const Lookup& key) const -> const_iterator
     {
+        if (values_.empty())
+            return values_.end();
         const auto position = lower_bound_impl(key);
-        return position != end() && equivalent(position->first, key)
+        return position != values_.end() && !compare_(key, position->first)
             ? position
-            : end();
+            : values_.end();
     }
 
     template <class Value>
     auto insert_value(Value&& value) -> std::pair<iterator, bool>
     {
         auto position = lower_bound(value.first);
-        if (position != end() && equivalent(position->first, value.first))
+        if (position != end() && !compare_(value.first, position->first))
             return {position, false};
         position = values_.insert(position, std::forward<Value>(value));
         return {position, true};

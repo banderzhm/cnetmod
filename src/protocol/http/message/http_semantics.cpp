@@ -70,6 +70,8 @@ auto request_header_snapshot::get(std::string_view requested) const
     const field* first = nullptr;
     for (const auto& item : fields_)
     {
+        if (item.name_size != requested.size())
+            continue;
         const auto field_name = name(item);
         if (less(field_name, requested) || less(requested, field_name))
             continue;

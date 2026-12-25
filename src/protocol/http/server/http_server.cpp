@@ -2279,27 +2279,30 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                         (*sync_route)(rctx);
                     else
                     {
-                        rctx.set_stream_writer(
-                            [cur_io, &client, &pending_responses](
-                                std::string_view bytes, cancel_token& token)
-                                -> task<std::expected<void, std::error_code>>
-                            {
-                                if (!pending_responses.empty())
+                        if (!pending_responses.empty())
+                        {
+                            rctx.set_stream_writer(
+                                [cur_io, &client, &pending_responses](
+                                    std::string_view bytes, cancel_token& token)
+                                    -> task<std::expected<void, std::error_code>>
                                 {
-                                    auto pending = co_await async_write_all(
-                                        *cur_io, client,
-                                        const_buffer{pending_responses.data(),
-                                            pending_responses.size()},
+                                    if (!pending_responses.empty())
+                                    {
+                                        auto pending = co_await async_write_all(
+                                            *cur_io, client,
+                                            const_buffer{pending_responses.data(),
+                                                pending_responses.size()},
+                                            token);
+                                        if (!pending)
+                                            co_return std::unexpected(
+                                                pending.error());
+                                        pending_responses.clear();
+                                    }
+                                    co_return co_await async_write_all(*cur_io, client,
+                                        const_buffer{bytes.data(), bytes.size()},
                                         token);
-                                    if (!pending)
-                                        co_return std::unexpected(
-                                            pending.error());
-                                    pending_responses.clear();
-                                }
-                                co_return co_await async_write_all(*cur_io, client,
-                                    const_buffer{bytes.data(), bytes.size()},
-                                    token);
-                            });
+                                });
+                        }
                         if (middlewares_.empty())
                         {
                             if (mr)

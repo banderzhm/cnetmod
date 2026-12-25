@@ -20,14 +20,15 @@ namespace {
             return true;
         for (std::size_t index{}; index < left.size(); ++index)
         {
-            const auto lower = [](unsigned char value) noexcept
-            {
-                return value >= 'A' && value <= 'Z'
-                    ? static_cast<unsigned char>(value + ('a' - 'A'))
-                    : value;
-            };
-            if (lower(static_cast<unsigned char>(left[index])) !=
-                lower(static_cast<unsigned char>(right[index])))
+            const auto a = static_cast<unsigned char>(left[index]);
+            const auto b = static_cast<unsigned char>(right[index]);
+            if (a == b)
+                continue;
+            const auto la = static_cast<unsigned char>(
+                a | (static_cast<unsigned char>(static_cast<unsigned>(a - 'A') < 26U) << 5U));
+            const auto lb = static_cast<unsigned char>(
+                b | (static_cast<unsigned char>(static_cast<unsigned>(b - 'A') < 26U) << 5U));
+            if (la != lb)
                 return false;
         }
         return true;
