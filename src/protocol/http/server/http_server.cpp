@@ -1722,7 +1722,7 @@ auto server::make_h2_sync_handler_into(io_context& io, socket& client)
             }
         }
         if (h2_sync_adapter_ && h2_sync_filter_ &&
-            method == "POST" && h2_sync_filter_(req_headers))
+            h2_sync_filter_(req_headers))
             return false;
 
         const auto query = uri.find('?');
