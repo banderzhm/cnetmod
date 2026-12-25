@@ -14,7 +14,14 @@ macro(cnetmod_configure_icu)
             # expose them as normal imported CMake targets.
             set(_cnetmod_icu_msbuild "${CMAKE_VS_MSBUILD_COMMAND}")
             if(NOT _cnetmod_icu_msbuild)
-                set(_cnetmod_icu_msbuild "${CMAKE_COMMAND}")
+                find_program(_cnetmod_icu_msbuild_exe NAMES MSBuild msbuild)
+                if(_cnetmod_icu_msbuild_exe)
+                    set(_cnetmod_icu_msbuild "${_cnetmod_icu_msbuild_exe}")
+                else()
+                    message(FATAL_ERROR
+                        "Bundled ICU requires MSBuild.exe on Windows. "
+                        "Run from a Visual Studio Developer Prompt or pass -DCNETMOD_USE_ICU_SUBMODULE=OFF.")
+                endif()
             endif()
             find_package(Python3 REQUIRED COMPONENTS Interpreter)
             # ICU's Visual Studio data project invokes `py -3` directly.
@@ -53,6 +60,7 @@ macro(cnetmod_configure_icu)
                 COMMAND "${CMAKE_COMMAND}" -E env
                     "PATH=${_cnetmod_icu_python_dir}\;${_cnetmod_icu_source}/../bin64\;$ENV{PATH}"
                     "${_cnetmod_icu_msbuild}" "${_cnetmod_icu_source}/allinone/allinone.sln"
+                    /m /nologo
                     /target:common,i18n,genrb,gencnval,gencfu,genbrk,genccode,gencmn,gendict,gennorm2,gensprep,gentest,icupkg,makeconv,pkgdata
                     /property:Configuration=${_cnetmod_icu_configuration} /property:Platform=x64
                 ${_cnetmod_icu_stage_tools}

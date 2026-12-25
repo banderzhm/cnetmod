@@ -104,6 +104,7 @@ jobs:
             -DCMAKE_C_COMPILER=cl `
             -DCMAKE_CXX_COMPILER=cl `
             -DCMAKE_C_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded `
             -DCMAKE_CONFIGURATION_TYPES=${{ matrix.build_type }} `
             -DCNETMOD_DEPENDENCY_MODE=system `
             -DCNETMOD_USE_SYSTEM_DEPS=OFF `
