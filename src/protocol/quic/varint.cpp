@@ -17,31 +17,40 @@ auto decode_varint(std::span<const std::byte> data)
             std::make_error_code(std::errc::bad_message));
 
     const auto first = std::to_integer<std::uint8_t>(data[0]);
-    const auto prefix = (first >> 6) & 0x03;
+    const auto prefix = first >> 6U;
+    if (prefix == 0U)
+        return std::pair{static_cast<std::uint64_t>(first), std::size_t{1}};
 
-    // length: 1, 2, 4, or 8 bytes based on top 2 bits
     const std::size_t length = std::size_t{1} << prefix;
-
     if (data.size() < length)
         return std::unexpected(
             std::make_error_code(std::errc::bad_message));
 
-    std::uint64_t value = static_cast<std::uint64_t>(first & 0x3f);
-    for (std::size_t i = 1; i < length; ++i)
+    std::uint64_t value{};
+    if (length == 2U)
     {
-        value = (value << 8) | std::to_integer<std::uint64_t>(data[i]);
+        std::uint16_t raw{};
+        std::memcpy(&raw, data.data(), 2U);
+        if constexpr (std::endian::native == std::endian::little)
+            raw = std::byteswap(raw);
+        value = static_cast<std::uint64_t>(raw & 0x3fffU);
     }
-
-    // Reject non-canonical encodings: value must actually need `length` bytes
-    if (length > 1 && value < (std::uint64_t{1} << (8 * (length / 2) - 2)))
+    else if (length == 4U)
     {
-        // Non-canonical but still valid in QUIC spec (RFC 9000 allows it)
-        // We accept it per spec.
+        std::uint32_t raw{};
+        std::memcpy(&raw, data.data(), 4U);
+        if constexpr (std::endian::native == std::endian::little)
+            raw = std::byteswap(raw);
+        value = static_cast<std::uint64_t>(raw & 0x3fff'ffffU);
     }
-
-    if (value > max_varint_value)
-        return std::unexpected(
-            std::make_error_code(std::errc::value_too_large));
+    else
+    {
+        std::uint64_t raw{};
+        std::memcpy(&raw, data.data(), 8U);
+        if constexpr (std::endian::native == std::endian::little)
+            raw = std::byteswap(raw);
+        value = raw & 0x3fff'ffff'ffff'ffffULL;
+    }
 
     return std::pair{value, length};
 }

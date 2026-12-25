@@ -167,7 +167,7 @@ request_parser::request_parser(std::size_t initial_capacity)
     buf_.reserve(std::min(initial_capacity, max_header_size));
     header_fields_.reserve(16);
     header_index_.reserve(32);
-    common_headers_.fill(missing_header);
+    common_headers_mask_ = 0U;
 }
 
 auto request_parser::ready() const noexcept -> bool
@@ -232,7 +232,7 @@ auto request_parser::take_header_snapshot() -> request_header_snapshot
             item.value_offset, item.value_size});
     header_fields_.clear();
     header_index_.clear();
-    common_headers_.fill(missing_header);
+    common_headers_mask_ = 0U;
     headers_preserved_ = false;
     return request_header_snapshot{
         std::exchange(header_storage_, std::string{}), std::move(fields)};
@@ -291,7 +291,7 @@ void request_parser::reset_message_state() noexcept
     version_ = http_version::http_1_1;
     header_fields_.clear();
     header_index_.clear();
-    common_headers_.fill(missing_header);
+    common_headers_mask_ = 0U;
     headers_.clear();
     headers_materialized_ = false;
     body_.clear();
@@ -454,11 +454,14 @@ void request_parser::finalize_headers()
         const auto name = header_name(index);
         if (const auto common = detail::common_header_slot(name))
         {
-            auto& slot = common_headers_[*common];
-            if (slot == missing_header)
-                slot = index;
+            const auto bit = std::uint32_t{1U} << *common;
+            if ((common_headers_mask_ & bit) == 0U)
+            {
+                common_headers_mask_ |= bit;
+                common_headers_[*common] = index;
+            }
             else
-                header_fields_[slot].duplicate = true;
+                header_fields_[common_headers_[*common]].duplicate = true;
             continue;
         }
 
@@ -488,7 +491,9 @@ auto request_parser::find_header(std::string_view name) const noexcept
     -> std::size_t
 {
     if (const auto common = detail::common_header_slot(name))
-        return common_headers_[*common];
+        return (common_headers_mask_ & (std::uint32_t{1U} << *common)) != 0U
+            ? common_headers_[*common]
+            : missing_header;
     if (header_index_.empty())
         return missing_header;
     auto bucket = static_cast<std::size_t>(detail::header_hash(name)) &
@@ -508,9 +513,9 @@ auto request_parser::find_header(std::string_view name) const noexcept
 auto request_parser::common_header_value(std::size_t slot,
     std::string_view name) const -> std::string_view
 {
-    const auto index = common_headers_[slot];
-    if (index == missing_header)
+    if ((common_headers_mask_ & (std::uint32_t{1U} << slot)) == 0U)
         return {};
+    const auto index = common_headers_[slot];
     return header_fields_[index].duplicate ? get_header(name)
                                            : header_value(index);
 }
@@ -539,10 +544,9 @@ void request_parser::materialize_headers() const
 
 auto request_parser::prepare_body() -> bool
 {
-    // Bitwise-AND fast path: missing_header is all-1s (npos), so when neither
-    // Transfer-Encoding (slot 3) nor Content-Length (slot 2) is present, skip
-    // both header lookups and std::from_chars in a single check.
-    if ((common_headers_[3U] & common_headers_[2U]) == missing_header)
+    // Single bitwise-AND test: when neither Content-Length (bit 2) nor
+    // Transfer-Encoding (bit 3) is set in common_headers_mask_, return immediately.
+    if ((common_headers_mask_ & ((1U << 2U) | (1U << 3U))) == 0U)
         return false;
     const auto t = common_header_value(3U, "Transfer-Encoding");
     if (t.find("chunked") != std::string_view::npos)

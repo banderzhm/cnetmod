@@ -226,25 +226,16 @@ public:
         while (active != 0)
         {
             const auto slot = static_cast<std::size_t>(std::countr_zero(active));
-            auto& header = common_headers_[slot];
             std::invoke(visitor,
                 std::string{common_header_name(slot)},
-                std::move(header.value));
+                std::move(common_headers_[slot]));
+            common_headers_[slot].clear();
             active &= static_cast<std::uint16_t>(active - 1U);
         }
         for (auto& [name, value] : headers_)
             std::invoke(visitor, std::move(name), std::move(value));
 
         headers_.clear();
-        active = active_common_headers_;
-        while (active != 0)
-        {
-            const auto slot = static_cast<std::size_t>(std::countr_zero(active));
-            auto& header = common_headers_[slot];
-            header.value.clear();
-            header.present = false;
-            active &= static_cast<std::uint16_t>(active - 1U);
-        }
         active_common_headers_ = 0;
         headers_snapshot_.clear();
         headers_snapshot_valid_ = false;
@@ -259,7 +250,7 @@ public:
     {
         if (!has_cached_date_header_ && headers_.empty() && trailers_.empty() &&
             (active_common_headers_ == 0x2U || active_common_headers_ == 0x3U))
-            return common_headers_[1].value;
+            return common_headers_[1];
         return {};
     }
     [[nodiscard]] auto take_trailers() noexcept -> header_map;
@@ -349,6 +340,7 @@ public:
             direct_body_writer_ = fn;
             direct_body_max_bytes_ = max_bytes;
             std::memcpy(direct_body_ctx_.data(), &ctx, sizeof(Ctx));
+            has_extended_state_ = true;
             return;
         }
         (void)generate_body([&](std::string& out) -> std::expected<void, std::error_code>
@@ -384,11 +376,10 @@ private:
 
     static constexpr std::size_t common_header_count = 12;
 
-    struct common_header_value
+    [[nodiscard]] auto common_header_present(std::size_t slot) const noexcept -> bool
     {
-        std::string value;
-        bool present{};
-    };
+        return (active_common_headers_ & static_cast<std::uint16_t>(1U << slot)) != 0U;
+    }
 
     [[nodiscard]] static auto common_header_slot(std::string_view key) noexcept
         -> std::optional<std::size_t>;
@@ -403,13 +394,15 @@ private:
     void refresh_content_length();
     void restore_generation_buffer() noexcept;
     void invalidate_prepared_h1() noexcept;
+    void reset_extended() noexcept;
 
     int status_code_ = 200;
     std::string status_msg_;
     http_version version_ = http_version::http_1_1;
     header_map headers_;
-    std::array<common_header_value, common_header_count> common_headers_{};
+    std::array<std::string, common_header_count> common_headers_{};
     std::uint16_t active_common_headers_{};
+    bool has_extended_state_{false};
     mutable header_map headers_snapshot_;
     mutable bool headers_snapshot_valid_{};
     header_map trailers_;

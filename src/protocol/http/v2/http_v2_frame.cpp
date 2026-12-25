@@ -8,18 +8,20 @@ auto decode_frame_header(std::span<const std::byte> input)
 {
     if (input.size() < frame_header_size)
         return std::unexpected(std::make_error_code(std::errc::message_size));
+    std::uint32_t w0{};
+    std::uint32_t w1{};
+    std::memcpy(&w0, input.data(), 4U);
+    std::memcpy(&w1, input.data() + 5U, 4U);
+    if constexpr (std::endian::native == std::endian::little)
+    {
+        w0 = std::byteswap(w0);
+        w1 = std::byteswap(w1);
+    }
     frame_header header{};
-    header.length = (std::to_integer<std::uint32_t>(input[0]) << 16) |
-        (std::to_integer<std::uint32_t>(input[1]) << 8) |
-        std::to_integer<std::uint32_t>(input[2]);
-    header.type =
-        static_cast<frame_type>(std::to_integer<std::uint8_t>(input[3]));
+    header.length = w0 >> 8U;
+    header.type = static_cast<frame_type>(w0 & 0xffU);
     header.flags = std::to_integer<std::uint8_t>(input[4]);
-    header.stream_id = (std::to_integer<std::uint32_t>(input[5]) << 24) |
-        (std::to_integer<std::uint32_t>(input[6]) << 16) |
-        (std::to_integer<std::uint32_t>(input[7]) << 8) |
-        std::to_integer<std::uint32_t>(input[8]);
-    header.stream_id &= 0x7fff'ffffU;
+    header.stream_id = w1 & 0x7fff'ffffU;
     if (header.length > max_frame_payload)
         return std::unexpected(std::make_error_code(std::errc::message_size));
     return header;

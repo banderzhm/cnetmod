@@ -104,6 +104,7 @@ private:
     std::vector<header_field> header_fields_;
     std::vector<std::size_t> header_index_;
     std::array<std::size_t, common_header_count> common_headers_{};
+    std::uint32_t common_headers_mask_ = 0U;
     mutable header_map headers_;
     mutable bool headers_materialized_ = false;
     state state_ = state::request_line;
