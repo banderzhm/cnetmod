@@ -42,8 +42,27 @@ function(cnetmod_use_mimalloc)
         set(MI_BUILD_OBJECT ON CACHE BOOL "Build mimalloc override object" FORCE)
     endif()
 
+    # Prevent bundled mimalloc from running `git describe` and appending
+    # `${CMAKE_SOURCE_DIR}/.git/index` to global CMAKE_CONFIGURE_DEPENDS,
+    # which otherwise forces a full project reconfigure on every `git add`/`commit`.
+    set(_cnetmod_saved_disable_git_defined FALSE)
+    if(DEFINED CMAKE_DISABLE_FIND_PACKAGE_Git)
+        set(_cnetmod_saved_disable_git_defined TRUE)
+        set(_cnetmod_saved_disable_git "${CMAKE_DISABLE_FIND_PACKAGE_Git}")
+    endif()
+    set(CMAKE_DISABLE_FIND_PACKAGE_Git TRUE)
     add_subdirectory("${_cnetmod_mimalloc_source}"
         "${CMAKE_CURRENT_BINARY_DIR}/3rdparty/mimalloc")
+    if(_cnetmod_saved_disable_git_defined)
+        set(CMAKE_DISABLE_FIND_PACKAGE_Git "${_cnetmod_saved_disable_git}")
+    else()
+        unset(CMAKE_DISABLE_FIND_PACKAGE_Git)
+    endif()
+    get_property(_cnetmod_cfg_deps GLOBAL PROPERTY CMAKE_CONFIGURE_DEPENDS)
+    if(_cnetmod_cfg_deps)
+        list(REMOVE_ITEM _cnetmod_cfg_deps "${CMAKE_SOURCE_DIR}/.git/index")
+        set_property(GLOBAL PROPERTY CMAKE_CONFIGURE_DEPENDS "${_cnetmod_cfg_deps}")
+    endif()
 
     set(CNETMOD_USING_MIMALLOC TRUE CACHE BOOL "Using bundled mimalloc" FORCE)
     set(CNETMOD_MIMALLOC_BUNDLED TRUE CACHE INTERNAL "mimalloc is bundled" FORCE)

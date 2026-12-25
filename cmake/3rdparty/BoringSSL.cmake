@@ -113,11 +113,19 @@ macro(cnetmod_configure_boringssl_submodule)
             # options for all subsequent project targets. On Unix, BoringSSL
             # must inherit the selected libc++ include/runtime flags so that
             # its static archives use the same C++ ABI as cnetmod.
-            # Skip BoringSSL's internal tests, fuzzers, and Google Benchmark
-            # subproject during cnetmod configuration to cut configure time and
-            # avoid emitting hundreds of unused targets.
-            set(_cnetmod_saved_build_testing "${BUILD_TESTING}")
-            set(BUILD_TESTING OFF)
+            # Skip BoringSSL's internal tests, fuzzers, libunwind probes, and
+            # Google Benchmark subproject during cnetmod configuration.
+            # Force the CACHE variable so BoringSSL's `include(CTest)` cannot
+            # observe a stale BUILD_TESTING=ON cache entry.
+            set(_cnetmod_saved_build_testing_defined FALSE)
+            if(DEFINED CACHE{BUILD_TESTING})
+                set(_cnetmod_saved_build_testing_defined TRUE)
+                set(_cnetmod_saved_build_testing "$CACHE{BUILD_TESTING}")
+            elseif(DEFINED BUILD_TESTING)
+                set(_cnetmod_saved_build_testing_defined TRUE)
+                set(_cnetmod_saved_build_testing "${BUILD_TESTING}")
+            endif()
+            set(BUILD_TESTING OFF CACHE BOOL "Disable BoringSSL internal tests" FORCE)
             if(MSVC)
                 get_directory_property(_cnetmod_saved_compile_options COMPILE_OPTIONS)
                 set_property(DIRECTORY PROPERTY COMPILE_OPTIONS "")
@@ -126,10 +134,10 @@ macro(cnetmod_configure_boringssl_submodule)
             else()
                 add_subdirectory("${CNETMOD_BORINGSSL_DIR}" third_party/boringssl/build EXCLUDE_FROM_ALL)
             endif()
-            if(DEFINED _cnetmod_saved_build_testing AND NOT _cnetmod_saved_build_testing STREQUAL "")
-                set(BUILD_TESTING "${_cnetmod_saved_build_testing}")
+            if(_cnetmod_saved_build_testing_defined)
+                set(BUILD_TESTING "${_cnetmod_saved_build_testing}" CACHE BOOL "Build the testing tree." FORCE)
             else()
-                unset(BUILD_TESTING)
+                unset(BUILD_TESTING CACHE)
             endif()
 
             # cnetmod enables broad warnings globally.  BoringSSL deliberately
