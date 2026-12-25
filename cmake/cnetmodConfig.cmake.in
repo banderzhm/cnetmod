@@ -236,8 +236,6 @@ if(UNIX)
         endif()
     endforeach()
     set_property(TARGET cnetmod::runtime APPEND PROPERTY
-        INTERFACE_COMPILE_OPTIONS "-stdlib=libc++")
-    set_property(TARGET cnetmod::runtime APPEND PROPERTY
         INTERFACE_LINK_OPTIONS "-stdlib=libc++")
     if(APPLE)
         find_library(_cnetmod_libcxx_runtime NAMES c++
