@@ -86,10 +86,10 @@ struct server_response
     std::size_t direct_body_max_bytes = 0;
     alignas(8) std::array<std::byte, 24U> direct_body_ctx{};
     bool automatic_content_length = true;
+    bool has_extended_state = false;
 
-    void reset_fast() noexcept
+    void reset_extended() noexcept
     {
-        status = 200;
         inline_header_count = 0;
         if (!headers.empty())
             headers.clear();
@@ -99,8 +99,6 @@ struct server_response
             body.clear();
         if (!body_text.empty())
             body_text.clear();
-        borrowed_body_text = {};
-        borrowed_content_type = {};
         if (body_lease)
             body_lease.reset();
         if (shared_body)
@@ -112,9 +110,19 @@ struct server_response
         if (preencoded_headers)
             preencoded_headers.reset();
         borrowed_preencoded_headers = nullptr;
+        has_extended_state = false;
+    }
+
+    void reset_fast() noexcept
+    {
+        status = 200;
+        borrowed_body_text = {};
+        borrowed_content_type = {};
         direct_body_writer = nullptr;
         direct_body_max_bytes = 0;
         automatic_content_length = true;
+        if (has_extended_state)
+            reset_extended();
     }
 };
 
@@ -265,6 +273,7 @@ private:
 
     std::unordered_map<std::uint32_t, pending_response> pending_responses_;
     std::vector<ready_request> ready_requests_;
+    std::vector<ready_request> dispatch_ready_scratch_;
     server_handler handler_;
     streaming_server_handler streaming_handler_;
     borrowed_streaming_server_handler borrowed_streaming_handler_;

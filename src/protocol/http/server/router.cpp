@@ -591,14 +591,14 @@ void request_context::text(int s, std::string_view b)
 {
     resp_.set_status(s);
     resp_.set_content_type("text/plain; charset=utf-8");
-    resp_.set_body(std::string(b));
+    resp_.set_body(b);
 }
 
 void request_context::json(int s, std::string_view b)
 {
     resp_.set_status(s);
     resp_.set_content_type("application/json; charset=utf-8");
-    resp_.set_body(std::string(b));
+    resp_.set_body(b);
 }
 
 void request_context::respond(const prepared_response& value)
@@ -617,7 +617,7 @@ void request_context::html(int s, std::string_view b)
 {
     resp_.set_status(s);
     resp_.set_content_type("text/html; charset=utf-8");
-    resp_.set_body(std::string(b));
+    resp_.set_body(b);
 }
 
 void request_context::redirect(std::string_view l, int c)

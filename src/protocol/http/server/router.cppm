@@ -239,7 +239,7 @@ export struct route_params
     };
     static constexpr std::size_t inline_capacity = 4;
 
-    std::array<inline_param, inline_capacity> inline_named{};
+    std::array<inline_param, inline_capacity> inline_named;
     std::uint8_t inline_count{0};
     cnetmod::flat_map<std::string, std::string, std::less<>> named;
     std::string wildcard;

@@ -205,6 +205,33 @@ namespace {
         output.assign(reinterpret_cast<const char*>(value.data()), value.size());
         return true;
     }
+
+    [[nodiscard]] auto hash_hpack_block(std::span<const std::byte> block) noexcept
+        -> std::uint64_t
+    {
+        std::uint64_t h = 0x9e3779b97f4a7c15ULL ^ (block.size() * 0xbf58476d1ce4e5b9ULL);
+        const auto* p = block.data();
+        std::size_t rem = block.size();
+        while (rem >= 8U)
+        {
+            std::uint64_t w{};
+            std::memcpy(&w, p, 8U);
+            h ^= w;
+            h *= 0x94d049bb133111ebULL;
+            h ^= h >> 31U;
+            p += 8U;
+            rem -= 8U;
+        }
+        if (rem != 0U)
+        {
+            std::uint64_t tail = 0;
+            std::memcpy(&tail, p, rem);
+            h ^= tail;
+            h *= 0x94d049bb133111ebULL;
+            h ^= h >> 31U;
+        }
+        return h;
+    }
 } // namespace
 
 header_compression::header_compression(std::size_t limit)
@@ -303,12 +330,7 @@ auto header_compression::decode_into(std::span<const std::byte> block,
 {
     if (decoded_cache_any_ && !block.empty() && block.size() <= 512U)
     {
-        std::uint64_t h = 14695981039346656037ULL;
-        for (const auto b : block)
-        {
-            h ^= static_cast<std::uint64_t>(b);
-            h *= 1099511628211ULL;
-        }
+        const auto h = hash_hpack_block(block);
         const auto& slot = decoded_cache_[h & (decoded_cache_slots - 1U)];
         if (slot.hash == h && slot.block.size() == block.size() &&
             std::memcmp(slot.block.data(), block.data(), block.size()) == 0)
@@ -428,12 +450,7 @@ void header_compression::remember_decoded_block(std::span<const std::byte> block
             return;
         bytes += field.value.size();
     }
-    std::uint64_t h = 14695981039346656037ULL;
-    for (const auto b : block)
-    {
-        h ^= static_cast<std::uint64_t>(b);
-        h *= 1099511628211ULL;
-    }
+    const auto h = hash_hpack_block(block);
     auto& slot = decoded_cache_[h & (decoded_cache_slots - 1U)];
     slot.hash = h;
     slot.validated = false;
@@ -466,12 +483,7 @@ auto header_compression::decode_or_borrow(std::span<const std::byte> block,
     already_validated = false;
     if (decoded_cache_any_ && !block.empty() && block.size() <= 512U)
     {
-        std::uint64_t h = 14695981039346656037ULL;
-        for (const auto b : block)
-        {
-            h ^= static_cast<std::uint64_t>(b);
-            h *= 1099511628211ULL;
-        }
+        const auto h = hash_hpack_block(block);
         const auto& slot = decoded_cache_[h & (decoded_cache_slots - 1U)];
         if (slot.hash == h && slot.block.size() == block.size() &&
             std::memcmp(slot.block.data(), block.data(), block.size()) == 0)
@@ -488,12 +500,7 @@ void header_compression::mark_block_validated(std::span<const std::byte> block) 
 {
     if (!decoded_cache_any_ || block.empty() || block.size() > 512U)
         return;
-    std::uint64_t h = 14695981039346656037ULL;
-    for (const auto b : block)
-    {
-        h ^= static_cast<std::uint64_t>(b);
-        h *= 1099511628211ULL;
-    }
+    const auto h = hash_hpack_block(block);
     auto& slot = decoded_cache_[h & (decoded_cache_slots - 1U)];
     if (slot.hash == h && slot.block.size() == block.size() &&
         std::memcmp(slot.block.data(), block.data(), block.size()) == 0)

@@ -408,15 +408,30 @@ void session::queue_response(std::uint32_t stream_id, server_response& response,
         }
         if (response.automatic_content_length && !body.empty())
         {
-            char len_buf[24];
-            const auto [end, ec] =
-                std::to_chars(len_buf, len_buf + sizeof(len_buf), body.size());
-            const auto len_digits = static_cast<std::size_t>(end - len_buf);
+            const auto bsz = body.size();
             fast_header_block[pos++] = std::byte{0x0f}; // content-length (static index 28 = 15 + 13)
             fast_header_block[pos++] = std::byte{0x0d};
-            fast_header_block[pos++] = static_cast<std::byte>(len_digits);
-            std::memcpy(fast_header_block.data() + pos, len_buf, len_digits);
-            pos += len_digits;
+            if (bsz < 10U)
+            {
+                fast_header_block[pos++] = std::byte{1};
+                fast_header_block[pos++] = static_cast<std::byte>('0' + bsz);
+            }
+            else if (bsz < 100U)
+            {
+                fast_header_block[pos++] = std::byte{2};
+                fast_header_block[pos++] = static_cast<std::byte>('0' + (bsz / 10U));
+                fast_header_block[pos++] = static_cast<std::byte>('0' + (bsz % 10U));
+            }
+            else
+            {
+                char len_buf[24];
+                const auto [end, ec] =
+                    std::to_chars(len_buf, len_buf + sizeof(len_buf), bsz);
+                const auto len_digits = static_cast<std::size_t>(end - len_buf);
+                fast_header_block[pos++] = static_cast<std::byte>(len_digits);
+                std::memcpy(fast_header_block.data() + pos, len_buf, len_digits);
+                pos += len_digits;
+            }
         }
         header_block = std::span<const std::byte>{fast_header_block.data(), pos};
     }
@@ -1092,9 +1107,18 @@ auto session::shutdown_streaming() -> cnetmod::task<void>
 
 auto session::dispatch_ready() -> cnetmod::task<void>
 {
-    std::vector<ready_request> ready;
+    auto& ready = dispatch_ready_scratch_;
+    ready.clear();
     ready.swap(ready_requests_);
-    auto batch_started = std::chrono::steady_clock::now();
+    struct clear_guard
+    {
+        std::vector<ready_request>& v;
+        ~clear_guard() noexcept { v.clear(); }
+    } guard{ready};
+    const bool check_batch_age = ready.size() >= response_batch_time_check_interval;
+    auto batch_started = check_batch_age
+        ? std::chrono::steady_clock::now()
+        : std::chrono::steady_clock::time_point{};
     std::size_t batched_responses{};
     std::uint32_t consumed_connection_credit{};
     for (auto& pending : ready)
