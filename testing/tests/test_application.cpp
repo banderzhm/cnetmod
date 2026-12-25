@@ -1,4 +1,9 @@
 #include "test_framework.hpp"
+
+#ifndef CNETMOD_APP_TEST_SHARD
+#define CNETMOD_APP_TEST_SHARD 0
+#endif
+#define CNETMOD_APP_TEST_ENABLED(s) (CNETMOD_APP_TEST_SHARD == 0 || CNETMOD_APP_TEST_SHARD == (s))
 #include <cnetmod/config.hpp>
 #include <cnetmod/orm.hpp>
 
@@ -83,7 +88,7 @@ static_assert(std::same_as<decltype(std::declval<const application::repository_f
 static_assert(!std::is_copy_constructible_v<
     application::managed_repository<runtime_repository_record>>);
 
-[[maybe_unused]] auto managed_repository_surface_compile_probe(
+[[maybe_unused]] static auto managed_repository_surface_compile_probe(
     application::managed_repository<runtime_repository_record>& records)
     -> cnetmod::task<void>
 {
@@ -144,6 +149,7 @@ static_assert(!std::is_copy_constructible_v<
 }
 #endif
 
+#if CNETMOD_APP_TEST_ENABLED(1)
 TEST(request_drain_never_schedules_beyond_remaining_budget)
 {
     cnetmod::net_init network;
@@ -414,6 +420,8 @@ TEST(metric_aggregation_limits_are_validated_and_require_restart)
     ASSERT_EQ(active.observability.otlp.max_metric_attribute_sets, 256U);
 }
 
+#endif // CNETMOD_APP_TEST_ENABLED(1)
+
 namespace {
 
 struct greeting_service
@@ -633,6 +641,7 @@ private:
 
 } // namespace
 
+#if CNETMOD_APP_TEST_ENABLED(1)
 TEST(application_late_stop_success_is_not_repeated)
 {
     auto io = cnetmod::make_io_context();
@@ -1358,6 +1367,9 @@ TEST(application_rollback_uses_frozen_dependency_metadata)
     ASSERT_TRUE(completed);
 }
 
+#endif // CNETMOD_APP_TEST_ENABLED(1)
+
+#if CNETMOD_APP_TEST_ENABLED(2)
 TEST(application_recovery_waits_for_consecutive_healthy_probes)
 {
     auto io = cnetmod::make_io_context();
@@ -2435,6 +2447,9 @@ TEST(application_host_distributes_connections_and_restores_worker_affinity)
     ASSERT_TRUE(affinity_preserved.load(std::memory_order_acquire));
 }
 
+#endif // CNETMOD_APP_TEST_ENABLED(2)
+
+#if CNETMOD_APP_TEST_ENABLED(3)
 TEST(application_configuration_precedence_and_redaction)
 {
     const auto path = std::filesystem::temp_directory_path() /
@@ -3568,4 +3583,8 @@ TEST(mysql_health_rejects_allocated_but_unconnected_pool)
 #include "application_runtime_health_cases.inc"
 #include "application_shutdown_cases.inc"
 
+#endif // CNETMOD_APP_TEST_ENABLED(3)
+
+#ifndef CNETMOD_APP_TEST_NO_MAIN
 RUN_TESTS();
+#endif

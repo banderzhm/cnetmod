@@ -415,6 +415,49 @@ elseif(TARGET test_openai)
     unset(_shard)
 endif()
 
+if(NOT MSVC AND TARGET test_application_integrations)
+    # Compile test_application_integrations.cpp as 4 parallel OBJECT shards
+    # linked into the single test_application_integrations binary.
+    target_compile_definitions(test_application_integrations PRIVATE
+        CNETMOD_APP_INTEG_SHARD=1)
+    foreach(_shard IN ITEMS 2 3 4)
+        add_library(test_application_integrations_shard${_shard} OBJECT
+            test_application_integrations.cpp)
+        target_link_libraries(test_application_integrations_shard${_shard} PRIVATE
+            cnetmod_application)
+        target_include_directories(test_application_integrations_shard${_shard} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR})
+        target_compile_definitions(test_application_integrations_shard${_shard} PRIVATE
+            CNETMOD_APP_INTEG_SHARD=${_shard}
+            CNETMOD_APP_INTEG_NO_MAIN=1)
+        set_property(TARGET test_application_integrations_shard${_shard} PROPERTY
+            CXX_MODULE_GENERATION_MODE "SEPARATE")
+        target_sources(test_application_integrations PRIVATE
+            $<TARGET_OBJECTS:test_application_integrations_shard${_shard}>)
+    endforeach()
+    unset(_shard)
+endif()
+
+if(NOT MSVC AND TARGET test_application)
+    # Compile test_application.cpp as 3 parallel OBJECT shards linked into the
+    # single test_application binary.
+    target_compile_definitions(test_application PRIVATE CNETMOD_APP_TEST_SHARD=1)
+    foreach(_shard IN ITEMS 2 3)
+        add_library(test_application_shard${_shard} OBJECT test_application.cpp)
+        target_link_libraries(test_application_shard${_shard} PRIVATE cnetmod_application)
+        target_include_directories(test_application_shard${_shard} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR})
+        target_compile_definitions(test_application_shard${_shard} PRIVATE
+            CNETMOD_APP_TEST_SHARD=${_shard}
+            CNETMOD_APP_TEST_NO_MAIN=1)
+        set_property(TARGET test_application_shard${_shard} PROPERTY
+            CXX_MODULE_GENERATION_MODE "SEPARATE")
+        target_sources(test_application PRIVATE
+            $<TARGET_OBJECTS:test_application_shard${_shard}>)
+    endforeach()
+    unset(_shard)
+endif()
+
 # One dependency root lets Visual Studio evaluate the module graph once while
 # validating the public HTTP aggregate, its partitions, middleware,
 # observability adapters, and protocol consumers. Passing many --target values

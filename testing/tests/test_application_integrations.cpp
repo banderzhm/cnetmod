@@ -2,14 +2,21 @@
 
 #include <cnetmod/config.hpp>
 
+#ifndef CNETMOD_APP_INTEG_SHARD
+#define CNETMOD_APP_INTEG_SHARD 0
+#endif
+#define CNETMOD_APP_INTEG_ENABLED(s) (CNETMOD_APP_INTEG_SHARD == 0 || CNETMOD_APP_INTEG_SHARD == (s))
+
 import std;
 import cnetmod.coro.spawn;
 import cnetmod.coro.generator;
 import cnetmod.json;
 import cnetmod.application;
+namespace application = cnetmod::application;
 #ifdef CNETMOD_HAS_PROTOCOL_GRPC
 import cnetmod.observability.grpc;
 #endif
+#if CNETMOD_APP_INTEG_ENABLED(1)
 #ifdef CNETMOD_HAS_PROTOCOL_AMQP091
 import cnetmod.application.amqp091;
 import cnetmod.application.service_lifecycle;
@@ -64,6 +71,7 @@ TEST(application_transport_shutdown_honors_precancellation)
         ASSERT_EQ(result.error(), std::make_error_code(std::errc::operation_canceled));
 }
 #endif
+#endif // CNETMOD_APP_INTEG_ENABLED(1)
 #if defined(CNETMOD_HAS_PROTOCOL_POSTGRESQL) || defined(CNETMOD_HAS_PROTOCOL_MONGODB) || defined(CNETMOD_HAS_PROTOCOL_MYSQL) || defined(CNETMOD_HAS_PROTOCOL_REDIS)
 import cnetmod.application.managed_service;
 import cnetmod.application.task_supervisor;
@@ -96,6 +104,7 @@ import cnetmod.protocol.openai;
 import cnetmod.application.redis;
 import cnetmod.protocol.redis;
 #endif
+#if CNETMOD_APP_INTEG_ENABLED(1)
 #ifdef CNETMOD_HAS_PROTOCOL_POSTGRESQL
 import cnetmod.application.service_lifecycle;
 import cnetmod.application.service_registry;
@@ -133,7 +142,9 @@ import cnetmod.application.health_registry;
 
     #include "application_recoverable_pool_ownership_cases.inc"
 #endif
+#endif // CNETMOD_APP_INTEG_ENABLED(1)
 
+#if CNETMOD_APP_INTEG_ENABLED(2)
 #ifdef CNETMOD_HAS_PROTOCOL_KAFKA
 import cnetmod.application.kafka;
 import cnetmod.application.recovery_policy;
@@ -1042,7 +1053,15 @@ TEST(application_kafka_start_preserves_configuration_error_identity)
     ASSERT_TRUE(cnetmod::sync_wait(service.stop(context)).has_value());
 }
 #endif
+#endif // CNETMOD_APP_INTEG_ENABLED(2)
 
+#if CNETMOD_APP_INTEG_ENABLED(3)
+#ifdef CNETMOD_HAS_PROTOCOL_POSTGRESQL
+import cnetmod.protocol.postgresql;
+#endif
+#ifdef CNETMOD_HAS_PROTOCOL_MONGODB
+import cnetmod.protocol.mongodb;
+#endif
 #if defined(CNETMOD_HAS_PROTOCOL_POSTGRESQL) || defined(CNETMOD_HAS_PROTOCOL_MONGODB) || defined(CNETMOD_HAS_PROTOCOL_MYSQL) || defined(CNETMOD_HAS_PROTOCOL_REDIS)
 TEST(application_database_start_rejects_cancelled_and_expired_context_before_warmup)
 {
@@ -1574,7 +1593,9 @@ TEST(application_openai_listener_is_optional_and_configuration_is_idempotent)
     }
 }
 #endif
+#endif // CNETMOD_APP_INTEG_ENABLED(3)
 
+#if CNETMOD_APP_INTEG_ENABLED(4)
 #ifdef CNETMOD_HAS_PROTOCOL_REDIS
 TEST(application_redis_configuration_accepts_transport_and_pool_timeouts)
 {
@@ -1911,4 +1932,8 @@ TEST(application_orm_sharding_disabled_preserves_unsharded_mode)
 #include "application_scalar_configuration_cases.inc"
 #include "application_timeout_configuration_cases.inc"
 
+#endif // CNETMOD_APP_INTEG_ENABLED(4)
+
+#ifndef CNETMOD_APP_INTEG_NO_MAIN
 RUN_TESTS();
+#endif
