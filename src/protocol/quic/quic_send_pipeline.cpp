@@ -500,6 +500,11 @@ auto quic_stream_scheduler::size() const noexcept -> std::size_t
 
 void quic_stream_scheduler::enqueue(std::uint64_t stream, quic_send_frame frame)
 {
+    if (impl_->priorities.empty())
+    {
+        impl_->defaults.push_back({stream, 3U, true, std::move(frame)});
+        return;
+    }
     const auto priority = impl_->priorities.find(stream);
     if (priority == impl_->priorities.end())
     {
@@ -524,9 +529,21 @@ auto quic_stream_scheduler::take() -> std::optional<scheduled_quic_frame>
     }
     for (;;)
     {
+        std::uint8_t custom_mask = 0U;
+        for (std::size_t urgency{}; urgency < 8U; ++urgency)
+            custom_mask |= static_cast<std::uint8_t>(!impl_->ready[urgency].empty()) << urgency;
+        if (custom_mask == 0U)
+        {
+            if (impl_->defaults.empty())
+                return std::nullopt;
+            auto frame = std::move(impl_->defaults.front());
+            impl_->defaults.pop_front();
+            return scheduled_quic_frame{frame.stream, frame.urgency,
+                frame.default_fifo, frame.frame.release_frame()};
+        }
         std::array<bool, 8> ready{};
         for (std::size_t urgency{}; urgency < ready.size(); ++urgency)
-            ready[urgency] = !impl_->ready[urgency].empty();
+            ready[urgency] = (custom_mask & (1U << urgency)) != 0U;
         ready[3] = ready[3] || !impl_->defaults.empty();
         const auto selected = impl_->budget.take_next(ready);
         if (!selected)
@@ -629,41 +646,59 @@ auto quic_stream_scheduler::take_selected_frame(std::size_t frame_budget,
         impl_->reservations.reserve(std::max(std::size_t{16}, impl_->reservations.size() * 2U));
     for (;;)
     {
-        std::array<bool, 8> ready{};
-        for (std::size_t urgency{}; urgency < ready.size(); ++urgency)
-            ready[urgency] = !impl_->ready[urgency].empty();
-        ready[3] = ready[3] || !impl_->defaults.empty();
-        const auto budget_before = impl_->budget;
-        const auto selected = impl_->budget.take_next(ready);
-        if (!selected)
-            return std::nullopt;
-        const auto urgency = *selected;
-        const bool default_fifo = urgency == 3U && !impl_->defaults.empty();
+        std::uint8_t custom_mask = 0U;
+        for (std::size_t urgency{}; urgency < 8U; ++urgency)
+            custom_mask |= static_cast<std::uint8_t>(!impl_->ready[urgency].empty()) << urgency;
+        priority_service_budget budget_before{};
+        std::uint8_t urgency = 3U;
+        bool default_fifo = true;
         std::uint64_t stream{};
         implementation::entry* entry{};
-        if (default_fifo)
+        std::map<std::uint64_t, std::deque<implementation::entry>>::iterator found_it{};
+        if (custom_mask == 0U)
         {
+            if (impl_->defaults.empty())
+                return std::nullopt;
+            budget_before = impl_->budget;
             stream = impl_->defaults.front().stream;
             entry = &impl_->defaults.front().frame;
         }
         else
         {
-            auto& streams = impl_->ready[urgency];
-            while (!streams.empty())
+            std::array<bool, 8> ready{};
+            for (std::size_t u{}; u < ready.size(); ++u)
+                ready[u] = (custom_mask & (1U << u)) != 0U;
+            ready[3] = ready[3] || !impl_->defaults.empty();
+            budget_before = impl_->budget;
+            const auto selected = impl_->budget.take_next(ready);
+            if (!selected)
+                return std::nullopt;
+            urgency = *selected;
+            default_fifo = urgency == 3U && !impl_->defaults.empty();
+            if (default_fifo)
             {
-                stream = streams.front();
-                auto found = impl_->frames[urgency].find(stream);
-                if (found != impl_->frames[urgency].end() && !found->second.empty())
-                {
-                    entry = &found->second.front();
-                    break;
-                }
-                streams.pop_front();
+                stream = impl_->defaults.front().stream;
+                entry = &impl_->defaults.front().frame;
             }
-            if (!entry)
+            else
             {
-                impl_->budget = budget_before;
-                continue;
+                auto& streams = impl_->ready[urgency];
+                while (!streams.empty())
+                {
+                    stream = streams.front();
+                    found_it = impl_->frames[urgency].find(stream);
+                    if (found_it != impl_->frames[urgency].end() && !found_it->second.empty())
+                    {
+                        entry = &found_it->second.front();
+                        break;
+                    }
+                    streams.pop_front();
+                }
+                if (!entry)
+                {
+                    impl_->budget = budget_before;
+                    continue;
+                }
             }
         }
         implementation::reservation reservation;
@@ -708,8 +743,7 @@ auto quic_stream_scheduler::take_selected_frame(std::size_t frame_budget,
         {
             auto& streams = impl_->ready[urgency];
             streams.pop_front();
-            auto found = impl_->frames[urgency].find(stream);
-            auto& queue = found->second;
+            auto& queue = found_it->second;
             if (reservation.popped)
                 queue.pop_front();
             if (!queue.empty())
@@ -723,7 +757,7 @@ auto quic_stream_scheduler::take_selected_frame(std::size_t frame_budget,
                     streams.push_front(stream);
             }
             else
-                impl_->frames[urgency].erase(found);
+                impl_->frames[urgency].erase(found_it);
         }
         impl_->reservations.push_back(reservation);
         return scheduled_quic_frame{stream, urgency, default_fifo, std::move(frame)};

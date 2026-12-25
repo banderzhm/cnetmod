@@ -8,9 +8,8 @@ namespace cnetmod::http {
 namespace detail {
     constexpr auto ascii_lower(unsigned char value) noexcept -> unsigned char
     {
-        return value >= 'A' && value <= 'Z'
-            ? static_cast<unsigned char>(value + ('a' - 'A'))
-            : value;
+        return static_cast<unsigned char>(
+            value | (static_cast<unsigned char>(static_cast<unsigned>(value - 'A') < 26U) << 5U));
     }
 
     constexpr auto header_hash(std::string_view value) noexcept -> std::uint64_t
@@ -540,6 +539,11 @@ void request_parser::materialize_headers() const
 
 auto request_parser::prepare_body() -> bool
 {
+    // Bitwise-AND fast path: missing_header is all-1s (npos), so when neither
+    // Transfer-Encoding (slot 3) nor Content-Length (slot 2) is present, skip
+    // both header lookups and std::from_chars in a single check.
+    if ((common_headers_[3U] & common_headers_[2U]) == missing_header)
+        return false;
     const auto t = common_header_value(3U, "Transfer-Encoding");
     if (t.find("chunked") != std::string_view::npos)
     {

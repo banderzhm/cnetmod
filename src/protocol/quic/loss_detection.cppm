@@ -117,24 +117,8 @@ public:
         auto range_low = range_high - frame.first_ack_range;
         auto acknowledge_range = [&](std::uint64_t low, std::uint64_t high)
         {
-            // ACK ranges are peer-controlled. Visit only packets we actually
-            // sent, never every number inside a potentially sparse range.
-            const auto first_new = newly_acked.size();
-            space_state.in_flight_packets_.for_each(
-                [&](const inflight_packet& packet)
-                {
-                    if (packet.pn >= low && packet.pn <= high)
-                        newly_acked.push_back(packet.pn);
-                });
-            for (auto index = first_new; index < newly_acked.size(); ++index)
-            {
-                const auto packet_number = newly_acked[index];
-                if (const auto* packet = space_state.in_flight_packets_.find(packet_number))
-                {
-                    space_state.bytes_in_flight_ -= packet->bytes;
-                    space_state.in_flight_packets_.erase(packet_number);
-                }
-            }
+            space_state.in_flight_packets_.erase_range(
+                low, high, newly_acked, space_state.bytes_in_flight_);
         };
         acknowledge_range(range_low, range_high);
         for (const auto& range : frame.ack_ranges)
@@ -342,6 +326,52 @@ private:
             -> const inflight_packet*;
         auto erase(std::uint64_t packet_number) noexcept -> void;
         auto release() noexcept -> void;
+
+        auto erase_range(std::uint64_t low, std::uint64_t high,
+            std::vector<std::uint64_t>& acknowledged,
+            std::uint64_t& bytes_in_flight) -> void
+        {
+            const auto cap = slots_.size();
+            if (cap != 0U && high >= low && (high - low) < cap &&
+                overflow_.empty())
+            {
+                const auto mask = cap - 1U;
+                for (auto pn = low;; ++pn)
+                {
+                    auto& slot = slots_[static_cast<std::size_t>(pn) & mask];
+                    if (slot.packet && slot.packet_number == pn)
+                    {
+                        bytes_in_flight -= slot.packet->bytes;
+                        acknowledged.push_back(pn);
+                        slot.packet.reset();
+                        --primary_size_;
+                    }
+                    if (pn == high)
+                        break;
+                }
+                return;
+            }
+            for (auto& slot : slots_)
+            {
+                if (slot.packet && slot.packet->pn >= low && slot.packet->pn <= high)
+                {
+                    bytes_in_flight -= slot.packet->bytes;
+                    acknowledged.push_back(slot.packet->pn);
+                    slot.packet.reset();
+                    --primary_size_;
+                }
+            }
+            if (!overflow_.empty())
+            {
+                auto it = overflow_.lower_bound(low);
+                while (it != overflow_.end() && it->first <= high)
+                {
+                    bytes_in_flight -= it->second.bytes;
+                    acknowledged.push_back(it->first);
+                    it = overflow_.erase(it);
+                }
+            }
+        }
 
         template <class Function>
         auto for_each(Function&& function) const -> void

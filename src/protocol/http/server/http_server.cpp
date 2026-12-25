@@ -1995,6 +1995,10 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
     auto serve_connection = [&]() -> task<void>
     {
 #endif
+        const router::route_entry* cached_route = nullptr;
+        const endpoint* cached_matched = nullptr;
+        std::optional<http_method> cached_method;
+        std::string cached_path;
         while (keep_alive)
         {
             if (parse_buffered_request)
@@ -2162,40 +2166,65 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
             // handler in place (as HTTP/2 does) instead of copying two
             // std::function objects per request.
             const auto parsed_method = parser.method_enum();
-            auto mr = parsed_method
-                ? router_.match_borrowed(*parsed_method, path)
-                : router_.match_borrowed(parser.method(), path);
+            const router::route_entry* matched_route = nullptr;
+            route_params rp;
+            if (cached_route != nullptr &&
+                parsed_method.has_value() &&
+                parsed_method == cached_method &&
+                path == cached_path)
+            {
+                matched_route = cached_route;
+                rp.matched = cached_matched;
+            }
+            else
+            {
+                auto mr = parsed_method
+                    ? router_.match_borrowed(*parsed_method, path)
+                    : router_.match_borrowed(parser.method(), path);
+                if (mr)
+                {
+                    matched_route = mr->route;
+                    rp = std::move(mr->params);
+                    if (parsed_method.has_value() &&
+                        rp.inline_count == 0U && rp.named.empty() &&
+                        rp.wildcard.empty())
+                    {
+                        cached_route = matched_route;
+                        cached_matched = rp.matched;
+                        cached_method = parsed_method;
+                        cached_path.assign(path);
+                    }
+                }
+            }
 
             resp.reset(status::ok, parser.version());
             if (response_headers_.emit_server)
                 resp.set_header("Server", "cnetmod");
             if (response_headers_.emit_date)
                 resp.set_cached_date_header(date_cache_.get());
-            route_params rp;
             const sync_handler_fn* sync_route = nullptr;
             std::optional<handler_fn> owned_handler;
             std::optional<request_context::connection_upgrade_state>
                 connection_upgrade;
 
-            if (mr)
+            if (matched_route)
             {
-                if (mr->route->sync_handler)
-                    sync_route = &mr->route->sync_handler;
-                rp = std::move(mr->params);
+                if (matched_route->sync_handler)
+                    sync_route = &matched_route->sync_handler;
             }
             // Asynchronous handlers and middleware chains take a mutable copy;
             // it is materialised only when one of those paths needs it.
             auto handler_for_chain = [&]() -> handler_fn&
             {
                 if (!owned_handler)
-                    owned_handler.emplace(mr ? mr->route->handler
-                                             : detail::unmatched_route_handler(router_, path));
+                    owned_handler.emplace(matched_route ? matched_route->handler
+                                                        : detail::unmatched_route_handler(router_, path));
                 return *owned_handler;
             };
 
-            if (mr && mr->route->request_stream)
+            if (matched_route && matched_route->request_stream)
             {
-                const auto options = *mr->route->request_stream;
+                const auto options = *matched_route->request_stream;
                 // The body pump may append receive data while the handler is
                 // using request-line/header views.
                 parser.preserve_headers();
@@ -2268,8 +2297,8 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                 while (!parser.ready())
                     if (!(co_await receive_more()))
                         co_return;
-                if (middlewares_.empty() && mr && mr->route->prepared)
-                    resp.set_prepared(*mr->route->prepared);
+                if (middlewares_.empty() && matched_route && matched_route->prepared)
+                    resp.set_prepared(*matched_route->prepared);
                 else
                 {
                     request_context rctx(
@@ -2305,8 +2334,8 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                         }
                         if (middlewares_.empty())
                         {
-                            if (mr)
-                                co_await mr->route->handler(rctx);
+                            if (matched_route)
+                                co_await matched_route->handler(rctx);
                             else
                                 co_await handler_for_chain()(rctx);
                         }
