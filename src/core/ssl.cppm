@@ -275,6 +275,25 @@ public:
     auto async_write_gather(std::span<const const_buffer> buffers,
         cancel_token& token) -> task<std::expected<void, std::error_code>>;
 
+    enum class direct_write_status : std::uint8_t
+    {
+        fallback,
+        completed,
+        needs_flush,
+    };
+
+    /// Synchronous non-blocking fast path for small TLS records when the
+    /// transport BIO is idle and the socket accepts the ciphertext immediately.
+    auto try_write_direct(const_buffer buf) noexcept
+        -> std::expected<direct_write_status, std::error_code>;
+
+    /// Synchronous non-blocking fast path for reading decrypted bytes when
+    /// ciphertext is already buffered in rbio_ or immediately readable from
+    /// the socket. Returns >0 bytes, 0 on clean TLS EOF, or std::nullopt on
+    /// would-block/fallback.
+    auto try_read_direct(mutable_buffer buf) noexcept
+        -> std::expected<std::optional<std::size_t>, std::error_code>;
+
     /// Async TLS shutdown
     auto async_shutdown() -> task<std::expected<void, std::error_code>>;
     /**

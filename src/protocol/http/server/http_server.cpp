@@ -1957,6 +1957,29 @@ auto server::handle_h2(socket& client, io_context& io,
                     std::error_code(err, std::generic_category()));
             }
         });
+    session.set_direct_reader(
+        [&client, &cancellation](mutable_buffer buffer)
+            -> std::expected<std::optional<std::size_t>, std::error_code>
+        {
+            if (cancellation.is_cancelled())
+                return std::unexpected(
+                    std::make_error_code(std::errc::operation_canceled));
+            for (;;)
+            {
+                const auto rc = ::recv(
+                    static_cast<int>(client.native_handle()),
+                    buffer.data, buffer.size, MSG_DONTWAIT);
+                if (rc >= 0)
+                    return std::optional<std::size_t>{static_cast<std::size_t>(rc)};
+                const int err = errno;
+                if (err == EINTR)
+                    continue;
+                if (err == EAGAIN || err == EWOULDBLOCK)
+                    return std::optional<std::size_t>{std::nullopt};
+                return std::unexpected(
+                    std::error_code(err, std::generic_category()));
+            }
+        });
 #endif
     session.set_gather_writer(
         [&io, &client](std::span<const const_buffer> parts)
@@ -2678,6 +2701,38 @@ auto server::handle_h2_tls(socket& client, io_context& io, ssl_stream& ssl,
         std::move(reader), std::move(writer),
         make_h2_sync_handler(io, client), buffer_complete, std::move(filter));
     session.set_sync_handler_into(make_h2_sync_handler_into(io, client));
+#if defined(CNETMOD_PLATFORM_LINUX)
+    session.set_direct_writer(
+        [&ssl, &write_cancellation](const_buffer buffer)
+            -> std::expected<std::size_t, std::error_code>
+        {
+            if (write_cancellation.is_cancelled())
+                return std::unexpected(
+                    std::make_error_code(std::errc::operation_canceled));
+            auto status = ssl.try_write_direct(buffer);
+            if (!status)
+                return std::unexpected(status.error());
+            switch (*status)
+            {
+            case ssl_stream::direct_write_status::completed:
+                return buffer.size;
+            case ssl_stream::direct_write_status::needs_flush:
+                return v2::session::direct_write_needs_flush;
+            case ssl_stream::direct_write_status::fallback:
+                return std::size_t{0};
+            }
+            return std::size_t{0};
+        });
+    session.set_direct_reader(
+        [&ssl, &cancellation](mutable_buffer buffer)
+            -> std::expected<std::optional<std::size_t>, std::error_code>
+        {
+            if (cancellation.is_cancelled())
+                return std::unexpected(
+                    std::make_error_code(std::errc::operation_canceled));
+            return ssl.try_read_direct(buffer);
+        });
+#endif
     // Static responses are framed by reference and sealed straight from the
     // shared file cache instead of being copied into the frame buffer first.
     session.set_gather_writer(

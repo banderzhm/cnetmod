@@ -160,6 +160,10 @@ using transport_gather_writer =
 using direct_transport_writer =
     std::function<std::expected<std::size_t, std::error_code>(
         cnetmod::const_buffer)>;
+/// Returns bytes read (>0), 0 on EOF, or std::nullopt on EAGAIN/would-block.
+using direct_transport_reader =
+    std::function<std::expected<std::optional<std::size_t>, std::error_code>(
+        cnetmod::mutable_buffer)>;
 
 /// RFC 9113 connection state machine.  It is transport-neutral at the frame
 /// layer and owns all stream and HPACK state on the connection's io_context.
@@ -181,12 +185,21 @@ public:
         bool buffer_complete_requests = false,
         buffered_request_filter buffer_filter = {});
 
+    /// Sentinel returned by a direct_transport_writer when it consumed the
+    /// entire plaintext buffer (e.g. sealed into a TLS BIO) but the underlying
+    /// socket still needs an async flush.
+    static constexpr std::size_t direct_write_needs_flush =
+        std::numeric_limits<std::size_t>::max();
+
     /// Install a vectored writer used whenever borrowed body segments are
     /// queued. Call before run(); the regular writer remains the fallback.
     void set_gather_writer(transport_gather_writer writer);
     /// Install a non-blocking direct writer for small contiguous flushes when
     /// no background write is in flight. Returns 0 on EAGAIN/would-block.
     void set_direct_writer(direct_transport_writer writer);
+    /// Install a non-blocking direct reader for draining immediately-available
+    /// socket data without an async reactor round-trip.
+    void set_direct_reader(direct_transport_reader reader);
     /// Install a zero-move synchronous handler that writes into the session's
     /// reusable `server_response`.
     void set_sync_handler_into(sync_server_handler_into handler);
@@ -267,6 +280,7 @@ private:
     transport_reader reader_;
     transport_writer writer_;
     direct_transport_writer direct_writer_;
+    direct_transport_reader direct_reader_;
     settings local_{};
     settings peer_{};
     header_compression decoder_{};
@@ -357,7 +371,7 @@ private:
         void resize_uninitialized(std::size_t new_size)
         {
             if (new_size > cap_)
-                reserve(std::max(new_size, std::max<std::size_t>(cap_ * 2U, 131072U)));
+                reserve(std::max(new_size, std::max<std::size_t>(cap_ * 2U, 16384U)));
             size_ = new_size;
         }
         void append(const std::byte* src, std::size_t n)
@@ -396,6 +410,7 @@ private:
     std::vector<cnetmod::const_buffer> write_parts_;
     transport_gather_writer gather_writer_;
     bool writer_active_ = false;
+    bool transport_flush_pending_ = false;
     std::vector<std::byte> header_block_;
     std::vector<header_field> response_headers_;
     std::vector<header_field> response_trailers_;

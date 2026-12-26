@@ -163,6 +163,11 @@ void session::set_direct_writer(direct_transport_writer writer)
     direct_writer_ = std::move(writer);
 }
 
+void session::set_direct_reader(direct_transport_reader reader)
+{
+    direct_reader_ = std::move(reader);
+}
+
 void session::set_sync_handler_into(sync_server_handler_into handler)
 {
     sync_handler_into_ = std::move(handler);
@@ -722,13 +727,20 @@ auto session::flush_outbound()
 auto session::try_flush_direct()
     -> std::expected<bool, std::error_code>
 {
-    if (outbound_.empty())
+    if (outbound_.empty() && !transport_flush_pending_)
         return true;
-    if (!direct_writer_ || !outbound_borrowed_.empty() || writer_active_)
+    if (!direct_writer_ || !outbound_borrowed_.empty() || writer_active_ ||
+        transport_flush_pending_)
         return false;
     auto sent = direct_writer_({outbound_.data(), outbound_.size()});
     if (!sent)
         return std::unexpected(sent.error());
+    if (*sent == direct_write_needs_flush)
+    {
+        outbound_.clear();
+        transport_flush_pending_ = true;
+        return false;
+    }
     if (*sent == outbound_.size())
     {
         outbound_.clear();
@@ -746,7 +758,7 @@ auto session::try_flush_direct()
 auto session::flush_batched_outbound()
     -> cnetmod::task<std::expected<void, std::error_code>>
 {
-    if (outbound_.empty())
+    if (outbound_.empty() && !transport_flush_pending_)
         co_return std::expected<void, std::error_code>{};
     if (!writer_active_)
     {
@@ -765,7 +777,7 @@ auto session::flush_batched_outbound()
                             owner.socket_->shutdown_both();
                     }
                 } finished{*this};
-                while (!outbound_.empty())
+                while (!outbound_.empty() || transport_flush_pending_)
                 {
                     if (cancellation.is_cancelled())
                         co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
@@ -799,7 +811,13 @@ auto session::write_outbound_locked()
     -> cnetmod::task<std::expected<void, std::error_code>>
 {
     if (outbound_.empty())
-        co_return std::expected<void, std::error_code>{};
+    {
+        if (!transport_flush_pending_)
+            co_return std::expected<void, std::error_code>{};
+        transport_flush_pending_ = false;
+        co_return co_await writer_({});
+    }
+    transport_flush_pending_ = false;
     write_buffer_.clear();
     write_buffer_.swap(outbound_);
     write_borrowed_.clear();
@@ -1770,9 +1788,31 @@ auto session::run(std::span<const std::byte> initial) -> cnetmod::task<void>
         }
         // The transport fills the scratch buffer before receive() uses it.
         std::array<std::byte, 16 * 1024> buffer;
+        unsigned consecutive_direct_reads = 0U;
         while (running)
         {
-            auto read = co_await reader_({buffer.data(), buffer.size()});
+            std::expected<std::size_t, std::error_code> read{};
+            bool got_direct = false;
+            if (direct_reader_ && consecutive_direct_reads < 4U)
+            {
+                auto direct_res = direct_reader_({buffer.data(), buffer.size()});
+                if (!direct_res)
+                {
+                    read = std::unexpected(direct_res.error());
+                    got_direct = true;
+                }
+                else if (direct_res->has_value())
+                {
+                    read = **direct_res;
+                    got_direct = true;
+                    ++consecutive_direct_reads;
+                }
+            }
+            if (!got_direct)
+            {
+                consecutive_direct_reads = 0U;
+                read = co_await reader_({buffer.data(), buffer.size()});
+            }
             if (!read || *read == 0)
             {
                 if (read)

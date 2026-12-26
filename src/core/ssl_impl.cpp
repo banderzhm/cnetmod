@@ -209,7 +209,7 @@ namespace {
         }
 
     private:
-        static constexpr std::size_t retained_capacity = 256U * 1024U;
+        static constexpr std::size_t retained_capacity = 64U * 1024U;
 
         auto make_room(std::size_t size) noexcept -> bool
         {
@@ -1330,6 +1330,17 @@ auto ssl_stream::async_write_all(const_buffer buffer)
 auto ssl_stream::async_write_all(const_buffer buffer, cancel_token& token)
     -> task<std::expected<void, std::error_code>>
 {
+    if (buffer.size == 0)
+    {
+        if (!kernel_tls_active_ && !direct_socket_bio_)
+        {
+            co_await engine_mutex_.lock();
+            auto flushed = co_await flush_wbio(token);
+            engine_mutex_.unlock();
+            co_return flushed;
+        }
+        co_return {};
+    }
     const auto* data = static_cast<const std::byte*>(buffer.data);
     std::size_t written = 0;
     #if defined(CNETMOD_PLATFORM_LINUX) && defined(CNETMOD_USING_BORINGSSL)
@@ -1366,12 +1377,120 @@ auto ssl_stream::async_write_all(const_buffer buffer, cancel_token& token)
     co_return {};
 }
 
+auto ssl_stream::try_read_direct(mutable_buffer buffer) noexcept
+    -> std::expected<std::optional<std::size_t>, std::error_code>
+{
+#if defined(CNETMOD_PLATFORM_LINUX)
+    if (direct_socket_bio_ || !is_queue_bio(rbio_) || !is_queue_bio(wbio_) ||
+        buffer.size == 0 || !sock_.is_open())
+        return std::optional<std::size_t>{std::nullopt};
+    if (!engine_mutex_.try_lock())
+        return std::optional<std::size_t>{std::nullopt};
+    struct unlock_guard
+    {
+        async_mutex& m;
+        ~unlock_guard() noexcept { m.unlock(); }
+    } guard{engine_mutex_};
+
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        const int ret = SSL_read(ssl_, buffer.data, static_cast<int>(buffer.size));
+        if (ret > 0)
+            return std::optional<std::size_t>{static_cast<std::size_t>(ret)};
+        const int err = SSL_get_error(ssl_, ret);
+        if (err == SSL_ERROR_ZERO_RETURN)
+            return std::optional<std::size_t>{std::size_t{0}};
+        if (err != SSL_ERROR_WANT_READ || attempt == 1)
+            return std::optional<std::size_t>{std::nullopt};
+        if (!queue_of(wbio_)->readable().empty())
+            return std::optional<std::size_t>{std::nullopt};
+        static thread_local std::array<std::byte, 16384U> rx_tmp;
+        const auto rc = ::recv(
+            static_cast<int>(sock_.native_handle()),
+            rx_tmp.data(), rx_tmp.size(), MSG_DONTWAIT);
+        if (rc > 0)
+        {
+            if (!queue_of(rbio_)->append(rx_tmp.data(), static_cast<std::size_t>(rc)))
+                return std::optional<std::size_t>{std::nullopt};
+            continue;
+        }
+        if (rc == 0)
+            return std::optional<std::size_t>{std::size_t{0}};
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+            return std::optional<std::size_t>{std::nullopt};
+        return std::unexpected(make_error_code(from_native_error(errno)));
+    }
+    return std::optional<std::size_t>{std::nullopt};
+#else
+    (void)buffer;
+    return std::optional<std::size_t>{std::nullopt};
+#endif
+}
+
+auto ssl_stream::try_write_direct(const_buffer buffer) noexcept
+    -> std::expected<direct_write_status, std::error_code>
+{
+    if (buffer.size == 0)
+        return direct_write_status::completed;
+#if defined(CNETMOD_PLATFORM_LINUX)
+    if (kernel_tls_active_ || direct_socket_bio_ || !is_queue_bio(wbio_) ||
+        buffer.size > 16384U || !sock_.is_open())
+        return direct_write_status::fallback;
+    if (!engine_mutex_.try_lock())
+        return direct_write_status::fallback;
+    struct unlock_guard
+    {
+        async_mutex& m;
+        ~unlock_guard() noexcept { m.unlock(); }
+    } guard{engine_mutex_};
+    auto* const q = queue_of(wbio_);
+    if (!q->readable().empty())
+        return direct_write_status::fallback;
+    const int ret = SSL_write(ssl_, buffer.data, static_cast<int>(buffer.size));
+    if (ret <= 0)
+    {
+        const int err = SSL_get_error(ssl_, ret);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
+            return direct_write_status::fallback;
+        return std::unexpected(make_ssl_error(err));
+    }
+    auto pending = q->readable();
+    while (!pending.empty())
+    {
+        const auto sent = ::send(
+            static_cast<int>(sock_.native_handle()),
+            pending.data(), pending.size(),
+            MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (sent > 0)
+        {
+            q->consume(static_cast<std::size_t>(sent));
+            pending = q->readable();
+            continue;
+        }
+        if (sent < 0 && errno == EINTR)
+            continue;
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return direct_write_status::needs_flush;
+        return std::unexpected(
+            make_error_code(from_native_error(sent == 0 ? EPIPE : errno)));
+    }
+    return direct_write_status::completed;
+#else
+    (void)buffer;
+    return direct_write_status::fallback;
+#endif
+}
+
 auto ssl_stream::async_write_gather(std::span<const const_buffer> buffers,
     cancel_token& token) -> task<std::expected<void, std::error_code>>
 {
-    if (kernel_tls_active_ || direct_socket_bio_)
+    if (kernel_tls_active_)
     {
-        // The kernel (or the socket BIO) already frames each write.
+        co_return co_await cnetmod::async_write_gather_all(io_ctx_, sock_, buffers);
+    }
+    if (direct_socket_bio_)
+    {
+        // The socket BIO already frames each write.
         for (const auto& buffer : buffers)
         {
             auto written = co_await async_write_all(buffer, token);
@@ -1382,11 +1501,39 @@ auto ssl_stream::async_write_gather(std::span<const const_buffer> buffers,
     }
 
     co_await engine_mutex_.lock();
+    // Coalesce small adjacent buffers (e.g. HTTP/2 HEADERS + DATA frame
+    // headers followed by borrowed static bodies) into full 16 KiB TLS
+    // records so each static response does not pay a separate AES-GCM seal
+    // for a 30-byte frame header. Thread-local scratch is never held across
+    // any suspension point.
+    constexpr std::size_t tls_record_max = 16384U;
+    static thread_local std::array<std::byte, tls_record_max> coalesce_buf;
+    std::size_t staged = 0;
     std::size_t index = 0;
     std::size_t offset = 0;
-    // A memory/queue BIO accepts every record, so SSL_write either consumes
-    // the whole chunk or reports a real error. Seal everything first.
-    while (index < buffers.size())
+    bool ssl_failed = false;
+    int ssl_err = 0;
+
+    auto seal_chunk = [&](const std::byte* ptr, std::size_t len) noexcept -> bool
+    {
+        std::size_t done = 0;
+        while (done < len)
+        {
+            const auto chunk = static_cast<int>(std::min<std::size_t>(
+                len - done, static_cast<std::size_t>(std::numeric_limits<int>::max())));
+            const int ret = SSL_write(ssl_, ptr + done, chunk);
+            if (ret <= 0)
+            {
+                ssl_failed = true;
+                ssl_err = SSL_get_error(ssl_, ret);
+                return false;
+            }
+            done += static_cast<std::size_t>(ret);
+        }
+        return true;
+    };
+
+    while (index < buffers.size() && !ssl_failed)
     {
         const auto& buffer = buffers[index];
         const auto remaining = buffer.size - offset;
@@ -1396,32 +1543,35 @@ auto ssl_stream::async_write_gather(std::span<const const_buffer> buffers,
             offset = 0;
             continue;
         }
-        const auto chunk = static_cast<int>(std::min<std::size_t>(remaining,
-            static_cast<std::size_t>(std::numeric_limits<int>::max())));
-        const int ret = SSL_write(ssl_,
-            static_cast<const std::byte*>(buffer.data) + offset, chunk);
-        if (ret <= 0)
-            break;
-        offset += static_cast<std::size_t>(ret);
+        const auto* ptr = static_cast<const std::byte*>(buffer.data) + offset;
+        if (staged == 0 && remaining >= tls_record_max)
+        {
+            const auto whole = (remaining / tls_record_max) * tls_record_max;
+            if (!seal_chunk(ptr, whole))
+                break;
+            offset += whole;
+            continue;
+        }
+        const auto take = std::min(remaining, tls_record_max - staged);
+        std::memcpy(coalesce_buf.data() + staged, ptr, take);
+        staged += take;
+        offset += take;
+        if (staged == tls_record_max)
+        {
+            if (!seal_chunk(coalesce_buf.data(), tls_record_max))
+                break;
+            staged = 0;
+        }
     }
+    if (!ssl_failed && staged > 0)
+        (void)seal_chunk(coalesce_buf.data(), staged);
+
     auto flushed = co_await flush_wbio(token);
     engine_mutex_.unlock();
     if (!flushed)
         co_return std::unexpected(flushed.error());
-    // Anything SSL could not seal in one pass (renegotiation-style retries or
-    // a fatal error) takes the general path, which reports the error.
-    for (; index < buffers.size(); ++index, offset = 0)
-    {
-        const auto& buffer = buffers[index];
-        if (buffer.size <= offset)
-            continue;
-        auto written = co_await async_write_all(
-            const_buffer{static_cast<const std::byte*>(buffer.data) + offset,
-                buffer.size - offset},
-            token);
-        if (!written)
-            co_return written;
-    }
+    if (ssl_failed)
+        co_return std::unexpected(make_ssl_error(ssl_err));
     co_return std::expected<void, std::error_code>{};
 }
 
