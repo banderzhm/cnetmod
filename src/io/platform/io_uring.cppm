@@ -83,7 +83,8 @@ public:
     /// submitting a kernel IORING_OP_TIMEOUT SQE/CQE. Owner-thread only.
     void schedule_timer(std::uint64_t deadline_ns, std::coroutine_handle<> handle);
     auto try_schedule_local_timer(std::uint64_t delay_ns,
-        std::coroutine_handle<> handle) -> bool override;
+        std::coroutine_handle<> handle,
+        void* inline_storage, std::size_t storage_size) -> bool override;
     /// Current CLOCK_MONOTONIC timestamp in nanoseconds (vDSO fast path).
     [[nodiscard]] static auto monotonic_now_ns() noexcept -> std::uint64_t;
 

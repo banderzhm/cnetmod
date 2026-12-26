@@ -76,10 +76,12 @@ private:
         std::vector<header_field> fields;
         bool validated{};
     };
-    static constexpr std::size_t decoded_cache_slots = 16U;
+    static constexpr std::size_t decoded_cache_sets = 32U;
+    static constexpr std::size_t decoded_cache_slots = decoded_cache_sets * 2U;
     std::deque<entry> dynamic_table_;
     std::vector<std::byte> huffman_scratch_;
     std::array<cached_block_entry, decoded_cache_slots> decoded_cache_{};
+    std::uint32_t decoded_cache_lru_{0U};
     bool decoded_cache_any_{false};
     std::size_t dynamic_table_bytes_ = 0;
     std::size_t dynamic_table_limit_ = 4096;

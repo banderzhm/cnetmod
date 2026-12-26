@@ -6,6 +6,7 @@ module;
 #include <errno.h>
 #include <fcntl.h>
 #include <liburing.h>
+#include <new>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -474,11 +475,35 @@ void io_uring_context::schedule_timer(std::uint64_t deadline_ns,
 }
 
 auto io_uring_context::try_schedule_local_timer(std::uint64_t delay_ns,
-    std::coroutine_handle<> handle) -> bool
+    std::coroutine_handle<> handle,
+    void* inline_storage, std::size_t storage_size) -> bool
 {
-    if (!running_in_this_thread())
+    struct inline_timeout_op
+    {
+        uring_overlapped ov{};
+        __kernel_timespec ts{};
+    };
+    static_assert(sizeof(inline_timeout_op) <= 64U);
+    if (!running_in_this_thread() || !inline_storage ||
+        storage_size < sizeof(inline_timeout_op))
         return false;
-    schedule_timer(monotonic_now_ns() + delay_ns, handle);
+    auto* sqe = prepare_sqe();
+    if (!sqe)
+    {
+        if (auto r = submit_pending(); !r)
+            return false;
+        sqe = prepare_sqe();
+        if (!sqe)
+            return false;
+    }
+    auto* op = ::new (inline_storage) inline_timeout_op{};
+    op->ov.coroutine = handle;
+    op->ts.tv_sec = static_cast<__kernel_time64_t>(delay_ns / 1'000'000'000ULL);
+    op->ts.tv_nsec = static_cast<long long>(delay_ns % 1'000'000'000ULL);
+    ::io_uring_prep_timeout(sqe, &op->ts, 0, 0);
+    ::io_uring_sqe_set_data(sqe, &op->ov);
+    if (auto r = flush(); !r)
+        return false;
     return true;
 }
 

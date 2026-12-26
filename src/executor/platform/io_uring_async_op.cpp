@@ -1607,27 +1607,8 @@ auto async_timer_wait(io_context& ctx,
     auto& uring = static_cast<io_uring_context&>(ctx);
 
     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
-    if (ctx.running_in_this_thread())
-    {
-        if (ns <= 0)
-            co_return std::expected<void, std::error_code>{};
-        const auto deadline = io_uring_context::monotonic_now_ns() +
-            static_cast<std::uint64_t>(ns);
-        struct userspace_timer_awaitable
-        {
-            io_uring_context& uring;
-            std::uint64_t deadline;
-
-            auto await_ready() const noexcept -> bool { return false; }
-            void await_suspend(std::coroutine_handle<> handle)
-            {
-                uring.schedule_timer(deadline, handle);
-            }
-            void await_resume() const noexcept {}
-        };
-        co_await userspace_timer_awaitable{uring, deadline};
+    if (ns <= 0)
         co_return std::expected<void, std::error_code>{};
-    }
 
     __kernel_timespec ts{};
     ts.tv_sec = static_cast<__kernel_time64_t>(ns / 1000000000LL);

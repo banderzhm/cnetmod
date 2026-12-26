@@ -724,8 +724,7 @@ auto session::try_flush_direct()
 {
     if (outbound_.empty())
         return true;
-    if (!direct_writer_ || !outbound_borrowed_.empty() ||
-        (writer_active_ && !writer_waiter_))
+    if (!direct_writer_ || !outbound_borrowed_.empty() || writer_active_)
         return false;
     auto sent = direct_writer_({outbound_.data(), outbound_.size()});
     if (!sent)
@@ -752,7 +751,6 @@ auto session::flush_batched_outbound()
     if (!writer_active_)
     {
         writer_active_ = true;
-        writer_stopping_ = false;
         const bool started = background_->run([this](cnetmod::cancel_token& cancellation)
                                                   -> cnetmod::task<std::expected<void, std::error_code>>
             {
@@ -762,40 +760,18 @@ auto session::flush_batched_outbound()
                     bool success{};
                     ~completion()
                     {
-                        owner.writer_waiter_ = {};
                         owner.writer_active_ = false;
                         if (!success)
                             owner.socket_->shutdown_both();
                     }
                 } finished{*this};
-                struct park_awaitable
+                while (!outbound_.empty())
                 {
-                    session& owner;
-                    auto await_ready() const noexcept -> bool
-                    {
-                        return !owner.outbound_.empty() || owner.writer_stopping_;
-                    }
-                    void await_suspend(std::coroutine_handle<> h) noexcept
-                    {
-                        owner.writer_waiter_ = h;
-                    }
-                    void await_resume() const noexcept {}
-                };
-                for (;;)
-                {
-                    while (!outbound_.empty())
-                    {
-                        if (cancellation.is_cancelled())
-                            co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
-                        co_await writer_mutex_.lock();
-                        cnetmod::async_lock_guard guard{writer_mutex_, std::adopt_lock};
-                        auto written = co_await write_outbound_locked();
-                        if (!written)
-                            co_return written;
-                    }
-                    if (writer_stopping_ || cancellation.is_cancelled())
-                        break;
-                    co_await park_awaitable{*this};
+                    if (cancellation.is_cancelled())
+                        co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
+                    auto written = co_await flush_outbound();
+                    if (!written)
+                        co_return written;
                 }
                 finished.success = true;
                 co_return std::expected<void, std::error_code>{};
@@ -805,10 +781,6 @@ auto session::flush_batched_outbound()
             writer_active_ = false;
             co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
         }
-    }
-    else if (auto h = std::exchange(writer_waiter_, {}); h)
-    {
-        h.resume();
     }
     // One buffer can be in the kernel while the reader builds the next batch.
     // Apply backpressure instead of accumulating an unbounded outbound queue.
@@ -855,7 +827,7 @@ auto session::write_outbound_locked()
     write_buffer_.clear();
     // Release oversized write slabs so high-concurrency sessions (e.g. 1024c
     // static-h2) do not permanently hoard hundreds of megabytes of peak buffers.
-    if (write_buffer_.capacity() > 131072U)
+    if (write_buffer_.capacity() > 524288U)
         write_buffer_ = raw_byte_buffer{};
     // Release the shared bodies only after the transport is done with them.
     write_borrowed_.clear();
@@ -1129,9 +1101,6 @@ void session::close_streaming_bodies() noexcept
 auto session::shutdown_streaming() -> cnetmod::task<void>
 {
     close_streaming_bodies();
-    writer_stopping_ = true;
-    if (auto h = std::exchange(writer_waiter_, {}); h)
-        h.resume();
     if (background_)
     {
         background_->cancel();

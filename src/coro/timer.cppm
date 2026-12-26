@@ -276,7 +276,8 @@ public:
 
     auto await_suspend(std::coroutine_handle<> handle) -> std::coroutine_handle<>
     {
-        if (ctx_.try_schedule_local_timer(static_cast<std::uint64_t>(delay_ns_), handle))
+        if (ctx_.try_schedule_local_timer(static_cast<std::uint64_t>(delay_ns_),
+                handle, inline_storage_, sizeof(inline_storage_)))
             return std::noop_coroutine();
         fallback_.emplace(async_timer_wait(ctx_, std::chrono::nanoseconds{delay_ns_}));
         return fallback_->operator co_await().await_suspend(handle);
@@ -287,6 +288,7 @@ public:
 private:
     io_context& ctx_;
     std::int64_t delay_ns_{};
+    alignas(8) std::byte inline_storage_[64]{};
     std::optional<task<std::expected<void, std::error_code>>> fallback_;
 };
 

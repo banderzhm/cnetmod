@@ -331,18 +331,27 @@ auto header_compression::decode_into(std::span<const std::byte> block,
     if (decoded_cache_any_ && !block.empty() && block.size() <= 512U)
     {
         const auto h = hash_hpack_block(block);
-        const auto& slot = decoded_cache_[h & (decoded_cache_slots - 1U)];
-        if (slot.hash == h && slot.block.size() == block.size() &&
-            std::memcmp(slot.block.data(), block.data(), block.size()) == 0)
+        const auto set = static_cast<std::size_t>(h & (decoded_cache_sets - 1U));
+        const auto base = set * 2U;
+        for (std::size_t way = 0; way < 2U; ++way)
         {
-            output.resize(slot.fields.size());
-            for (std::size_t i = 0; i < slot.fields.size(); ++i)
+            const auto& slot = decoded_cache_[base + way];
+            if (slot.hash == h && slot.block.size() == block.size() &&
+                std::memcmp(slot.block.data(), block.data(), block.size()) == 0)
             {
-                output[i].name.assign(slot.fields[i].name);
-                output[i].value.assign(slot.fields[i].value);
-                output[i].sensitive = slot.fields[i].sensitive;
+                if (way == 0U)
+                    decoded_cache_lru_ |= (1U << set);
+                else
+                    decoded_cache_lru_ &= ~(1U << set);
+                output.resize(slot.fields.size());
+                for (std::size_t i = 0; i < slot.fields.size(); ++i)
+                {
+                    output[i].name.assign(slot.fields[i].name);
+                    output[i].value.assign(slot.fields[i].value);
+                    output[i].sensitive = slot.fields[i].sensitive;
+                }
+                return {};
             }
-            return {};
         }
     }
     // Header blocks are measured in encoded bytes, not field count. Reserving
@@ -432,29 +441,67 @@ void header_compression::remember_decoded_block(std::span<const std::byte> block
     std::size_t bytes{};
     for (const auto& field : fields)
     {
-        const auto equals_ascii = [&](std::string_view name)
+        if (field.sensitive)
+            return;
+        const auto nlen = field.name.size();
+        if (nlen == 6U || nlen == 10U || nlen == 13U || nlen == 19U)
         {
-            return std::ranges::equal(field.name, name, [](unsigned char a, unsigned char b)
-                {
-                    return (a >= 'A' && a <= 'Z' ? a + ('a' - 'A') : a) == b;
-                });
-        };
-        if (field.sensitive || equals_ascii("authorization") ||
-            equals_ascii("proxy-authorization") || equals_ascii("cookie") ||
-            equals_ascii("set-cookie"))
+            const auto equals_ascii = [&](std::string_view name)
+            {
+                return std::ranges::equal(field.name, name, [](unsigned char a, unsigned char b)
+                    {
+                        return (a >= 'A' && a <= 'Z' ? a + ('a' - 'A') : a) == b;
+                    });
+            };
+            if ((nlen == 6U && equals_ascii("cookie")) ||
+                (nlen == 10U && equals_ascii("set-cookie")) ||
+                (nlen == 13U && equals_ascii("authorization")) ||
+                (nlen == 19U && equals_ascii("proxy-authorization")))
+                return;
+        }
+        if (nlen > 4096 - bytes)
             return;
-        if (field.name.size() > 4096 - bytes)
-            return;
-        bytes += field.name.size();
+        bytes += nlen;
         if (field.value.size() > 4096 - bytes)
             return;
         bytes += field.value.size();
     }
     const auto h = hash_hpack_block(block);
-    auto& slot = decoded_cache_[h & (decoded_cache_slots - 1U)];
+    const auto set = static_cast<std::size_t>(h & (decoded_cache_sets - 1U));
+    const auto base = set * 2U;
+    std::size_t victim = 0U;
+    if (decoded_cache_[base].block.empty() ||
+        (decoded_cache_[base].hash == h &&
+         decoded_cache_[base].block.size() == block.size() &&
+         std::memcmp(decoded_cache_[base].block.data(), block.data(), block.size()) == 0))
+    {
+        victim = 0U;
+    }
+    else if (decoded_cache_[base + 1U].block.empty() ||
+        (decoded_cache_[base + 1U].hash == h &&
+         decoded_cache_[base + 1U].block.size() == block.size() &&
+         std::memcmp(decoded_cache_[base + 1U].block.data(), block.data(), block.size()) == 0))
+    {
+        victim = 1U;
+    }
+    else
+    {
+        victim = (decoded_cache_lru_ >> set) & 1U;
+    }
+    if (victim == 0U)
+        decoded_cache_lru_ |= (1U << set);
+    else
+        decoded_cache_lru_ &= ~(1U << set);
+    auto& slot = decoded_cache_[base + victim];
     slot.hash = h;
     slot.validated = false;
-    slot.fields.assign(fields.begin(), fields.end());
+    slot.fields.resize(fields.size());
+    for (std::size_t i = 0; i < fields.size(); ++i)
+    {
+        slot.fields[i].name.assign(fields[i].name);
+        slot.fields[i].value.assign(fields[i].value);
+        slot.fields[i].sensitive = fields[i].sensitive;
+    }
     slot.block.assign(block.begin(), block.end());
     decoded_cache_any_ = true;
 }
@@ -470,6 +517,7 @@ void header_compression::clear_decoded_cache() noexcept
         slot.block.clear();
         slot.fields.clear();
     }
+    decoded_cache_lru_ = 0U;
     decoded_cache_any_ = false;
 }
 
@@ -484,13 +532,22 @@ auto header_compression::decode_or_borrow(std::span<const std::byte> block,
     if (decoded_cache_any_ && !block.empty() && block.size() <= 512U)
     {
         const auto h = hash_hpack_block(block);
-        const auto& slot = decoded_cache_[h & (decoded_cache_slots - 1U)];
-        if (slot.hash == h && slot.block.size() == block.size() &&
-            std::memcmp(slot.block.data(), block.data(), block.size()) == 0)
+        const auto set = static_cast<std::size_t>(h & (decoded_cache_sets - 1U));
+        const auto base = set * 2U;
+        for (std::size_t way = 0; way < 2U; ++way)
         {
-            borrowed = &slot.fields;
-            already_validated = slot.validated;
-            return {};
+            const auto& slot = decoded_cache_[base + way];
+            if (slot.hash == h && slot.block.size() == block.size() &&
+                std::memcmp(slot.block.data(), block.data(), block.size()) == 0)
+            {
+                if (way == 0U)
+                    decoded_cache_lru_ |= (1U << set);
+                else
+                    decoded_cache_lru_ &= ~(1U << set);
+                borrowed = &slot.fields;
+                already_validated = slot.validated;
+                return {};
+            }
         }
     }
     return decode_into(block, output);
@@ -501,10 +558,18 @@ void header_compression::mark_block_validated(std::span<const std::byte> block) 
     if (!decoded_cache_any_ || block.empty() || block.size() > 512U)
         return;
     const auto h = hash_hpack_block(block);
-    auto& slot = decoded_cache_[h & (decoded_cache_slots - 1U)];
-    if (slot.hash == h && slot.block.size() == block.size() &&
-        std::memcmp(slot.block.data(), block.data(), block.size()) == 0)
-        slot.validated = true;
+    const auto set = static_cast<std::size_t>(h & (decoded_cache_sets - 1U));
+    const auto base = set * 2U;
+    for (std::size_t way = 0; way < 2U; ++way)
+    {
+        auto& slot = decoded_cache_[base + way];
+        if (slot.hash == h && slot.block.size() == block.size() &&
+            std::memcmp(slot.block.data(), block.data(), block.size()) == 0)
+        {
+            slot.validated = true;
+            return;
+        }
+    }
 }
 
 auto header_compression::decode(std::span<const std::byte> block,
