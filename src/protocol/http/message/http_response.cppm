@@ -77,6 +77,19 @@ public:
 
     auto remove_header(std::string_view key) -> response&;
 
+    /// Omit the optional HTTP/2 Content-Length header on END_STREAM responses
+    /// (RFC 9113 §8.1.1). Ignored on HTTP/1.1 where Content-Length is required.
+    auto set_omit_h2_content_length(bool omit) noexcept -> response&
+    {
+        omit_h2_content_length_ = omit;
+        return *this;
+    }
+
+    [[nodiscard]] auto omit_h2_content_length() const noexcept -> bool
+    {
+        return omit_h2_content_length_;
+    }
+
     auto set_body(std::string_view body) -> response&;
 
     auto set_body(std::string body) -> response&;
@@ -403,6 +416,7 @@ private:
     std::array<std::string, common_header_count> common_headers_{};
     std::uint16_t active_common_headers_{};
     bool has_extended_state_{false};
+    bool omit_h2_content_length_{false};
     mutable header_map headers_snapshot_;
     mutable bool headers_snapshot_valid_{};
     header_map trailers_;

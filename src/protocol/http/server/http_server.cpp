@@ -609,6 +609,8 @@ namespace detail {
         result.body_source = output.take_body_source();
         if (result.body_lease || result.shared_body || result.body_source)
             result.has_extended_state = true;
+        if (output.omit_h2_content_length())
+            result.automatic_content_length = false;
         if (output.direct_body_writer() != nullptr)
         {
             result.direct_body_writer = output.direct_body_writer();

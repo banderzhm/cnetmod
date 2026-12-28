@@ -381,8 +381,7 @@ void session::queue_response(std::uint32_t stream_id, server_response& response,
     }
     else if (response.status == 200U &&
         !fast_ct.empty() && fast_ct.size() < 127U &&
-        response.headers.empty() && response.static_headers.fields().empty() &&
-        (response.automatic_content_length || response.direct_body_writer != nullptr))
+        response.headers.empty() && response.static_headers.fields().empty())
     {
         // Stateless RFC 7541 §6.1 / §6.2.2 fast path for standard 200 OK
         // responses with a single content-type header (e.g. JSON/HTML/text):
