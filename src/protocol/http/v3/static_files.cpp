@@ -31,6 +31,9 @@ namespace {
         // A cached resource always answers 200 with the same fields, so its
         // complete HEADERS block is encoded once and copied per request.
         std::shared_ptr<const qpack_static_response_headers> encoded_headers;
+        // Pre-framed complete HTTP/3 wire image (HEADERS + DATA frame header +
+        // body) for zero-allocation, zero-prefix GET responses.
+        std::shared_ptr<const std::string> prepared_wire;
     };
 
     struct sv_hash
@@ -60,13 +63,13 @@ namespace {
     struct worker_static_holder
     {
         std::shared_ptr<const cached_static_file> keep_alive;
-        std::string body;
+        std::string wire;
     };
 
     struct worker_cached_handles
     {
         std::shared_ptr<const cached_static_file> source;
-        std::shared_ptr<const std::string> local_content;
+        std::shared_ptr<const std::string> local_wire;
         std::shared_ptr<const qpack_static_response_headers> local_headers;
     };
 
@@ -201,7 +204,21 @@ namespace {
         -> std::expected<void, std::error_code>
     {
         response.status = status::ok;
-        const auto& content = (local && local->local_content) ? local->local_content : resource.content;
+        if (method != http_method::HEAD && resource.size > 0 &&
+            response.headers.empty())
+        {
+            if (local && local->local_wire)
+            {
+                response.prepared_shared_wire = local->local_wire;
+                return {};
+            }
+            if (resource.prepared_wire)
+            {
+                response.prepared_shared_wire = resource.prepared_wire;
+                return {};
+            }
+        }
+        const auto& content = resource.content;
         const auto& headers = (local && local->local_headers) ? local->local_headers : resource.encoded_headers;
         // Decide before constructing fields: a resource-only response uses
         // the cached block without allocating a temporary header map.
@@ -413,17 +430,17 @@ auto serve_dir(static_file_options options) -> static_file_handler
             const auto& entry_ptr = cached_it->second;
             const worker_cached_handles* local_ptr = nullptr;
             constexpr std::uintmax_t kPerWorkerCloneLimit = 256U * 1024U;
-            if (entry_ptr->content && entry_ptr->size <= kPerWorkerCloneLimit)
+            if (entry_ptr->prepared_wire && entry_ptr->size <= kPerWorkerCloneLimit)
             {
                 auto local_it = pin.local_handles.find(std::string_view{key_buf});
                 if (local_it == pin.local_handles.end() || local_it->second.source != entry_ptr)
                 {
                     auto holder = std::make_shared<worker_static_holder>(
-                        worker_static_holder{entry_ptr, *entry_ptr->content});
+                        worker_static_holder{entry_ptr, *entry_ptr->prepared_wire});
                     worker_cached_handles h;
                     h.source = entry_ptr;
-                    h.local_content = std::shared_ptr<const std::string>(
-                        holder, std::addressof(holder->body));
+                    h.local_wire = std::shared_ptr<const std::string>(
+                        holder, std::addressof(holder->wire));
                     if (entry_ptr->encoded_headers)
                         h.local_headers = std::shared_ptr<const qpack_static_response_headers>(
                             holder, entry_ptr->encoded_headers.get());
@@ -551,6 +568,12 @@ auto serve_dir(static_file_options options) -> static_file_handler
                 refreshed.encoded_headers =
                     std::make_shared<const qpack_static_response_headers>(
                         std::move(*encoded));
+            }
+            if (auto prepared = http3_prepared_response::encode(
+                    status::ok, fields, *refreshed.content))
+            {
+                refreshed.prepared_wire = std::make_shared<const std::string>(
+                    prepared->payload(false));
             }
         }
         auto entry_ptr = std::make_shared<cached_static_file>(std::move(refreshed));

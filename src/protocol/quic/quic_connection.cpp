@@ -246,7 +246,7 @@ auto quic_connection::send_datagram_batch(
     {
 #ifdef CNETMOD_HAS_IO_URING
         auto accepted = impl_->config.enable_udp_segmentation_offload
-            ? co_await async_sendto_segmented_batch(impl_->socket_context,
+            ? co_await async_sendto_quic_gso_batch(impl_->socket_context,
                   impl_->socket->native_socket(), datagrams.subspan(submitted),
                   impl_->send_cancel_token)
             : co_await async_sendto_batch(impl_->socket_context,

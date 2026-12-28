@@ -1166,6 +1166,7 @@ auto http3_server_session::service_peer_stream(stream_id id,
         response.status = status::internal_server_error;
         response.body.clear();
         response.shared_body.reset();
+        response.prepared_shared_wire.reset();
         response.static_headers.reset();
         response.prepared = nullptr;
     }
@@ -1213,6 +1214,17 @@ auto http3_server_session::send_response(stream_id id, http_method method,
         auto encoded = copy_prepared_response(
             *response.prepared, suppress_response_body);
         const auto sent = co_await conn_.async_send(id, std::move(encoded), true);
+        if (!sent)
+            co_await cancel_request(id);
+        co_return;
+    }
+
+    if (response.prepared_shared_wire && !suppress_response_body &&
+        response.pushes.empty() && response.trailers.empty() &&
+        response.headers.empty() && !response.body_source)
+    {
+        const auto sent = co_await conn_.async_send_shared(
+            id, {}, response.prepared_shared_wire, true);
         if (!sent)
             co_await cancel_request(id);
         co_return;
@@ -1730,6 +1742,7 @@ void http3_server_session::serve_peer_stream(stream_id id)
         response.status = status::internal_server_error;
         response.body.clear();
         response.shared_body.reset();
+        response.prepared_shared_wire.reset();
         response.static_headers.reset();
         response.prepared = nullptr;
     }
@@ -1767,6 +1780,28 @@ void http3_server_session::serve_peer_stream(stream_id id)
         {
             spawn_local(conn_.context(), respond_owned(
                 id, method, std::move(response)));
+            return;
+        }
+        if (!*sent)
+        {
+            spawn_local(conn_.context(), cancel_owned(id, 0U));
+            return;
+        }
+        inline_writes_pending_ = true;
+        finish_peer_stream(id, false);
+        return;
+    }
+    if (response.prepared_shared_wire && !suppress_body &&
+        response.pushes.empty() && response.trailers.empty() &&
+        response.headers.empty() && !response.body_source)
+    {
+        thread_local std::vector<std::byte> empty_prefix;
+        empty_prefix.clear();
+        auto sent = conn_.try_send_now(id, empty_prefix, response.prepared_shared_wire, true);
+        if (!sent)
+        {
+            spawn_local(conn_.context(), send_encoded_owned(
+                id, {}, {}, std::move(response.prepared_shared_wire)));
             return;
         }
         if (!*sent)

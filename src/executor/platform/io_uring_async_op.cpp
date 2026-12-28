@@ -2025,33 +2025,154 @@ namespace {
 #endif
 }
 
+// QUIC-dedicated UDP GSO path: up to 64 datagrams per call (a single 64 KiB
+// GSO super-datagram carries ~44-53 QUIC packets) without per-batch getsockopt
+// probing, since QUIC manages its own socket options.
+[[nodiscard]] auto sendto_quic_gso_batch_now(socket& sock,
+    std::span<const udp_send_datagram> datagrams)
+    -> std::expected<std::size_t, std::error_code>
+{
+#ifndef UDP_SEGMENT
+    return sendto_batch_now(sock, datagrams);
+#else
+    constexpr std::size_t capacity = 64U;
+    constexpr std::size_t maximum_group_bytes = 65507U;
+    const auto count = std::min(datagrams.size(), capacity);
+    if (count < 2U)
+        return sendto_batch_now(sock, datagrams);
+    struct alignas(::cmsghdr) control_buffer
+    {
+        std::array<std::byte, CMSG_SPACE(sizeof(std::uint16_t))> bytes{};
+    };
+    std::array<::iovec, capacity> iovecs;
+    std::array<::sockaddr_storage, capacity> peers;
+    std::array<::socklen_t, capacity> peer_lengths;
+    std::array<::mmsghdr, capacity> messages{};
+    std::array<control_buffer, capacity> controls;
+    std::array<std::size_t, capacity> original_prefix;
+    std::array<bool, capacity> same_peer_as_prev;
+    iovecs[0] = {const_cast<void*>(datagrams[0].bytes.data), datagrams[0].bytes.size};
+    peer_lengths[0] = fill_sockaddr(datagrams[0].peer, peers[0]);
+    same_peer_as_prev[0] = false;
+    for (std::size_t index = 1U; index < count; ++index)
+    {
+        iovecs[index] = {const_cast<void*>(datagrams[index].bytes.data),
+            datagrams[index].bytes.size};
+        if (datagrams[index].peer == datagrams[index - 1U].peer)
+        {
+            same_peer_as_prev[index] = true;
+            peer_lengths[index] = peer_lengths[index - 1U];
+        }
+        else
+        {
+            same_peer_as_prev[index] = false;
+            peer_lengths[index] = fill_sockaddr(datagrams[index].peer, peers[index]);
+        }
+    }
+    std::size_t group_count{};
+    bool grouped{};
+    for (std::size_t start{}; start < count;)
+    {
+        if (same_peer_as_prev[start])
+            peer_lengths[start] = fill_sockaddr(datagrams[start].peer, peers[start]);
+        const auto stride = datagrams[start].bytes.size;
+        auto end = start + 1U;
+        auto total = stride;
+        if (stride != 0U && stride <= maximum_group_bytes)
+        {
+            while (end < count)
+            {
+                const auto next = datagrams[end].bytes.size;
+                if (next == 0U || next > stride ||
+                    next > maximum_group_bytes - total ||
+                    (!same_peer_as_prev[end] &&
+                        (peer_lengths[end] != peer_lengths[start] ||
+                            std::memcmp(&peers[end], &peers[start], peer_lengths[start]) != 0)))
+                    break;
+                total += next;
+                ++end;
+                if (next != stride)
+                    break;
+            }
+        }
+        auto& message = messages[group_count].msg_hdr;
+        message.msg_name = &peers[start];
+        message.msg_namelen = peer_lengths[start];
+        message.msg_iov = &iovecs[start];
+        message.msg_iovlen = end - start;
+        if (end - start > 1U)
+        {
+            grouped = true;
+            controls[group_count] = {};
+            message.msg_control = controls[group_count].bytes.data();
+            message.msg_controllen = controls[group_count].bytes.size();
+            auto* control = CMSG_FIRSTHDR(&message);
+            control->cmsg_level = IPPROTO_UDP;
+            control->cmsg_type = UDP_SEGMENT;
+            control->cmsg_len = CMSG_LEN(sizeof(std::uint16_t));
+            const auto segment_size = static_cast<std::uint16_t>(stride);
+            std::memcpy(CMSG_DATA(control), &segment_size, sizeof(segment_size));
+        }
+        original_prefix[group_count++] = end;
+        start = end;
+    }
+    if (!grouped)
+        return sendto_batch_now(sock, datagrams);
+
+    const auto fd = static_cast<int>(sock.native_handle());
+    const int sent = ::sendmmsg(fd, messages.data(),
+        static_cast<unsigned int>(group_count), MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (sent > 0)
+        return original_prefix[static_cast<std::size_t>(sent) - 1U];
+    if (sent == 0)
+        return std::size_t{};
+    const auto failure = errno;
+    if (failure == ENOPROTOOPT || failure == EOPNOTSUPP || failure == EINVAL ||
+        failure == EIO || failure == EMSGSIZE)
+        return sendto_batch_now(sock, datagrams);
+    return std::unexpected(make_error_code(from_native_error(failure)));
+#endif
+}
+
 auto drain_recvfrom_batch_now(socket& sock,
     std::vector<udp_received_datagram>& result,
     std::size_t maximum, std::size_t max_datagram_size)
     -> std::expected<std::size_t, std::error_code>
 {
     constexpr std::size_t stack_batch_capacity = 64U;
-    const auto count_to_receive = std::min(maximum, stack_batch_capacity);
+    constexpr std::size_t gro_batch_capacity = 16U;
+    const bool receive_coalesced = sock.udp_receive_coalescing_enabled();
+    const auto effective_cap = receive_coalesced ? gro_batch_capacity : stack_batch_capacity;
+    const auto count_to_receive = std::min(maximum, effective_cap);
     if (count_to_receive == 0U)
         return std::size_t{};
 
-    std::array<udp_received_datagram, stack_batch_capacity> storage{};
-    std::array<::iovec, stack_batch_capacity> iovecs{};
-    std::array<::sockaddr_storage, stack_batch_capacity> peers{};
+    // Reuse unconsumed receive slots across recvmmsg calls on this worker
+    // thread so short bursts do not acquire and immediately return dozens of
+    // 64 KiB GRO buffers to the shared pool on every poll turn.
+    thread_local std::array<udp_received_datagram, stack_batch_capacity> small_storage{};
+    thread_local std::array<udp_received_datagram, gro_batch_capacity> gro_storage{};
+    auto* const storage = receive_coalesced ? gro_storage.data() : small_storage.data();
+
+    std::array<::iovec, stack_batch_capacity> iovecs;
+    std::array<::sockaddr_storage, stack_batch_capacity> peers;
     std::array<::mmsghdr, stack_batch_capacity> messages{};
     struct alignas(::cmsghdr) control_block
     {
         std::array<std::byte, CMSG_SPACE(sizeof(std::uint16_t))> bytes{};
     };
-    std::array<control_block, stack_batch_capacity> controls{};
-    const bool receive_coalesced = sock.udp_receive_coalescing_enabled();
+    std::array<control_block, gro_batch_capacity> controls;
     constexpr std::size_t maximum_udp_payload = 65536U;
     const auto receive_capacity = receive_coalesced
         ? maximum_udp_payload
         : max_datagram_size;
     for (std::size_t i = 0; i < count_to_receive; ++i)
     {
-        storage[i].bytes = udp_datagram_buffer{receive_capacity};
+        if (storage[i].bytes.capacity() < receive_capacity || storage[i].bytes.empty())
+            storage[i].bytes = udp_datagram_buffer{receive_capacity};
+        else if (storage[i].bytes.size() != receive_capacity)
+            storage[i].bytes.resize(receive_capacity);
+        storage[i].segment_size = 0U;
         iovecs[i] = {storage[i].bytes.data(), storage[i].bytes.size()};
         messages[i].msg_hdr.msg_name = &peers[i];
         messages[i].msg_hdr.msg_namelen = sizeof(peers[i]);
@@ -2059,6 +2180,7 @@ auto drain_recvfrom_batch_now(socket& sock,
         messages[i].msg_hdr.msg_iovlen = 1;
         if (receive_coalesced)
         {
+            controls[i] = {};
             messages[i].msg_hdr.msg_control = controls[i].bytes.data();
             messages[i].msg_hdr.msg_controllen = controls[i].bytes.size();
         }
@@ -2281,6 +2403,23 @@ auto async_sendto_segmented_batch(io_context& ctx, socket& sock,
         co_return std::unexpected(sent.error());
     // Retain original datagrams across existing async completion/cancellation;
     // never send their logical GSO concatenation as one ordinary UDP packet.
+    co_return co_await async_sendto_batch(ctx, sock, batch, token);
+}
+
+auto async_sendto_quic_gso_batch(io_context& ctx, socket& sock,
+    std::span<const udp_send_datagram> datagrams, cancel_token& token)
+    -> task<std::expected<std::size_t, std::error_code>>
+{
+    if (token.is_cancelled())
+        co_return std::unexpected(make_error_code(errc::operation_aborted));
+    if (datagrams.empty())
+        co_return std::size_t{};
+    const auto batch = datagrams.first(std::min(datagrams.size(), std::size_t{64}));
+    const auto sent = sendto_quic_gso_batch_now(sock, batch);
+    if (sent && *sent != 0U)
+        co_return *sent;
+    if (!sent && sent.error() != make_error_code(errc::operation_would_block))
+        co_return std::unexpected(sent.error());
     co_return co_await async_sendto_batch(ctx, sock, batch, token);
 }
 

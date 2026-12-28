@@ -57,6 +57,46 @@ public:
     static constexpr std::size_t inline_capacity{64U};
 
     quic_send_frame() = default;
+    quic_send_frame(const quic_send_frame&) = default;
+    auto operator=(const quic_send_frame&) -> quic_send_frame& = default;
+    quic_send_frame(quic_send_frame&& other) noexcept
+        : owned_bytes_(std::move(other.owned_bytes_)),
+          shared_bytes_(std::move(other.shared_bytes_)),
+          stream_id_(other.stream_id_),
+          shared_offset_(other.shared_offset_),
+          shared_size_(other.shared_size_),
+          stream_header_size_(other.stream_header_size_),
+          flags_(other.flags_)
+    {
+        if (stream_header_size_ != 0U)
+        {
+            std::memcpy(stream_header_.data(), other.stream_header_.data(), stream_header_size_);
+            other.stream_header_size_ = 0U;
+        }
+        other.shared_size_ = 0U;
+        other.shared_offset_ = 0U;
+    }
+    auto operator=(quic_send_frame&& other) noexcept -> quic_send_frame&
+    {
+        if (this != std::addressof(other))
+        {
+            owned_bytes_ = std::move(other.owned_bytes_);
+            shared_bytes_ = std::move(other.shared_bytes_);
+            stream_id_ = other.stream_id_;
+            shared_offset_ = other.shared_offset_;
+            shared_size_ = other.shared_size_;
+            stream_header_size_ = other.stream_header_size_;
+            flags_ = other.flags_;
+            if (stream_header_size_ != 0U)
+            {
+                std::memcpy(stream_header_.data(), other.stream_header_.data(), stream_header_size_);
+                other.stream_header_size_ = 0U;
+            }
+            other.shared_size_ = 0U;
+            other.shared_offset_ = 0U;
+        }
+        return *this;
+    }
     quic_send_frame(std::vector<std::byte> bytes);
 
     [[nodiscard]] static auto owned(std::vector<std::byte> bytes,

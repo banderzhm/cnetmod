@@ -320,6 +320,21 @@ public:
         priority service;
         quic_stream_scheduler::shared_stream_header_writer header_writer{};
         pending_list::iterator position;
+        mutable std::uint8_t cached_fixed_header{};
+        mutable std::uint8_t cached_offset_width{0xffU};
+        [[nodiscard]] static constexpr auto offset_varint_width(std::uint64_t off) noexcept
+            -> std::uint8_t
+        {
+            if (off == 0U)
+                return 0U;
+            if (off < 64U)
+                return 1U;
+            if (off < 16384U)
+                return 2U;
+            if (off < 1073741824ULL)
+                return 4U;
+            return 8U;
+        }
         [[nodiscard]] auto total() const noexcept -> std::size_t
         {
             return prefix.size() + body->size();
@@ -335,34 +350,39 @@ public:
         [[nodiscard]] auto prepare(std::size_t frame_budget,
             std::optional<std::size_t> credit_budget) const -> std::optional<emitted>
         {
-            std::array<std::byte, 32> header{};
+            std::array<std::byte, 32> header;
             auto chunk_limit = chunk_end;
             const auto offset = first_offset + cursor;
-            // Standard STREAM callback contract: count zero has a one-byte LEN;
-            // type/sid/offset widths are independent of count and FIN value.
-            const auto zero_header = header_writer(header, stream, offset, 0U, false);
-            if (zero_header == 0U)
-                return std::nullopt;
-            const auto fixed_header = zero_header - 1U;
-            const auto maximal_count = [&](std::size_t remaining, std::size_t budget,
-                                           std::size_t extra) -> std::size_t
+            const auto off_width = offset_varint_width(offset);
+            std::size_t fixed_header = cached_fixed_header;
+            if (cached_offset_width != off_width || fixed_header == 0U)
             {
-                constexpr std::array<std::uint64_t, 4> minima{0U, 64U, 16384U, 1073741824U};
-                constexpr std::array<std::uint64_t, 4> maxima{63U, 16383U, 1073741823U,
-                    4611686018427387903ULL};
-                constexpr std::array<std::size_t, 4> widths{1U, 2U, 4U, 8U};
-                std::size_t best{};
-                for (std::size_t index{}; index < widths.size(); ++index)
-                {
-                    const auto overhead = fixed_header + extra + widths[index];
-                    if (overhead > budget)
-                        continue;
-                    const auto count = std::min<std::uint64_t>(
-                        std::min(remaining, budget - overhead), maxima[index]);
-                    if (count >= minima[index])
-                        best = std::max(best, static_cast<std::size_t>(count));
-                }
-                return best;
+                // Standard STREAM callback contract: count zero has a one-byte LEN;
+                // type/sid/offset widths are independent of count and FIN value.
+                const auto zero_header = header_writer(header, stream, offset, 0U, false);
+                if (zero_header == 0U)
+                    return std::nullopt;
+                fixed_header = zero_header - 1U;
+                cached_fixed_header = static_cast<std::uint8_t>(fixed_header);
+                cached_offset_width = off_width;
+            }
+            const auto maximal_count = [&](std::size_t remaining, std::size_t budget,
+                                           std::size_t extra) noexcept -> std::size_t
+            {
+                const auto base = fixed_header + extra;
+                if (budget <= base)
+                    return 0U;
+                const auto avail = budget - base;
+                if (avail < 66U || remaining < 64U)
+                    return std::min<std::size_t>(
+                        std::min<std::size_t>(remaining, avail - 1U), 63U);
+                if (avail < 16388U || remaining < 16384U)
+                    return std::min<std::size_t>(
+                        std::min<std::size_t>(remaining, avail - 2U), 16383U);
+                if (avail < 1073741832U || remaining < 1073741824U)
+                    return std::min<std::size_t>(
+                        std::min<std::size_t>(remaining, avail - 4U), 1073741823U);
+                return std::min<std::size_t>(remaining, avail - 8U);
             };
             if (chunk_limit == cursor && cursor < total())
             {
@@ -381,42 +401,50 @@ public:
             if (count == 0U && (cursor != total() || !fin || fin_emitted))
                 return std::nullopt;
             quic_send_frame frame;
-            const auto prefix_left = cursor < prefix.size() ? prefix.size() - cursor : 0U;
-            const auto prefix_count = std::min(count, prefix_left);
-            if (prefix_count == count)
+            if (prefix.empty())
             {
-                if (header_size + count <= quic_send_frame::inline_capacity)
-                {
-                    frame = quic_send_frame::inline_stream(
-                        std::span{header}.first(header_size),
-                        count != 0U
-                            ? std::span<const std::byte>{prefix}.subspan(cursor, count)
-                            : std::span<const std::byte>{},
-                        stream);
-                }
-                else
-                {
-                    std::vector<std::byte> encoded;
-                    encoded.reserve(header_size + count);
-                    encoded.insert(encoded.end(), header.begin(), header.begin() + header_size);
-                    if (count != 0U)
-                        encoded.insert(encoded.end(), prefix.begin() + cursor,
-                            prefix.begin() + cursor + count);
-                    // Match the existing owned-prefix fragment's wire strategy.
-                    frame = quic_send_frame{std::move(encoded)};
-                }
-            }
-            else if (prefix_count != 0U)
-            {
-                frame = quic_send_frame::shared_stream_with_prefix(
-                    std::span{header}.first(header_size),
-                    std::span<const std::byte>{prefix}.subspan(cursor, prefix_count),
-                    body, 0U, count - prefix_count, stream);
+                frame = quic_send_frame::shared_stream(
+                    std::span{header}.first(header_size), body, cursor, count, stream);
             }
             else
             {
-                frame = quic_send_frame::shared_stream(std::span{header}.first(header_size),
-                    body, cursor - prefix.size(), count, stream);
+                const auto prefix_left = cursor < prefix.size() ? prefix.size() - cursor : 0U;
+                const auto prefix_count = std::min(count, prefix_left);
+                if (prefix_count == count)
+                {
+                    if (header_size + count <= quic_send_frame::inline_capacity)
+                    {
+                        frame = quic_send_frame::inline_stream(
+                            std::span{header}.first(header_size),
+                            count != 0U
+                                ? std::span<const std::byte>{prefix}.subspan(cursor, count)
+                                : std::span<const std::byte>{},
+                            stream);
+                    }
+                    else
+                    {
+                        std::vector<std::byte> encoded;
+                        encoded.reserve(header_size + count);
+                        encoded.insert(encoded.end(), header.begin(), header.begin() + header_size);
+                        if (count != 0U)
+                            encoded.insert(encoded.end(), prefix.begin() + cursor,
+                                prefix.begin() + cursor + count);
+                        // Match the existing owned-prefix fragment's wire strategy.
+                        frame = quic_send_frame{std::move(encoded)};
+                    }
+                }
+                else if (prefix_count != 0U)
+                {
+                    frame = quic_send_frame::shared_stream_with_prefix(
+                        std::span{header}.first(header_size),
+                        std::span<const std::byte>{prefix}.subspan(cursor, prefix_count),
+                        body, 0U, count - prefix_count, stream);
+                }
+                else
+                {
+                    frame = quic_send_frame::shared_stream(std::span{header}.first(header_size),
+                        body, cursor - prefix.size(), count, stream);
+                }
             }
             frame.set_priority(service.urgency, service.incremental);
             return emitted{std::move(frame), cursor + count, chunk_limit,
@@ -478,6 +506,7 @@ public:
     std::uint8_t ready_mask{};
     priority_service_budget budget;
     pending_list pending;
+    pending_list free_pending;
     std::uint64_t committed_pending_progress{};
     bool selection_active{};
     std::vector<reservation> reservations;
@@ -613,17 +642,29 @@ void quic_stream_scheduler::enqueue_shared_write(std::uint64_t stream,
     const auto found = impl_->priorities.find(stream);
     const auto priority = found == impl_->priorities.end()
         ? implementation::priority{} : found->second;
-    implementation::pending_write prepared;
-    prepared.stream = stream;
-    prepared.first_offset = first_offset;
-    prepared.prefix = std::move(prefix);
-    prepared.body = std::move(body);
-    prepared.fin = fin;
-    prepared.legacy_budget = legacy_budget;
-    prepared.service = priority;
-    prepared.header_writer = writer;
-    impl_->pending.emplace_back(std::move(prepared));
+    if (!impl_->free_pending.empty())
+    {
+        impl_->pending.splice(impl_->pending.end(), impl_->free_pending,
+            impl_->free_pending.begin());
+    }
+    else
+    {
+        impl_->pending.emplace_back();
+    }
     auto& pending = impl_->pending.back();
+    pending.stream = stream;
+    pending.first_offset = first_offset;
+    pending.prefix = std::move(prefix);
+    pending.body = std::move(body);
+    pending.cursor = 0U;
+    pending.chunk_end = 0U;
+    pending.legacy_budget = legacy_budget;
+    pending.fin = fin;
+    pending.fin_emitted = false;
+    pending.service = priority;
+    pending.header_writer = writer;
+    pending.cached_fixed_header = 0U;
+    pending.cached_offset_width = 0xffU;
     pending.position = std::prev(impl_->pending.end());
     if (found == impl_->priorities.end())
         impl_->defaults.push_back({stream, 3U, true, &pending});
@@ -831,7 +872,15 @@ void quic_stream_scheduler::finish_packet_selection(bool committed)
             if (reservation.pending)
                 ++impl_->committed_pending_progress;
             if (reservation.owner_complete)
-                impl_->pending.erase(reservation.pending->position);
+            {
+                auto it = reservation.pending->position;
+                it->body.reset();
+                it->prefix.clear();
+                if (impl_->free_pending.size() < 64U)
+                    impl_->free_pending.splice(impl_->free_pending.end(), impl_->pending, it);
+                else
+                    impl_->pending.erase(it);
+            }
         }
     impl_->reservations.clear();
     impl_->selection_active = false;

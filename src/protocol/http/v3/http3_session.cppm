@@ -147,6 +147,8 @@ export struct http3_response
             body.clear();
         if (shared_body)
             shared_body.reset();
+        if (prepared_shared_wire)
+            prepared_shared_wire.reset();
         if (body_source)
             body_source.reset();
         if (!trailers.empty())
@@ -168,6 +170,8 @@ export struct http3_response
             body.clear();
         if (shared_body)
             shared_body.reset();
+        if (prepared_shared_wire)
+            prepared_shared_wire.reset();
         if (body_stream)
             body_stream.reset();
         if (body_source)
@@ -182,6 +186,11 @@ export struct http3_response
     /// content across responses while the session builds the wire image.
     /// `body`, `shared_body`, and `body_source` are mutually exclusive.
     std::shared_ptr<const std::string> shared_body;
+    /// Optional immutable pre-framed HTTP/3 wire image (HEADERS + DATA frame
+    /// header + body) using only static-table QPACK references. When set with
+    /// empty `headers`/`trailers`/`pushes` and non-suppressed body, the server
+    /// session sends it directly as a zero-prefix shared QUIC stream payload.
+    std::shared_ptr<const std::string> prepared_shared_wire;
     /// Explicit opt-in streaming response body.  It is populated only for
     /// `streaming_client_response_handler`; the legacy response API continues
     /// to collect the complete body in `body`.
@@ -480,7 +489,7 @@ private:
         std::vector<std::byte> wire;
         http3_request request;
     };
-    static constexpr std::size_t stateless_wire_cache_slots = 16U;
+    static constexpr std::size_t stateless_wire_cache_slots = 64U;
     std::array<stateless_wire_cache_entry, stateless_wire_cache_slots>
         stateless_wire_cache_{};
     bool stateless_wire_cache_any_{false};

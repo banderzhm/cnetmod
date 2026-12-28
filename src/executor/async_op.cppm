@@ -273,7 +273,7 @@ namespace detail {
 
     inline auto large_udp_datagram_pool() noexcept -> buffer_pool&
     {
-        static auto* const pool = new buffer_pool{65536U, 512U};
+        static auto* const pool = new buffer_pool{65536U, 2048U};
         return *pool;
     }
 
@@ -437,6 +437,14 @@ export auto async_sendto_batch(io_context& ctx, socket& sock,
 /// batch; this never increases an individual datagram's payload or changes
 /// the default async_sendto_batch API.
 export auto async_sendto_segmented_batch(io_context& ctx, socket& sock,
+    std::span<const udp_send_datagram> datagrams, cancel_token& token)
+    -> task<std::expected<std::size_t, std::error_code>>;
+
+/// QUIC-dedicated UDP GSO batch submission (up to 64 datagrams per call).
+/// Assumes the caller owns the socket and has not configured socket-level
+/// UDP_CORK or UDP_SEGMENT overrides, avoiding per-batch getsockopt syscalls.
+/// Falls back to ordinary batch send on unsupported kernel/route errors.
+export auto async_sendto_quic_gso_batch(io_context& ctx, socket& sock,
     std::span<const udp_send_datagram> datagrams, cancel_token& token)
     -> task<std::expected<std::size_t, std::error_code>>;
 #endif

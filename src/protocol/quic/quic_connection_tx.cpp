@@ -805,27 +805,33 @@ auto quic_connection::pack_one_rtt_packet(bool pto_probe,
 
     using scheduled_metadata_entry =
         std::pair<std::size_t, scheduled_stream_frame_metadata>;
-    std::optional<scheduled_metadata_entry> first_scheduled_frame_metadata;
-    std::vector<scheduled_metadata_entry> additional_scheduled_frame_metadata;
+    constexpr std::size_t inline_metadata_capacity = 8U;
+    std::array<scheduled_metadata_entry, inline_metadata_capacity> inline_scheduled_metadata;
+    std::size_t inline_scheduled_metadata_count{};
+    std::vector<scheduled_metadata_entry> overflow_scheduled_metadata;
     const auto remember_scheduled_metadata =
-        [&first_scheduled_frame_metadata, &additional_scheduled_frame_metadata](
+        [&inline_scheduled_metadata, &inline_scheduled_metadata_count,
+         &overflow_scheduled_metadata](
             std::size_t index, scheduled_stream_frame_metadata metadata)
     {
-        if (!first_scheduled_frame_metadata)
-            first_scheduled_frame_metadata.emplace(index, metadata);
+        if (inline_scheduled_metadata_count < inline_metadata_capacity)
+            inline_scheduled_metadata[inline_scheduled_metadata_count++] = {index, metadata};
         else
-            additional_scheduled_frame_metadata.emplace_back(index, metadata);
+            overflow_scheduled_metadata.emplace_back(index, metadata);
     };
     const auto scheduled_metadata_for =
-        [&first_scheduled_frame_metadata, &additional_scheduled_frame_metadata](
+        [&inline_scheduled_metadata, &inline_scheduled_metadata_count,
+         &overflow_scheduled_metadata](
             std::size_t index) -> const scheduled_stream_frame_metadata*
     {
-        if (first_scheduled_frame_metadata &&
-            first_scheduled_frame_metadata->first == index)
-            return std::addressof(first_scheduled_frame_metadata->second);
-        const auto found = std::ranges::find(additional_scheduled_frame_metadata,
+        for (std::size_t i = 0U; i < inline_scheduled_metadata_count; ++i)
+        {
+            if (inline_scheduled_metadata[i].first == index)
+                return std::addressof(inline_scheduled_metadata[i].second);
+        }
+        const auto found = std::ranges::find(overflow_scheduled_metadata,
             index, &scheduled_metadata_entry::first);
-        return found == additional_scheduled_frame_metadata.end()
+        return found == overflow_scheduled_metadata.end()
             ? nullptr
             : std::addressof(found->second);
     };
@@ -906,6 +912,9 @@ auto quic_connection::pack_one_rtt_packet(bool pto_probe,
             }
             else
             {
+                const auto remaining_budget = payload_budget - (selected_size() - header_size);
+                if (remaining_budget < 4U)
+                    break;
                 std::optional<std::size_t> pending_credit;
                 if (credit_sized_ranges)
                 {
@@ -914,7 +923,7 @@ auto quic_connection::pack_one_rtt_packet(bool pto_probe,
                 }
                 auto scheduled = selection_reserved
                     ? impl_->stream_scheduler.take_selected_frame(
-                          payload_budget - (selected_size() - header_size), pending_credit)
+                          remaining_budget, pending_credit)
                     : impl_->take_prioritized_stream_frame();
                 if (!scheduled)
                     break;
