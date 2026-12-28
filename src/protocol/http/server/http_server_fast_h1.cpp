@@ -63,6 +63,7 @@ struct server::h1_fast_conn
     std::uint8_t cached_path_len{};
     std::uint8_t cached_method{0xffU};
     std::uint8_t shard_index{};
+    std::uint8_t enobufs_retries{};
     bool owns_conn_slot{true};
     bool first_packet{true};
     bool recv_active{false};
@@ -246,7 +247,21 @@ struct server::h1_fast_conn
 
         if (result <= 0 || (flags & IORING_CQE_F_BUFFER) == 0)
         {
-            if (result == -ENOBUFS || (result > 0 && (flags & IORING_CQE_F_BUFFER) == 0))
+            if (result == -ENOBUFS)
+            {
+                // Transient provided-buffer exhaustion under high concurrency
+                // (e.g. 500 conns/core on async-32000): re-arm multishot recv
+                // instead of permanently demoting to the coroutine slow path.
+                if (self->enobufs_retries < 4U)
+                {
+                    ++self->enobufs_retries;
+                    if (self->arm_recv())
+                        return;
+                }
+                self->begin_handoff({});
+                return;
+            }
+            if (result > 0 && (flags & IORING_CQE_F_BUFFER) == 0)
             {
                 self->begin_handoff({});
                 return;
@@ -254,6 +269,7 @@ struct server::h1_fast_conn
             self->begin_close();
             return;
         }
+        self->enobufs_retries = 0U;
 
         const auto bid = static_cast<std::uint16_t>(flags >> IORING_CQE_BUFFER_SHIFT);
         const auto view = self->buffers.buffer(bid);
