@@ -70,7 +70,7 @@ export using connection_upgrade_handler_with_headers = std::function<task<void>(
  * CQE callback and seamlessly hand off to a coroutine handler on backpressure
  * or unsupported framing.
  */
-export struct upgraded_stream_ops
+export struct upgraded_stream_vtable
 {
     enum class action : std::uint8_t
     {
@@ -79,11 +79,18 @@ export struct upgraded_stream_ops
         handoff = 2,
     };
 
-    void* state{};
     action (*on_data)(void* state, int fd, std::span<std::byte> chunk) noexcept{};
     void (*take_handoff)(void* state, std::string& initial, std::string& pending_send){};
     connection_upgrade_handler_with_headers (*take_fallback)(void* state){};
     void (*destroy)(void* state) noexcept{};
+};
+
+export struct upgraded_stream_ops
+{
+    using action = upgraded_stream_vtable::action;
+
+    void* state{};
+    const upgraded_stream_vtable* vtable{};
 };
 
 /**

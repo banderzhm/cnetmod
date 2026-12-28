@@ -287,6 +287,16 @@ public:
     auto try_write_direct(const_buffer buf) noexcept
         -> std::expected<direct_write_status, std::error_code>;
 
+    /// Synchronous non-blocking fast path for a small gather (<= 16 KiB total)
+    /// coalesced into a single TLS record and sent immediately.
+    auto try_write_gather_direct(std::span<const const_buffer> buffers) noexcept
+        -> std::expected<direct_write_status, std::error_code>;
+
+    /// Flush any ciphertext remaining in the outbound memory BIO after a
+    /// direct_write_status::needs_flush return.
+    auto async_flush(cancel_token& token)
+        -> task<std::expected<void, std::error_code>>;
+
     /// Synchronous non-blocking fast path for reading decrypted bytes when
     /// ciphertext is already buffered in rbio_ or immediately readable from
     /// the socket. Returns >0 bytes, 0 on clean TLS EOF, or std::nullopt on

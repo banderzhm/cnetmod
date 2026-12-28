@@ -192,6 +192,18 @@ namespace {
         /// closed socket whose descriptor number was reused is not written.
         const cnetmod::socket* direct_socket = nullptr;
 
+        auto prepare_write(std::size_t min_size) noexcept -> mutable_buffer
+        {
+            if (capacity_ - end_ < min_size && !make_room(min_size))
+                return {};
+            return mutable_buffer{data_ + end_, capacity_ - end_};
+        }
+
+        void commit_write(std::size_t size) noexcept
+        {
+            end_ += size;
+        }
+
         void consume(std::size_t size) noexcept
         {
             begin_ += std::min(size, end_ - begin_);
@@ -1108,12 +1120,35 @@ auto ssl_stream::async_read(mutable_buffer buffer, cancel_token& token)
                 break;
     #endif
             }
-            auto flushed = co_await flush_wbio(token);
-            engine_mutex_.unlock();
-            if (!flushed)
+            if (!pending_output(wbio_).empty())
             {
-                co_return std::unexpected(flushed.error());
+                auto flushed = co_await flush_wbio(token);
+                if (!flushed)
+                {
+                    engine_mutex_.unlock();
+                    co_return std::unexpected(flushed.error());
+                }
             }
+            engine_mutex_.unlock();
+    #if defined(CNETMOD_PLATFORM_LINUX)
+            if (is_queue_bio(rbio_))
+            {
+                auto* const rq = queue_of(rbio_);
+                auto dst = rq->prepare_write(16640U);
+                if (dst.data != nullptr)
+                {
+                    auto read = co_await cnetmod::async_read(
+                        io_ctx_, sock_, dst, token);
+                    if (!read)
+                        co_return std::unexpected(read.error());
+                    if (*read == 0)
+                        co_return std::unexpected(
+                            std::make_error_code(std::errc::connection_reset));
+                    rq->commit_write(*read);
+                    break;
+                }
+            }
+    #endif
             auto filled = co_await fill_rbio(token);
             if (!filled)
             {
@@ -1265,12 +1300,35 @@ auto ssl_stream::async_write(const_buffer buffer, cancel_token& token)
                 break;
     #endif
             }
-            auto flushed = co_await flush_wbio(token);
-            engine_mutex_.unlock();
-            if (!flushed)
+            if (!pending_output(wbio_).empty())
             {
-                co_return std::unexpected(flushed.error());
+                auto flushed = co_await flush_wbio(token);
+                if (!flushed)
+                {
+                    engine_mutex_.unlock();
+                    co_return std::unexpected(flushed.error());
+                }
             }
+            engine_mutex_.unlock();
+    #if defined(CNETMOD_PLATFORM_LINUX)
+            if (is_queue_bio(rbio_))
+            {
+                auto* const rq = queue_of(rbio_);
+                auto dst = rq->prepare_write(16640U);
+                if (dst.data != nullptr)
+                {
+                    auto read = co_await cnetmod::async_read(
+                        io_ctx_, sock_, dst, token);
+                    if (!read)
+                        co_return std::unexpected(read.error());
+                    if (*read == 0)
+                        co_return std::unexpected(
+                            std::make_error_code(std::errc::connection_reset));
+                    rq->commit_write(*read);
+                    break;
+                }
+            }
+    #endif
             auto filled = co_await fill_rbio(token);
             if (!filled)
             {
@@ -1404,7 +1462,7 @@ auto ssl_stream::try_read_direct(mutable_buffer buffer) noexcept
             return std::optional<std::size_t>{std::nullopt};
         if (!queue_of(wbio_)->readable().empty())
             return std::optional<std::size_t>{std::nullopt};
-        static thread_local std::array<std::byte, 16384U> rx_tmp;
+        static thread_local std::array<std::byte, 16640U> rx_tmp;
         const auto rc = ::recv(
             static_cast<int>(sock_.native_handle()),
             rx_tmp.data(), rx_tmp.size(), MSG_DONTWAIT);
@@ -1479,6 +1537,85 @@ auto ssl_stream::try_write_direct(const_buffer buffer) noexcept
     (void)buffer;
     return direct_write_status::fallback;
 #endif
+}
+
+auto ssl_stream::try_write_gather_direct(
+    std::span<const const_buffer> buffers) noexcept
+    -> std::expected<direct_write_status, std::error_code>
+{
+#if defined(CNETMOD_PLATFORM_LINUX)
+    if (kernel_tls_active_ || direct_socket_bio_ || !is_queue_bio(wbio_) ||
+        !sock_.is_open())
+        return direct_write_status::fallback;
+    std::size_t total = 0U;
+    for (const auto& b : buffers)
+        total += b.size;
+    if (total == 0U)
+        return direct_write_status::completed;
+    if (total > 16384U)
+        return direct_write_status::fallback;
+    if (!engine_mutex_.try_lock())
+        return direct_write_status::fallback;
+    struct unlock_guard
+    {
+        async_mutex& m;
+        ~unlock_guard() noexcept { m.unlock(); }
+    } guard{engine_mutex_};
+    auto* const q = queue_of(wbio_);
+    if (!q->readable().empty())
+        return direct_write_status::fallback;
+    static thread_local std::array<std::byte, 16384U> gather_tmp;
+    std::size_t off = 0U;
+    for (const auto& b : buffers)
+    {
+        if (b.size != 0U)
+        {
+            std::memcpy(gather_tmp.data() + off, b.data, b.size);
+            off += b.size;
+        }
+    }
+    const int ret = SSL_write(ssl_, gather_tmp.data(), static_cast<int>(total));
+    if (ret <= 0)
+    {
+        const int err = SSL_get_error(ssl_, ret);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
+            return direct_write_status::fallback;
+        return std::unexpected(make_ssl_error(err));
+    }
+    auto pending = q->readable();
+    while (!pending.empty())
+    {
+        const auto sent = ::send(
+            static_cast<int>(sock_.native_handle()),
+            pending.data(), pending.size(),
+            MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (sent > 0)
+        {
+            q->consume(static_cast<std::size_t>(sent));
+            pending = q->readable();
+            continue;
+        }
+        if (sent < 0 && errno == EINTR)
+            continue;
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return direct_write_status::needs_flush;
+        return std::unexpected(
+            make_error_code(from_native_error(sent == 0 ? EPIPE : errno)));
+    }
+    return direct_write_status::completed;
+#else
+    (void)buffers;
+    return direct_write_status::fallback;
+#endif
+}
+
+auto ssl_stream::async_flush(cancel_token& token)
+    -> task<std::expected<void, std::error_code>>
+{
+    co_await engine_mutex_.lock();
+    auto flushed = co_await flush_wbio(token);
+    engine_mutex_.unlock();
+    co_return flushed;
 }
 
 auto ssl_stream::async_write_gather(std::span<const const_buffer> buffers,

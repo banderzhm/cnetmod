@@ -440,12 +440,15 @@ struct fast_ws_stream
 auto make_fast_ws_stream(message_handler_fn handler)
     -> http::upgraded_stream_ops
 {
-    return http::upgraded_stream_ops{
-        .state = new fast_ws_stream(std::move(handler)),
+    static constexpr http::upgraded_stream_vtable kVtable{
         .on_data = &fast_ws_stream::on_data,
         .take_handoff = &fast_ws_stream::take_handoff,
         .take_fallback = &fast_ws_stream::take_fallback,
         .destroy = &fast_ws_stream::destroy,
+    };
+    return http::upgraded_stream_ops{
+        .state = new fast_ws_stream(std::move(handler)),
+        .vtable = &kVtable,
     };
 }
 

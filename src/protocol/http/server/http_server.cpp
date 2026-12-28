@@ -3851,9 +3851,21 @@ auto server::handle_h1_tls(socket& client, io_context& io, ssl_stream& ssl,
                 const std::array<const_buffer, 2> parts{
                     const_buffer{pending_responses.data(), pending_responses.size()},
                     const_buffer{body.data(), body.size()}};
-                auto written = co_await ssl.async_write_gather(parts, cancellation);
-                if (!written)
+                const auto direct = ssl.try_write_gather_direct(parts);
+                if (!direct)
                     co_return;
+                if (*direct == ssl_stream::direct_write_status::needs_flush)
+                {
+                    auto flushed = co_await ssl.async_flush(cancellation);
+                    if (!flushed)
+                        co_return;
+                }
+                else if (*direct == ssl_stream::direct_write_status::fallback)
+                {
+                    auto written = co_await ssl.async_write_gather(parts, cancellation);
+                    if (!written)
+                        co_return;
+                }
                 pending_responses.clear();
             }
             else
@@ -3879,19 +3891,32 @@ auto server::handle_h1_tls(socket& client, io_context& io, ssl_stream& ssl,
         }
         if (!pending_responses.empty())
         {
-            auto written = co_await ssl.async_write(const_buffer{
-                                                        pending_responses.data(), pending_responses.size()},
-                cancellation);
-            if (!written)
+            const auto direct = ssl.try_write_direct(const_buffer{
+                pending_responses.data(), pending_responses.size()});
+            if (!direct)
                 co_return;
-            if (*written < pending_responses.size())
+            if (*direct == ssl_stream::direct_write_status::needs_flush)
             {
-                auto remainder = co_await ssl.async_write_all(const_buffer{
-                                                                  pending_responses.data() + *written,
-                                                                  pending_responses.size() - *written},
-                    cancellation);
-                if (!remainder)
+                auto flushed = co_await ssl.async_flush(cancellation);
+                if (!flushed)
                     co_return;
+            }
+            else if (*direct == ssl_stream::direct_write_status::fallback)
+            {
+                auto written = co_await ssl.async_write(const_buffer{
+                                                            pending_responses.data(), pending_responses.size()},
+                    cancellation);
+                if (!written)
+                    co_return;
+                if (*written < pending_responses.size())
+                {
+                    auto remainder = co_await ssl.async_write_all(const_buffer{
+                                                                      pending_responses.data() + *written,
+                                                                      pending_responses.size() - *written},
+                        cancellation);
+                    if (!remainder)
+                        co_return;
+                }
             }
             pending_responses.clear();
         }

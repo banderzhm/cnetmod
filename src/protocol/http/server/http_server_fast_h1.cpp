@@ -59,7 +59,7 @@ struct server::h1_fast_conn
     h1_fast_conn* next{};
     upgraded_stream_ops upgraded_stream{};
     std::unique_ptr<handoff_state> handoff;
-    std::array<char, 24> cached_path{};
+    std::array<char, 16> cached_path{};
     std::uint8_t cached_path_len{};
     std::uint8_t cached_method{0xffU};
     std::uint8_t shard_index{};
@@ -80,9 +80,10 @@ struct server::h1_fast_conn
 
     ~h1_fast_conn()
     {
-        if (upgraded_stream.state && upgraded_stream.destroy)
+        if (upgraded_stream.state && upgraded_stream.vtable &&
+            upgraded_stream.vtable->destroy)
         {
-            upgraded_stream.destroy(upgraded_stream.state);
+            upgraded_stream.vtable->destroy(upgraded_stream.state);
             upgraded_stream = {};
         }
         {
@@ -260,9 +261,10 @@ struct server::h1_fast_conn
         const auto* raw_data = static_cast<const char*>(view.data);
         const auto raw_len = static_cast<std::size_t>(result);
 
-        if (self->upgraded_stream.on_data)
+        if (self->upgraded_stream.vtable)
         {
-            const auto next = self->upgraded_stream.on_data(
+            const auto* vt = self->upgraded_stream.vtable;
+            const auto next = vt->on_data(
                 self->upgraded_stream.state,
                 static_cast<int>(self->client.native_handle()),
                 std::span<std::byte>{raw_bytes, raw_len});
@@ -271,9 +273,8 @@ struct server::h1_fast_conn
             {
                 if (!more && !self->arm_recv())
                 {
-                    auto fallback = self->upgraded_stream.take_fallback(
-                        self->upgraded_stream.state);
-                    self->upgraded_stream.destroy(self->upgraded_stream.state);
+                    auto fallback = vt->take_fallback(self->upgraded_stream.state);
+                    vt->destroy(self->upgraded_stream.state);
                     self->upgraded_stream = {};
                     self->begin_handoff({}, {},
                         request_context::connection_upgrade_state{
@@ -288,12 +289,10 @@ struct server::h1_fast_conn
             }
             std::string h_initial;
             std::string h_pending;
-            if (self->upgraded_stream.take_handoff)
-                self->upgraded_stream.take_handoff(
-                    self->upgraded_stream.state, h_initial, h_pending);
-            auto fallback = self->upgraded_stream.take_fallback(
-                self->upgraded_stream.state);
-            self->upgraded_stream.destroy(self->upgraded_stream.state);
+            if (vt->take_handoff)
+                vt->take_handoff(self->upgraded_stream.state, h_initial, h_pending);
+            auto fallback = vt->take_fallback(self->upgraded_stream.state);
+            vt->destroy(self->upgraded_stream.state);
             self->upgraded_stream = {};
             self->begin_handoff(
                 std::move(h_initial),
@@ -405,15 +404,15 @@ struct server::h1_fast_conn
                 request_context rctx(self->uring, self->client, tl_parser, tl_resp, std::move(rp));
                 rctx.enable_connection_upgrade(&fast_stream_out);
                 matched_route->sync_handler(rctx);
-                if (fast_stream_out.on_data != nullptr)
+                if (fast_stream_out.vtable != nullptr)
                 {
                     if (tl_parser.version() != http_version::http_1_1 ||
                         tl_resp.status_code() != status::switching_protocols ||
                         !tl_resp.body().empty() || tl_resp.body_source() ||
                         tl_resp.is_streamed())
                     {
-                        if (fast_stream_out.state && fast_stream_out.destroy)
-                            fast_stream_out.destroy(fast_stream_out.state);
+                        if (fast_stream_out.state && fast_stream_out.vtable->destroy)
+                            fast_stream_out.vtable->destroy(fast_stream_out.state);
                         self->buffers.release(bid);
                         self->begin_close();
                         return;
@@ -436,15 +435,17 @@ struct server::h1_fast_conn
         }
         catch (...)
         {
-            if (fast_stream_out.state && fast_stream_out.destroy)
-                fast_stream_out.destroy(fast_stream_out.state);
+            if (fast_stream_out.state && fast_stream_out.vtable &&
+                fast_stream_out.vtable->destroy)
+                fast_stream_out.vtable->destroy(fast_stream_out.state);
             self->buffers.release(bid);
             self->begin_close();
             return;
         }
 
-        if (fast_stream_out.on_data != nullptr)
+        if (fast_stream_out.vtable != nullptr)
         {
+            const auto* vt = fast_stream_out.vtable;
             tl_out.clear();
             tl_resp.append_serialized_to(tl_out);
             self->buffers.release(bid);
@@ -463,8 +464,8 @@ struct server::h1_fast_conn
                     continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK)
                     break;
-                if (fast_stream_out.state && fast_stream_out.destroy)
-                    fast_stream_out.destroy(fast_stream_out.state);
+                if (fast_stream_out.state && vt->destroy)
+                    vt->destroy(fast_stream_out.state);
                 self->begin_close();
                 return;
             }
@@ -474,9 +475,8 @@ struct server::h1_fast_conn
                 self->upgraded_stream = fast_stream_out;
                 if (!more && !self->arm_recv())
                 {
-                    auto fallback = self->upgraded_stream.take_fallback(
-                        self->upgraded_stream.state);
-                    self->upgraded_stream.destroy(self->upgraded_stream.state);
+                    auto fallback = vt->take_fallback(self->upgraded_stream.state);
+                    vt->destroy(self->upgraded_stream.state);
                     self->upgraded_stream = {};
                     self->begin_handoff({}, {},
                         request_context::connection_upgrade_state{
@@ -486,8 +486,8 @@ struct server::h1_fast_conn
             }
             std::string rem(tl_out.data() + sent_now, tl_out.size() - sent_now);
             tl_out.clear();
-            auto fallback = fast_stream_out.take_fallback(fast_stream_out.state);
-            fast_stream_out.destroy(fast_stream_out.state);
+            auto fallback = vt->take_fallback(fast_stream_out.state);
+            vt->destroy(fast_stream_out.state);
             self->begin_handoff({}, std::move(rem),
                 request_context::connection_upgrade_state{
                     std::move(fallback), {}});
