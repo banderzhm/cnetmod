@@ -59,6 +59,7 @@ private:
         std::span<std::byte> frame, bool borrowable) noexcept;
     void clear_trusted_input() noexcept;
     void materialize_borrowed();
+    [[nodiscard]] auto single_borrowed() const noexcept -> std::optional<const_buffer>;
     [[nodiscard]] auto gather_borrowed() -> std::span<const const_buffer>;
     void clear_borrowed() noexcept;
     [[nodiscard]] auto borrowed_count() const noexcept -> std::size_t;

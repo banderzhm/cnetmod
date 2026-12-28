@@ -183,6 +183,13 @@ void message_writer::materialize_borrowed()
     clear_borrowed();
 }
 
+auto message_writer::single_borrowed() const noexcept -> std::optional<const_buffer>
+{
+    if (first_borrowed_ && additional_borrowed_.empty())
+        return const_buffer{first_borrowed_->encoded};
+    return std::nullopt;
+}
+
 auto message_writer::gather_borrowed() -> std::span<const const_buffer>
 {
     gather_buffers_.clear();
@@ -282,14 +289,14 @@ auto message_writer::send(opcode op, std::span<const std::byte> payload)
     }
     if (!mask_ && payload.size() <= 125U)
     {
-        const auto old_size = output_.size();
-        output_.resize(old_size + 2U + payload.size());
-        output_[old_size] = static_cast<std::byte>(
-            static_cast<std::uint8_t>(op) | 0x80U);
-        output_[old_size + 1U] = static_cast<std::byte>(payload.size());
+        const auto needed = output_.size() + 2U + payload.size();
+        if (output_.capacity() < needed)
+            output_.reserve(std::max<std::size_t>(needed, output_.capacity() * 2U));
+        output_.push_back(static_cast<std::byte>(
+            static_cast<std::uint8_t>(op) | 0x80U));
+        output_.push_back(static_cast<std::byte>(payload.size()));
         if (!payload.empty())
-            std::memcpy(output_.data() + old_size + 2U, payload.data(),
-                payload.size());
+            output_.insert(output_.end(), payload.begin(), payload.end());
         return {};
     }
     append_frame_into(output_, op, payload, mask_);
@@ -334,9 +341,27 @@ auto connection::async_process_messages(message_handler_fn handler,
     };
     std::expected<void, std::error_code> result;
     std::exception_ptr exception;
-    try
-    {
 #endif
+    auto invoke_handler = [&](opcode op, std::span<const std::byte> payload,
+                              message_writer& w)
+        -> std::expected<void, std::error_code>
+    {
+        try
+        {
+            return handler(op, payload, w);
+        }
+        catch (...)
+        {
+#if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) && defined(IORING_CQE_F_BUFFER) &&             \
+    defined(IORING_CQE_F_MORE)
+            exception = std::current_exception();
+            return std::unexpected(make_error_code(ws_errc::protocol_error));
+#else
+            throw;
+#endif
+        }
+    };
         struct parse_result
         {
             std::size_t consumed{};
@@ -410,7 +435,7 @@ auto connection::async_process_messages(message_handler_fn handler,
                         }
                         writer.trust_input(op, payload,
                             remaining.first(frame_size), true);
-                        const auto handled = handler(op, payload, writer);
+                        const auto handled = invoke_handler(op, payload, writer);
                         writer.clear_trusted_input();
                         if (!handled || writer.error_)
                         {
@@ -521,7 +546,7 @@ auto connection::async_process_messages(message_handler_fn handler,
                         writer.trust_input(message_op, message,
                             remaining.first(frame_size),
                             message.data() == payload.data());
-                        const auto handled = handler(message_op, message, writer);
+                        const auto handled = invoke_handler(message_op, message, writer);
                         writer.clear_trusted_input();
                         if (!handled || writer.error_)
                         {
@@ -612,17 +637,16 @@ auto connection::async_process_messages(message_handler_fn handler,
             }
             if (writer.borrowed_count() != 0)
             {
-                const auto buffers = writer.gather_borrowed();
                 std::expected<void, std::error_code> written;
                 const bool direct_plain_write = !cancel_token_
 #ifdef CNETMOD_HAS_SSL
                     && !secure_
 #endif
                     ;
-                if (buffers.size() == 1)
+                if (const auto single = writer.single_borrowed(); single.has_value())
                 {
-                    const auto* ptr = static_cast<const char*>(buffers.front().data);
-                    const auto len = buffers.front().size;
+                    const auto* ptr = static_cast<const char*>(single->data);
+                    const auto len = single->size;
                     if (direct_plain_write)
                     {
 #if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
@@ -651,7 +675,10 @@ auto connection::async_process_messages(message_handler_fn handler,
                     }
                     writer.clear_borrowed();
                 }
-                else if (writer.queued_size() <= 32768)
+                else
+                {
+                const auto buffers = writer.gather_borrowed();
+                if (writer.queued_size() <= 32768)
                 {
                     // Coalesce small pipelined bursts into one contiguous SEND
                     // instead of submitting a fragmented multi-iovec WRITEV,
@@ -712,6 +739,7 @@ auto connection::async_process_messages(message_handler_fn handler,
                     written = co_await cnetmod::async_write_gather_all(
                         ctx_, sock_, buffers);
                     writer.clear_borrowed();
+                }
                 }
                 if (!written)
                 {
@@ -943,11 +971,6 @@ auto connection::async_process_messages(message_handler_fn handler,
 #if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
     defined(IORING_RECV_MULTISHOT) && defined(IORING_CQE_F_BUFFER) &&             \
     defined(IORING_CQE_F_MORE)
-    }
-    catch (...)
-    {
-        exception = std::current_exception();
-    }
     if (receiver)
     {
         const auto stopped = co_await receiver->async_stop();

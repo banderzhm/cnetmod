@@ -31,6 +31,15 @@ auto io_uring_recv_service::make_receiver(socket& socket)
 auto shared_io_uring_recv_service(io_uring_context& context)
     -> std::shared_ptr<io_uring_recv_service>
 {
+    const auto id = context.instance_id();
+    thread_local std::uint64_t cached_id = 0;
+    thread_local std::weak_ptr<io_uring_recv_service> cached_service;
+    if (cached_id == id)
+    {
+        if (auto existing = cached_service.lock())
+            return existing;
+    }
+
     struct registry
     {
         concurrent_containers::atomic_rw_latch latch;
@@ -47,17 +56,23 @@ auto shared_io_uring_recv_service(io_uring_context& context)
         {
             return entry.second.expired();
         });
-    for (const auto& [id, service] : services.loops)
-        if (id == context.instance_id())
+    for (const auto& [entry_id, service] : services.loops)
+        if (entry_id == id)
             if (auto existing = service.lock())
+            {
+                cached_id = id;
+                cached_service = existing;
                 return existing;
+            }
 
     const auto group = static_cast<std::uint16_t>(
         services.next_group.fetch_add(1, std::memory_order_relaxed));
     auto created = std::make_shared<io_uring_recv_service>(
         context, group, 8192, 256);
     context.retain_owner_resource(created);
-    services.loops.emplace_back(context.instance_id(), created);
+    services.loops.emplace_back(id, created);
+    cached_id = id;
+    cached_service = created;
     return created;
 }
 
