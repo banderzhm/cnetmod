@@ -27,16 +27,20 @@ namespace {
 auto pending_stream_header(std::span<std::byte> output, std::uint64_t stream,
     std::uint64_t offset, std::size_t count, bool fin) -> std::size_t
 {
-    std::size_t used{};
-    const auto append = [&](std::uint64_t value)
+    if (output.empty())
+        return 0U;
+    output[0] = static_cast<std::byte>(
+        0x0aU | (offset != 0U ? 0x04U : 0U) | (fin ? 0x01U : 0U));
+    std::size_t used = 1U;
+    const auto append = [&](std::uint64_t value) noexcept -> bool
     {
         const auto encoded = encode_varint_to(value, output.subspan(used));
-        if (!encoded) return false;
+        if (!encoded)
+            return false;
         used += *encoded;
         return true;
     };
-    const auto type = 0x0aU | (offset != 0U ? 0x04U : 0U) | (fin ? 0x01U : 0U);
-    if (!append(type) || !append(stream) || (offset != 0U && !append(offset)) || !append(count))
+    if (!append(stream) || (offset != 0U && !append(offset)) || !append(count))
         return 0U;
     return used;
 }

@@ -2091,7 +2091,9 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
         // idle and single-packet keep-alive connections hold zero parser/response
         // state (critical for 1M+ held connections and L1/L3 cache locality).
         auto try_sync_fast = [&](const char* raw_data, std::size_t raw_len,
-                                 std::uint64_t& delay_ns_out) -> fast_sync_status
+                                 std::uint64_t& delay_ns_out,
+                                 std::optional<request_context::connection_upgrade_state>& upgrade_out)
+            -> fast_sync_status
         {
             thread_local request_parser tl_parser;
             thread_local response tl_resp(status::ok);
@@ -2167,8 +2169,17 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                 request_context rctx(*cur_io, client, tl_parser, tl_resp, std::move(rp));
                 rctx.enable_connection_upgrade();
                 matched_route->sync_handler(rctx);
-                if (rctx.take_connection_upgrade().has_value())
-                    return fast_sync_status::fallback;
+                if (auto upg = rctx.take_connection_upgrade(); upg.has_value())
+                {
+                    if (tl_parser.version() != http_version::http_1_1 ||
+                        tl_resp.status_code() != status::switching_protocols ||
+                        !tl_resp.body().empty() || tl_resp.body_source() ||
+                        tl_resp.is_streamed())
+                        return fast_sync_status::parse_error;
+                    tl_resp.append_serialized_to(pending_responses);
+                    upgrade_out = std::move(upg);
+                    return fast_sync_status::handled;
+                }
             }
 
             if (tl_resp.body_source() || tl_resp.is_streamed() ||
@@ -2190,10 +2201,12 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                 middlewares_.empty() && migrated_data.empty())
             {
                 std::uint64_t fast_delay_ns = 0U;
+                std::optional<request_context::connection_upgrade_state> fast_upgrade;
                 bool fast_done = false;
                 if (initial_data && initial_len > 0)
                 {
-                    const auto st = try_sync_fast(initial_data, initial_len, fast_delay_ns);
+                    const auto st = try_sync_fast(initial_data, initial_len,
+                        fast_delay_ns, fast_upgrade);
                     if (st == fast_sync_status::parse_error)
                         co_return;
                     if (st == fast_sync_status::handled)
@@ -2226,7 +2239,7 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                         auto data = rd->data();
                         const auto st = try_sync_fast(
                             static_cast<const char*>(data.data), data.size,
-                            fast_delay_ns);
+                            fast_delay_ns, fast_upgrade);
                         if (st == fast_sync_status::parse_error)
                         {
                             rd->release();
@@ -2257,6 +2270,29 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
 #endif
                 if (fast_done)
                 {
+                    if (fast_upgrade)
+                    {
+                        std::string received;
+#if defined(CNETMOD_HAS_IO_URING) &&             \
+    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) &&            \
+    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
+                        co_await stop_recv();
+                        if (recv_stream)
+                            recv_stream->append_buffered_data(received);
+                        recv_stream.reset();
+#endif
+                        auto written = co_await async_write_all(*cur_io, client,
+                            const_buffer{pending_responses.data(),
+                                pending_responses.size()},
+                            cancellation);
+                        if (!written)
+                            co_return;
+                        pending_responses.clear();
+                        co_await fast_upgrade->handler(*cur_io, std::move(client),
+                            std::move(received), std::move(fast_upgrade->headers));
+                        co_return;
+                    }
                     if (fast_delay_ns > 0U)
                         co_await async_sleep_fast(
                             *cur_io, std::chrono::nanoseconds{fast_delay_ns});
@@ -2277,10 +2313,31 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                                 std::size_t size;
                                 uring_overlapped ov{};
                                 std::error_code immediate_err{};
+                                std::size_t immediate_sent{};
                                 bool ready{false};
 
                                 auto await_ready() noexcept -> bool
                                 {
+                                    for (;;)
+                                    {
+                                        const ssize_t n = ::send(fd, data, size,
+                                            MSG_DONTWAIT | MSG_NOSIGNAL);
+                                        if (n >= 0)
+                                        {
+                                            immediate_sent = static_cast<std::size_t>(n);
+                                            ready = true;
+                                            return true;
+                                        }
+                                        const int err = errno;
+                                        if (err == EINTR)
+                                            continue;
+                                        if (err == EAGAIN || err == EWOULDBLOCK)
+                                            break;
+                                        immediate_err = std::error_code(
+                                            err, std::generic_category());
+                                        ready = true;
+                                        return true;
+                                    }
                                     auto* sqe = uring.prepare_sqe();
                                     if (!sqe)
                                     {
@@ -2308,7 +2365,11 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                                     -> std::expected<std::size_t, std::error_code>
                                 {
                                     if (ready)
-                                        return std::unexpected(immediate_err);
+                                    {
+                                        if (immediate_err)
+                                            return std::unexpected(immediate_err);
+                                        return immediate_sent;
+                                    }
                                     if (ov.result < 0)
                                         return std::unexpected(std::error_code(
                                             -ov.result, std::generic_category()));

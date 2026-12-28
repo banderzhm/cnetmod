@@ -475,6 +475,7 @@ public:
     std::deque<scheduled_entry> defaults;
     std::array<std::map<std::uint64_t, std::deque<entry>>, 8> frames;
     std::array<std::deque<std::uint64_t>, 8> ready;
+    std::uint8_t ready_mask{};
     priority_service_budget budget;
     pending_list pending;
     std::uint64_t committed_pending_progress{};
@@ -494,10 +495,7 @@ auto quic_stream_scheduler::operator=(quic_stream_scheduler&&) noexcept
 
 auto quic_stream_scheduler::empty() const noexcept -> bool
 {
-    return impl_->defaults.empty() && std::ranges::none_of(impl_->ready, [](const auto& streams)
-                                          {
-                                              return !streams.empty();
-                                          });
+    return impl_->defaults.empty() && impl_->ready_mask == 0U;
 }
 
 auto quic_stream_scheduler::size() const noexcept -> std::size_t
@@ -525,7 +523,10 @@ void quic_stream_scheduler::enqueue(std::uint64_t stream, quic_send_frame frame)
     auto& frames = impl_->frames[priority->second.urgency][stream];
     frame.set_priority(priority->second.urgency, priority->second.incremental);
     if (frames.empty())
+    {
         impl_->ready[priority->second.urgency].push_back(stream);
+        impl_->ready_mask |= static_cast<std::uint8_t>(1U << priority->second.urgency);
+    }
     frames.push_back(std::move(frame));
 }
 
@@ -540,9 +541,7 @@ auto quic_stream_scheduler::take() -> std::optional<scheduled_quic_frame>
     }
     for (;;)
     {
-        std::uint8_t custom_mask = 0U;
-        for (std::size_t urgency{}; urgency < 8U; ++urgency)
-            custom_mask |= static_cast<std::uint8_t>(!impl_->ready[urgency].empty()) << urgency;
+        const std::uint8_t custom_mask = impl_->ready_mask;
         if (custom_mask == 0U)
         {
             if (impl_->defaults.empty())
@@ -590,6 +589,8 @@ auto quic_stream_scheduler::take() -> std::optional<scheduled_quic_frame>
             }
             return scheduled_quic_frame{stream, urgency, false, std::move(frame)};
         }
+        if (streams.empty())
+            impl_->ready_mask &= static_cast<std::uint8_t>(~(1U << urgency));
         impl_->budget.restore(urgency);
     }
 }
@@ -630,7 +631,10 @@ void quic_stream_scheduler::enqueue_shared_write(std::uint64_t stream,
     {
         auto& queue = impl_->frames[priority.urgency][stream];
         if (queue.empty())
+        {
             impl_->ready[priority.urgency].push_back(stream);
+            impl_->ready_mask |= static_cast<std::uint8_t>(1U << priority.urgency);
+        }
         queue.emplace_back(&pending);
     }
 }
@@ -657,9 +661,7 @@ auto quic_stream_scheduler::take_selected_frame(std::size_t frame_budget,
         impl_->reservations.reserve(std::max(std::size_t{16}, impl_->reservations.size() * 2U));
     for (;;)
     {
-        std::uint8_t custom_mask = 0U;
-        for (std::size_t urgency{}; urgency < 8U; ++urgency)
-            custom_mask |= static_cast<std::uint8_t>(!impl_->ready[urgency].empty()) << urgency;
+        const std::uint8_t custom_mask = impl_->ready_mask;
         priority_service_budget budget_before{};
         std::uint8_t urgency = 3U;
         bool default_fifo = true;
@@ -707,6 +709,8 @@ auto quic_stream_scheduler::take_selected_frame(std::size_t frame_budget,
                 }
                 if (!entry)
                 {
+                    if (streams.empty())
+                        impl_->ready_mask &= static_cast<std::uint8_t>(~(1U << urgency));
                     impl_->budget = budget_before;
                     continue;
                 }
@@ -768,7 +772,11 @@ auto quic_stream_scheduler::take_selected_frame(std::size_t frame_budget,
                     streams.push_front(stream);
             }
             else
+            {
                 impl_->frames[urgency].erase(found_it);
+                if (streams.empty())
+                    impl_->ready_mask &= static_cast<std::uint8_t>(~(1U << urgency));
+            }
         }
         impl_->reservations.push_back(reservation);
         return scheduled_quic_frame{stream, urgency, default_fifo, std::move(frame)};
@@ -808,6 +816,7 @@ void quic_stream_scheduler::rollback_selected_frame(scheduled_quic_frame frame)
         if (reservation.popped)
             impl_->frames[frame.urgency][frame.stream].push_front(std::move(restored));
         streams.push_front(frame.stream);
+        impl_->ready_mask |= static_cast<std::uint8_t>(1U << frame.urgency);
     }
     impl_->budget = reservation.budget_before;
 }
@@ -838,7 +847,10 @@ void quic_stream_scheduler::requeue(scheduled_quic_frame frame)
     }
     auto& frames = impl_->frames[frame.urgency][frame.stream];
     if (frames.empty())
+    {
         impl_->ready[frame.urgency].push_front(frame.stream);
+        impl_->ready_mask |= static_cast<std::uint8_t>(1U << frame.urgency);
+    }
     frames.push_front(std::move(frame.frame));
 }
 
@@ -875,6 +887,8 @@ void quic_stream_scheduler::set_priority(std::uint64_t stream,
         auto frames = std::move(pending->second);
         impl_->frames[old.urgency].erase(pending);
         std::erase(impl_->ready[old.urgency], stream);
+        if (impl_->ready[old.urgency].empty())
+            impl_->ready_mask &= static_cast<std::uint8_t>(~(1U << old.urgency));
         for (auto& frame : frames)
         {
             frame.set_priority(3U, false);
@@ -901,6 +915,8 @@ void quic_stream_scheduler::set_priority(std::uint64_t stream,
         moved = std::move(pending->second);
         impl_->frames[old.urgency].erase(pending);
         std::erase(impl_->ready[old.urgency], stream);
+        if (impl_->ready[old.urgency].empty())
+            impl_->ready_mask &= static_cast<std::uint8_t>(~(1U << old.urgency));
     }
     else
     {
@@ -924,7 +940,10 @@ void quic_stream_scheduler::set_priority(std::uint64_t stream,
     destination.insert(destination.end(), std::make_move_iterator(moved.begin()),
         std::make_move_iterator(moved.end()));
     if (was_empty && !destination.empty())
+    {
         impl_->ready[urgency].push_back(stream);
+        impl_->ready_mask |= static_cast<std::uint8_t>(1U << urgency);
+    }
 }
 
 void quic_stream_scheduler::retire_stream(std::uint64_t stream) noexcept
@@ -950,6 +969,8 @@ void quic_stream_scheduler::discard_early_data() noexcept
             else
                 ++frame;
         }
+        if (impl_->ready[urgency].empty())
+            impl_->ready_mask &= static_cast<std::uint8_t>(~(1U << urgency));
     }
 }
 
