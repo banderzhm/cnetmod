@@ -69,6 +69,7 @@ namespace {
     struct worker_cached_handles
     {
         std::shared_ptr<const cached_static_file> source;
+        std::shared_ptr<const std::string> local_content;
         std::shared_ptr<const std::string> local_wire;
         std::shared_ptr<const qpack_static_response_headers> local_headers;
     };
@@ -204,21 +205,7 @@ namespace {
         -> std::expected<void, std::error_code>
     {
         response.status = status::ok;
-        if (method != http_method::HEAD && resource.size > 0 &&
-            response.headers.empty())
-        {
-            if (local && local->local_wire)
-            {
-                response.prepared_shared_wire = local->local_wire;
-                return {};
-            }
-            if (resource.prepared_wire)
-            {
-                response.prepared_shared_wire = resource.prepared_wire;
-                return {};
-            }
-        }
-        const auto& content = resource.content;
+        const auto& content = (local && local->local_content) ? local->local_content : resource.content;
         const auto& headers = (local && local->local_headers) ? local->local_headers : resource.encoded_headers;
         // Decide before constructing fields: a resource-only response uses
         // the cached block without allocating a temporary header map.
@@ -226,10 +213,18 @@ namespace {
         if (content && headers && response.headers.empty())
         {
             response.static_headers = headers;
+            if (method != http_method::HEAD && resource.size > 0)
+            {
+                if (local && local->local_wire)
+                    response.prepared_shared_wire = local->local_wire;
+                else if (resource.prepared_wire)
+                    response.prepared_shared_wire = resource.prepared_wire;
+            }
         }
         else
         {
             response.static_headers.reset();
+            response.prepared_shared_wire.reset();
             response.headers.emplace("content-type", resource.mime_type);
             response.headers.emplace("content-length", std::to_string(resource.size));
             response.headers.emplace("vary", "Accept-Encoding");
@@ -439,6 +434,9 @@ auto serve_dir(static_file_options options) -> static_file_handler
                         worker_static_holder{entry_ptr, *entry_ptr->prepared_wire});
                     worker_cached_handles h;
                     h.source = entry_ptr;
+                    if (entry_ptr->content)
+                        h.local_content = std::shared_ptr<const std::string>(
+                            holder, entry_ptr->content.get());
                     h.local_wire = std::shared_ptr<const std::string>(
                         holder, std::addressof(holder->wire));
                     if (entry_ptr->encoded_headers)
