@@ -289,14 +289,14 @@ auto message_writer::send(opcode op, std::span<const std::byte> payload)
     }
     if (!mask_ && payload.size() <= 125U)
     {
-        const auto needed = output_.size() + 2U + payload.size();
-        if (output_.capacity() < needed)
-            output_.reserve(std::max<std::size_t>(needed, output_.capacity() * 2U));
-        output_.push_back(static_cast<std::byte>(
-            static_cast<std::uint8_t>(op) | 0x80U));
-        output_.push_back(static_cast<std::byte>(payload.size()));
+        const auto old_size = output_.size();
+        output_.resize(old_size + 2U + payload.size());
+        output_[old_size] = static_cast<std::byte>(
+            static_cast<std::uint8_t>(op) | 0x80U);
+        output_[old_size + 1U] = static_cast<std::byte>(payload.size());
         if (!payload.empty())
-            output_.insert(output_.end(), payload.begin(), payload.end());
+            std::memcpy(output_.data() + old_size + 2U, payload.data(),
+                payload.size());
         return {};
     }
     append_frame_into(output_, op, payload, mask_);

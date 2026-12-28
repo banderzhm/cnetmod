@@ -3455,8 +3455,17 @@ auto server::handle_h1_tls(socket& client, io_context& io, ssl_stream& ssl,
     response resp(status::ok);
     std::string pending_responses;
     request_parser parser;
-    std::array<std::byte, 8192> buf;
+    // Match the RFC 8446 maximum TLS record plaintext size (16 KiB) so a
+    // single decrypted record (e.g. 10 KiB POST /echo) finishes in one read.
+    std::array<std::byte, 16384> buf;
     bool parse_buffered_request = false;
+    const router::route_entry* cached_route = nullptr;
+    const endpoint* cached_matched = nullptr;
+    std::optional<http_method> cached_method;
+    std::string cached_path;
+    std::string cached_param_key;
+    std::string cached_param_val;
+    bool cached_has_param = false;
     auto configure_stream_writer = [&ssl, &pending_responses](
                                        request_context& context)
     {
@@ -3524,46 +3533,85 @@ auto server::handle_h1_tls(socket& client, io_context& io, ssl_stream& ssl,
         };
 
         while (!parser.headers_ready())
-            if (!(co_await receive_more()))
+        {
+            auto rd = co_await ssl.async_read(
+                mutable_buffer{buf.data(), buf.size()}, cancellation);
+            if (!rd || *rd == 0)
                 co_return;
+            if (!parser.consume(reinterpret_cast<const char*>(buf.data()), *rd))
+                co_return;
+        }
 
         auto uri = parser.uri();
         auto qpos = uri.find('?');
         auto path = (qpos != std::string_view::npos) ? uri.substr(0, qpos) : uri;
+        const auto parsed_method = parser.method_enum();
 
-        // Borrow the route: the synchronous fast path calls the router's
-        // handler in place (as HTTP/2 does) instead of copying two
-        // std::function objects per request.
-        auto mr = router_.match_borrowed(parser.method(), path);
+        const router::route_entry* matched_route = nullptr;
+        route_params rp;
+        if (cached_route != nullptr &&
+            parsed_method.has_value() &&
+            parsed_method == cached_method &&
+            path == cached_path)
+        {
+            matched_route = cached_route;
+            rp.matched = cached_matched;
+            if (cached_has_param)
+            {
+                rp.inline_named[0] = {cached_param_key, cached_param_val};
+                rp.inline_count = 1U;
+            }
+        }
+        else
+        {
+            auto mr = parsed_method
+                ? router_.match_borrowed(*parsed_method, path)
+                : router_.match_borrowed(parser.method(), path);
+            if (mr)
+            {
+                matched_route = mr->route;
+                rp = std::move(mr->params);
+                if (parsed_method.has_value() &&
+                    rp.inline_count <= 1U && rp.named.empty() &&
+                    rp.wildcard.empty())
+                {
+                    cached_route = matched_route;
+                    cached_matched = rp.matched;
+                    cached_method = parsed_method;
+                    cached_path.assign(path);
+                    cached_has_param = (rp.inline_count == 1U);
+                    if (cached_has_param)
+                    {
+                        cached_param_key.assign(rp.inline_named[0].key);
+                        cached_param_val.assign(rp.inline_named[0].value);
+                    }
+                }
+            }
+        }
 
         resp.reset(status::ok, parser.version());
         if (response_headers_.emit_server)
             resp.set_header("Server", "cnetmod");
         if (response_headers_.emit_date)
             resp.set_cached_date_header(date_cache_.get());
-        route_params rp;
         const sync_handler_fn* sync_route = nullptr;
         std::optional<handler_fn> owned_handler;
 
-        if (mr)
-        {
-            if (mr->route->sync_handler)
-                sync_route = &mr->route->sync_handler;
-            rp = std::move(mr->params);
-        }
+        if (matched_route && matched_route->sync_handler)
+            sync_route = &matched_route->sync_handler;
         // Asynchronous handlers and middleware chains take a mutable copy;
         // it is materialised only when one of those paths needs it.
         auto handler_for_chain = [&]() -> handler_fn&
         {
             if (!owned_handler)
-                owned_handler.emplace(mr ? mr->route->handler
-                                         : detail::unmatched_route_handler(router_, path));
+                owned_handler.emplace(matched_route ? matched_route->handler
+                                                    : detail::unmatched_route_handler(router_, path));
             return *owned_handler;
         };
 
-        if (mr && mr->route->request_stream)
+        if (matched_route && matched_route->request_stream)
         {
-            const auto options = *mr->route->request_stream;
+            const auto options = *matched_route->request_stream;
             auto body_stream = std::make_shared<request_body_stream>(
                 options.chunk_capacity, options.max_bytes);
             request_context rctx(io, client, parser, resp, std::move(rp),
@@ -3613,8 +3661,14 @@ auto server::handle_h1_tls(socket& client, io_context& io, ssl_stream& ssl,
         else
         {
             while (!parser.ready())
-                if (!(co_await receive_more()))
+            {
+                auto rd = co_await ssl.async_read(
+                    mutable_buffer{buf.data(), buf.size()}, cancellation);
+                if (!rd || *rd == 0)
                     co_return;
+                if (!parser.consume(reinterpret_cast<const char*>(buf.data()), *rd))
+                    co_return;
+            }
             request_context rctx(io, client, parser, resp, std::move(rp));
             if (middlewares_.empty() && sync_route)
                 (*sync_route)(rctx);
