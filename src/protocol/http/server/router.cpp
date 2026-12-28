@@ -866,9 +866,22 @@ auto request_context::can_upgrade_connection() const noexcept -> bool
     return connection_upgrade_enabled_ && !body_stream_;
 }
 
-void request_context::enable_connection_upgrade() noexcept
+auto request_context::can_upgrade_fast_stream() const noexcept -> bool
+{
+    return fast_upgrade_sink_ != nullptr && connection_upgrade_enabled_ && !body_stream_;
+}
+
+void request_context::upgrade_fast_stream(upgraded_stream_ops ops) noexcept
+{
+    if (fast_upgrade_sink_)
+        *fast_upgrade_sink_ = ops;
+}
+
+void request_context::enable_connection_upgrade(
+    upgraded_stream_ops* fast_sink) noexcept
 {
     connection_upgrade_enabled_ = true;
+    fast_upgrade_sink_ = fast_sink;
 }
 
 auto request_context::take_connection_upgrade()

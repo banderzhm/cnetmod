@@ -224,7 +224,8 @@ auto accept_message_upgrade(http::request_context& request,
     if (!handler)
         return std::unexpected(
             std::make_error_code(std::errc::invalid_argument));
-    auto accept_key = validate_upgrade_request(request);
+    std::array<char, 28> accept_buf{};
+    auto accept_key = detail::validate_upgrade_request_into(request, accept_buf);
     if (!accept_key)
         return std::unexpected(accept_key.error());
 
@@ -235,6 +236,13 @@ auto accept_message_upgrade(http::request_context& request,
     response.set_header("Sec-WebSocket-Accept", *accept_key);
     if (!subprotocol.empty())
         response.set_header("Sec-WebSocket-Protocol", subprotocol);
+
+    if (request.can_upgrade_fast_stream())
+    {
+        request.upgrade_fast_stream(
+            detail::make_fast_ws_stream(std::move(handler)));
+        return {};
+    }
 
     request.upgrade_connection(
         [handler = std::move(handler)](

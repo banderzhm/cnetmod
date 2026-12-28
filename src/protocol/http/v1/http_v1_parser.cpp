@@ -239,11 +239,19 @@ auto request_parser::take_header_snapshot() -> request_header_snapshot
 
 auto request_parser::body() const noexcept -> std::string_view
 {
+    if (borrowed_body_size_ != 0U)
+        return {buf_.data() + borrowed_body_offset_, borrowed_body_size_};
     return body_;
 }
 
 auto request_parser::take_body_chunk() -> std::string
 {
+    if (borrowed_body_size_ != 0U)
+    {
+        std::string chunk(buf_.data() + borrowed_body_offset_, borrowed_body_size_);
+        borrowed_body_offset_ = borrowed_body_size_ = 0;
+        return chunk;
+    }
     auto chunk = std::move(body_);
     body_.clear();
     return chunk;
@@ -294,6 +302,7 @@ void request_parser::reset_message_state() noexcept
     headers_.clear();
     headers_materialized_ = false;
     body_.clear();
+    borrowed_body_offset_ = borrowed_body_size_ = 0;
     state_ = state::request_line;
     header_bytes_ = body_bytes_remaining_ = body_bytes_received_ = 0;
     header_end_ = 0;
@@ -561,7 +570,6 @@ auto request_parser::prepare_body() -> bool
         if (n > max_body_size)
             return false;
         body_bytes_remaining_ = n;
-        body_.reserve(n);
         return true;
     }
     return false;
@@ -619,6 +627,8 @@ auto request_parser::consume(const char* data, std::size_t len)
         read_pos_ == buf_.size())
     {
         const auto take = std::min(len, body_bytes_remaining_);
+        if (body_.capacity() < body_bytes_received_ + body_bytes_remaining_)
+            body_.reserve(body_bytes_received_ + body_bytes_remaining_);
         body_.append(data, take);
         body_bytes_received_ += take;
         body_bytes_remaining_ -= take;
@@ -701,7 +711,19 @@ auto request_parser::consume(const char* data, std::size_t len)
                 const auto readable = readable_buffer();
                 const auto take =
                     std::min(readable.size(), body_bytes_remaining_);
-                body_.append(readable.data(), take);
+                if (body_.empty() && take == body_bytes_remaining_)
+                {
+                    // Single-buffer complete Content-Length body: borrow
+                    // directly from buf_ with zero heap allocation or copy.
+                    borrowed_body_offset_ = read_pos_;
+                    borrowed_body_size_ = take;
+                }
+                else
+                {
+                    if (body_.capacity() < body_bytes_received_ + body_bytes_remaining_)
+                        body_.reserve(body_bytes_received_ + body_bytes_remaining_);
+                    body_.append(readable.data(), take);
+                }
                 body_bytes_received_ += take;
                 read_pos_ += take;
                 body_bytes_remaining_ -= take;
@@ -926,7 +948,6 @@ auto response_parser::prepare_body() -> bool
         if (n > max_body_size)
             return false;
         body_bytes_remaining_ = n;
-        body_.reserve(n);
         return true;
     }
     return false;

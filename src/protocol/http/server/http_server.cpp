@@ -803,9 +803,20 @@ struct server::conn_count_guard
     conn_count_guard(conn_count_guard&& other) noexcept
         : counter(std::exchange(other.counter, nullptr)) {}
 
+    void release() noexcept { counter = nullptr; }
+
     conn_count_guard(const conn_count_guard&) = delete;
     auto operator=(const conn_count_guard&) -> conn_count_guard& = delete;
 };
+
+auto server::current_connection_shard_index() noexcept -> std::uint8_t
+{
+    static std::atomic<std::uint32_t> next_worker{0U};
+    thread_local const std::uint8_t idx = static_cast<std::uint8_t>(
+        next_worker.fetch_add(1U, std::memory_order_relaxed) &
+        (server::connection_shard_count - 1U));
+    return idx;
+}
 
 /**
  * @brief Tracks a socket only while its owning coroutine can use it.
@@ -823,17 +834,9 @@ struct server::connection_registration
     connection_registration* next{};
     std::uint8_t shard_index{};
 
-    static auto current_shard_index() noexcept -> std::uint8_t
-    {
-        static std::atomic<std::uint32_t> next_worker{0U};
-        thread_local const std::uint8_t idx = static_cast<std::uint8_t>(
-            next_worker.fetch_add(1U, std::memory_order_relaxed) &
-            (server::connection_shard_count - 1U));
-        return idx;
-    }
-
     connection_registration(server& server, socket& connection) noexcept
-        : owner(server), client(connection), shard_index(current_shard_index())
+        : owner(server), client(connection),
+          shard_index(server::current_connection_shard_index())
     {
         auto& shard = owner.connection_shards_[shard_index];
         concurrent_containers::exclusive_latch_guard lock{shard.latch};
@@ -1170,8 +1173,9 @@ void server::stop()
 
 void server::abort_connections() noexcept
 {
-    for (auto& shard : connection_shards_)
+    for (std::size_t i = 0; i < connection_shards_.size(); ++i)
     {
+        auto& shard = connection_shards_[i];
         concurrent_containers::exclusive_latch_guard lock{shard.latch};
         shard.aborted = true;
         for (auto* connection = shard.head; connection; connection = connection->next)
@@ -1187,6 +1191,7 @@ void server::abort_connections() noexcept
             connection->write_cancellation.cancel();
             connection->client.shutdown_both();
         }
+        abort_fast_h1_shard(i);
     }
 }
 
@@ -1361,6 +1366,17 @@ auto server::run_accept_shard(tcp::acceptor& listener, io_context& owner,
 
         auto admit = [&](socket client, conn_count_guard slot)
         {
+#if defined(CNETMOD_HAS_IO_URING) &&             \
+    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) &&            \
+    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
+            if (auto* service = recv_services_->find(owner);
+                service && try_admit_fast_h1(owner, client, &service->buffers()))
+            {
+                slot.release();
+                return;
+            }
+#endif
             spawn_guarded<report_connection_failure>(owner,
                 handle_connection(
                     std::move(client), owner, std::move(slot)));
@@ -1527,6 +1543,76 @@ auto server::handle_connection(socket client, io_context& io,
     co_await handle_h1_clear(
         client, io, std::move(peek_buf), peek_len,
         registration.cancellation);
+}
+
+void server::spawn_handoff_from_fast(
+    socket client, io_context& io,
+    std::string initial_bytes,
+    std::string pending_send,
+    std::optional<request_context::connection_upgrade_state> upgrade)
+{
+    spawn_guarded<report_connection_failure>(io,
+        handle_connection_from_fast(
+            std::move(client), io,
+            conn_count_guard{active_connections_, std::adopt_lock},
+            std::move(initial_bytes), std::move(pending_send),
+            std::move(upgrade)));
+}
+
+auto server::handle_connection_from_fast(
+    socket client, io_context& io, conn_count_guard /* ownership */,
+    std::string initial_bytes,
+    std::string pending_send,
+    std::optional<request_context::connection_upgrade_state> upgrade)
+    -> task<void>
+{
+    connection_registration registration{*this, client};
+
+    if (!pending_send.empty())
+    {
+        auto written = co_await async_write_all(io, client,
+            const_buffer{pending_send.data(), pending_send.size()},
+            registration.cancellation);
+        if (!written)
+            co_return;
+        pending_send.clear();
+    }
+
+    if (upgrade)
+    {
+        co_await upgrade->handler(io, std::move(client),
+            std::move(initial_bytes), std::move(upgrade->headers));
+        co_return;
+    }
+
+    constexpr std::string_view h2_client_magic =
+        "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    if (!initial_bytes.empty() && initial_bytes[0] == 'P')
+    {
+        while (initial_bytes.size() < h2_client_magic.size() &&
+            h2_client_magic.starts_with(initial_bytes))
+        {
+            std::array<std::byte, 64> tmp;
+            auto rd = co_await async_read(io, client,
+                mutable_buffer{tmp.data(), tmp.size()},
+                registration.cancellation);
+            if (!rd || *rd == 0)
+                co_return;
+            initial_bytes.append(reinterpret_cast<const char*>(tmp.data()), *rd);
+        }
+        if (initial_bytes.size() >= h2_client_magic.size() &&
+            std::string_view{initial_bytes}.starts_with(h2_client_magic))
+        {
+            (void)client.apply_options({.non_blocking = false, .no_delay = true});
+            co_await handle_h2(client, io,
+                std::as_bytes(std::span{initial_bytes}),
+                registration.cancellation, registration.write_cancellation);
+            co_return;
+        }
+    }
+
+    co_await handle_h1_clear_slow(client, io, nullptr, 0U, nullptr,
+        std::move(initial_bytes), false, registration.cancellation);
 }
 
 auto server::make_h2_streaming_handler(io_context& io, socket& client)

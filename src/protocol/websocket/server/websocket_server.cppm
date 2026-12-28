@@ -130,6 +130,11 @@ export auto accept_message_upgrade(http::request_context& request,
     message_handler_fn handler, std::string_view subprotocol = {})
     -> std::expected<void, std::error_code>;
 
+namespace detail {
+    auto make_fast_ws_stream(message_handler_fn handler)
+        -> http::upgraded_stream_ops;
+}
+
 // =============================================================================
 // ws::server
 // =============================================================================

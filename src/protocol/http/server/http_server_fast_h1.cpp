@@ -1,0 +1,626 @@
+module;
+
+#include <cnetmod/config.hpp>
+
+#if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING)
+    #include <cerrno>
+    #include <cstring>
+    #include <liburing.h>
+    #include <sys/socket.h>
+#endif
+
+module cnetmod.protocol.http;
+
+import std;
+import cnetmod.protocol.http.semantics;
+import :parser;
+import :request;
+import :response;
+import :router;
+import :server;
+import cnetmod.core.socket;
+import cnetmod.io.io_context;
+import cnetmod.utils.concurrent_containers.atomic_rw_latch;
+
+#if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING)
+import cnetmod.io.platform.io_uring;
+import cnetmod.io.platform.io_uring_buffer_ring;
+#endif
+
+namespace cnetmod::http {
+
+#if defined(CNETMOD_HAS_IO_URING) &&             \
+    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) &&            \
+    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
+
+// Coroutine-free cleartext HTTP/1.1 connection state machine (~176 B per
+// connection vs ~2 KiB for two suspended coroutine frames). Handles 99.9% of
+// synchronous keep-alive / short-lived requests directly in the io_uring CQE
+// callback and seamlessly hands off HTTP/2, WebSocket, async/streaming, or
+// EAGAIN-stalled connections to the full coroutine pipeline.
+struct server::h1_fast_conn
+{
+    struct handoff_state
+    {
+        std::string initial_bytes;
+        std::string pending_send;
+        std::optional<request_context::connection_upgrade_state> upgrade;
+    };
+
+    server& owner;
+    io_uring_context& uring;
+    io_uring_buffer_ring& buffers;
+    socket client;
+    uring_overlapped recv_op{};
+    const router::route_entry* cached_route{};
+    const endpoint* cached_matched{};
+    h1_fast_conn* previous{};
+    h1_fast_conn* next{};
+    upgraded_stream_ops upgraded_stream{};
+    std::unique_ptr<handoff_state> handoff;
+    std::array<char, 24> cached_path{};
+    std::uint8_t cached_path_len{};
+    std::uint8_t cached_method{0xffU};
+    std::uint8_t shard_index{};
+    bool owns_conn_slot{true};
+    bool first_packet{true};
+    bool recv_active{false};
+    std::atomic<bool> closing{false};
+    bool handed_off{false};
+
+    h1_fast_conn(server& srv, io_uring_context& u, io_uring_buffer_ring& b,
+        socket sock) noexcept
+        : owner(srv), uring(u), buffers(b), client(std::move(sock)),
+          shard_index(server::current_connection_shard_index())
+    {
+        recv_op.completion = &on_recv_completion;
+        recv_op.completion_context = this;
+    }
+
+    ~h1_fast_conn()
+    {
+        if (upgraded_stream.state && upgraded_stream.destroy)
+        {
+            upgraded_stream.destroy(upgraded_stream.state);
+            upgraded_stream = {};
+        }
+        {
+            auto& shard = owner.connection_shards_[shard_index];
+            concurrent_containers::exclusive_latch_guard lock{shard.latch};
+            if (previous)
+                previous->next = next;
+            else if (shard.fast_head == this)
+                shard.fast_head = next;
+            if (next)
+                next->previous = previous;
+        }
+        if (owns_conn_slot)
+            owner.active_connections_.fetch_sub(1, std::memory_order_release);
+    }
+
+    auto arm_recv() noexcept -> bool
+    {
+        auto* sqe = uring.prepare_sqe();
+        if (!sqe)
+        {
+            (void)uring.submit();
+            sqe = uring.prepare_sqe();
+        }
+        if (!sqe)
+            return false;
+        ::io_uring_prep_recv_multishot(
+            sqe, static_cast<int>(client.native_handle()), nullptr, 0, 0);
+        sqe->flags |= IOSQE_BUFFER_SELECT;
+        sqe->buf_group = buffers.group_id();
+        ::io_uring_sqe_set_data(sqe, &recv_op);
+        recv_active = true;
+        (void)uring.flush();
+        return true;
+    }
+
+    void cancel_recv() noexcept
+    {
+        if (!recv_active)
+            return;
+        auto* sqe = uring.prepare_sqe();
+        if (!sqe)
+        {
+            (void)uring.submit();
+            sqe = uring.prepare_sqe();
+        }
+        if (sqe)
+        {
+            ::io_uring_prep_cancel(sqe, &recv_op, 0);
+            ::io_uring_sqe_set_data(sqe, nullptr);
+            (void)uring.flush();
+        }
+        else
+        {
+            client.shutdown_both();
+        }
+    }
+
+    void start()
+    {
+        bool aborted = false;
+        {
+            auto& shard = owner.connection_shards_[shard_index];
+            concurrent_containers::exclusive_latch_guard lock{shard.latch};
+            aborted = shard.aborted;
+            if (!aborted)
+            {
+                next = shard.fast_head;
+                if (next)
+                    next->previous = this;
+                shard.fast_head = this;
+            }
+        }
+        if (aborted)
+        {
+            delete this;
+            return;
+        }
+        if (!arm_recv())
+        {
+            owns_conn_slot = false;
+            auto sock = std::move(client);
+            auto& srv = owner;
+            auto& u = uring;
+            delete this;
+            srv.spawn_handoff_from_fast(std::move(sock), u, {}, {}, std::nullopt);
+        }
+    }
+
+    void finish_handoff()
+    {
+        owns_conn_slot = false;
+        auto sock = std::move(client);
+        auto st = std::move(handoff);
+        auto& srv = owner;
+        auto& u = uring;
+        delete this;
+        srv.spawn_handoff_from_fast(std::move(sock), u,
+            st ? std::move(st->initial_bytes) : std::string{},
+            st ? std::move(st->pending_send) : std::string{},
+            st ? std::move(st->upgrade) : std::nullopt);
+    }
+
+    void begin_close() noexcept
+    {
+        closing.store(true, std::memory_order_release);
+        if (!recv_active)
+        {
+            delete this;
+            return;
+        }
+        cancel_recv();
+    }
+
+    void begin_handoff(std::string initial, std::string pending_send = {},
+        std::optional<request_context::connection_upgrade_state> upg = std::nullopt)
+    {
+        handed_off = true;
+        handoff = std::make_unique<handoff_state>(handoff_state{
+            std::move(initial), std::move(pending_send), std::move(upg)});
+        if (!recv_active)
+        {
+            finish_handoff();
+            return;
+        }
+        cancel_recv();
+    }
+
+    static void on_recv_completion(uring_overlapped& op, int32_t result,
+        std::uint32_t flags)
+    {
+        auto* self = static_cast<h1_fast_conn*>(op.completion_context);
+        const bool more = (flags & IORING_CQE_F_MORE) != 0;
+        self->recv_active = more;
+
+        if (self->closing.load(std::memory_order_acquire))
+        {
+            if (result > 0 && (flags & IORING_CQE_F_BUFFER) != 0)
+                self->buffers.release(static_cast<std::uint16_t>(flags >> IORING_CQE_BUFFER_SHIFT));
+            if (!more)
+                delete self;
+            return;
+        }
+        if (self->handed_off)
+        {
+            if (result > 0 && (flags & IORING_CQE_F_BUFFER) != 0)
+            {
+                const auto bid = static_cast<std::uint16_t>(flags >> IORING_CQE_BUFFER_SHIFT);
+                auto view = self->buffers.buffer(bid);
+                if (self->handoff)
+                    self->handoff->initial_bytes.append(
+                        static_cast<const char*>(view.data),
+                        static_cast<std::size_t>(result));
+                self->buffers.release(bid);
+            }
+            if (!more)
+                self->finish_handoff();
+            return;
+        }
+
+        if (result <= 0 || (flags & IORING_CQE_F_BUFFER) == 0)
+        {
+            if (result == -ENOBUFS || (result > 0 && (flags & IORING_CQE_F_BUFFER) == 0))
+            {
+                self->begin_handoff({});
+                return;
+            }
+            self->begin_close();
+            return;
+        }
+
+        const auto bid = static_cast<std::uint16_t>(flags >> IORING_CQE_BUFFER_SHIFT);
+        const auto view = self->buffers.buffer(bid);
+        auto* raw_bytes = static_cast<std::byte*>(view.data);
+        const auto* raw_data = static_cast<const char*>(view.data);
+        const auto raw_len = static_cast<std::size_t>(result);
+
+        if (self->upgraded_stream.on_data)
+        {
+            const auto next = self->upgraded_stream.on_data(
+                self->upgraded_stream.state,
+                static_cast<int>(self->client.native_handle()),
+                std::span<std::byte>{raw_bytes, raw_len});
+            self->buffers.release(bid);
+            if (next == upgraded_stream_ops::action::keep_open)
+            {
+                if (!more && !self->arm_recv())
+                {
+                    auto fallback = self->upgraded_stream.take_fallback(
+                        self->upgraded_stream.state);
+                    self->upgraded_stream.destroy(self->upgraded_stream.state);
+                    self->upgraded_stream = {};
+                    self->begin_handoff({}, {},
+                        request_context::connection_upgrade_state{
+                            std::move(fallback), {}});
+                }
+                return;
+            }
+            if (next == upgraded_stream_ops::action::close)
+            {
+                self->begin_close();
+                return;
+            }
+            std::string h_initial;
+            std::string h_pending;
+            if (self->upgraded_stream.take_handoff)
+                self->upgraded_stream.take_handoff(
+                    self->upgraded_stream.state, h_initial, h_pending);
+            auto fallback = self->upgraded_stream.take_fallback(
+                self->upgraded_stream.state);
+            self->upgraded_stream.destroy(self->upgraded_stream.state);
+            self->upgraded_stream = {};
+            self->begin_handoff(
+                std::move(h_initial),
+                std::move(h_pending),
+                request_context::connection_upgrade_state{
+                    std::move(fallback), {}});
+            return;
+        }
+
+        if (self->first_packet)
+        {
+            self->first_packet = false;
+            constexpr std::string_view h2_magic = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+            if (raw_data[0] == 'P')
+            {
+                const auto sv = std::string_view{raw_data, raw_len};
+                if ((raw_len < h2_magic.size() && h2_magic.starts_with(sv)) ||
+                    (raw_len >= h2_magic.size() && sv.starts_with(h2_magic)))
+                {
+                    std::string copy(raw_data, raw_len);
+                    self->buffers.release(bid);
+                    self->begin_handoff(std::move(copy));
+                    return;
+                }
+            }
+        }
+
+        thread_local request_parser tl_parser;
+        thread_local response tl_resp(status::ok);
+        thread_local std::string tl_out;
+        tl_parser.reset();
+        auto consumed = tl_parser.consume(raw_data, raw_len);
+        if (!consumed)
+        {
+            self->buffers.release(bid);
+            self->begin_close();
+            return;
+        }
+        if (!tl_parser.ready() || tl_parser.has_buffered_data())
+        {
+            std::string copy(raw_data, raw_len);
+            self->buffers.release(bid);
+            self->begin_handoff(std::move(copy));
+            return;
+        }
+
+        auto uri = tl_parser.uri();
+        auto qpos = uri.find('?');
+        auto path = (qpos != std::string_view::npos) ? uri.substr(0, qpos) : uri;
+        const auto parsed_method = tl_parser.method_enum();
+        const router::route_entry* matched_route = nullptr;
+        route_params rp;
+        if (self->cached_route != nullptr &&
+            parsed_method.has_value() &&
+            static_cast<std::uint8_t>(*parsed_method) == self->cached_method &&
+            path.size() == self->cached_path_len &&
+            std::memcmp(path.data(), self->cached_path.data(), path.size()) == 0)
+        {
+            matched_route = self->cached_route;
+            rp.matched = self->cached_matched;
+        }
+        else
+        {
+            auto mr = parsed_method
+                ? self->owner.router_.match_borrowed(*parsed_method, path)
+                : self->owner.router_.match_borrowed(tl_parser.method(), path);
+            if (mr)
+            {
+                matched_route = mr->route;
+                rp = std::move(mr->params);
+                if (parsed_method.has_value() &&
+                    rp.inline_count == 0U && rp.named.empty() &&
+                    rp.wildcard.empty() && path.size() <= self->cached_path.size())
+                {
+                    self->cached_route = matched_route;
+                    self->cached_matched = rp.matched;
+                    self->cached_method = static_cast<std::uint8_t>(*parsed_method);
+                    self->cached_path_len = static_cast<std::uint8_t>(path.size());
+                    std::memcpy(self->cached_path.data(), path.data(), path.size());
+                }
+            }
+        }
+
+        if (!matched_route || matched_route->request_stream ||
+            (!matched_route->prepared && !matched_route->sync_handler))
+        {
+            std::string copy(raw_data, raw_len);
+            self->buffers.release(bid);
+            self->begin_handoff(std::move(copy));
+            return;
+        }
+
+        tl_resp.reset(status::ok, tl_parser.version());
+        if (self->owner.response_headers_.emit_server)
+            tl_resp.set_header("Server", "cnetmod");
+        if (self->owner.response_headers_.emit_date)
+            tl_resp.set_cached_date_header(self->owner.date_cache_.get());
+
+        std::optional<request_context::connection_upgrade_state> upgrade_out;
+        upgraded_stream_ops fast_stream_out{};
+        try
+        {
+            if (matched_route->prepared)
+            {
+                tl_resp.set_prepared(*matched_route->prepared);
+            }
+            else
+            {
+                request_context rctx(self->uring, self->client, tl_parser, tl_resp, std::move(rp));
+                rctx.enable_connection_upgrade(&fast_stream_out);
+                matched_route->sync_handler(rctx);
+                if (fast_stream_out.on_data != nullptr)
+                {
+                    if (tl_parser.version() != http_version::http_1_1 ||
+                        tl_resp.status_code() != status::switching_protocols ||
+                        !tl_resp.body().empty() || tl_resp.body_source() ||
+                        tl_resp.is_streamed())
+                    {
+                        if (fast_stream_out.state && fast_stream_out.destroy)
+                            fast_stream_out.destroy(fast_stream_out.state);
+                        self->buffers.release(bid);
+                        self->begin_close();
+                        return;
+                    }
+                }
+                else if (auto upg = rctx.take_connection_upgrade(); upg.has_value())
+                {
+                    if (tl_parser.version() != http_version::http_1_1 ||
+                        tl_resp.status_code() != status::switching_protocols ||
+                        !tl_resp.body().empty() || tl_resp.body_source() ||
+                        tl_resp.is_streamed())
+                    {
+                        self->buffers.release(bid);
+                        self->begin_close();
+                        return;
+                    }
+                    upgrade_out = std::move(upg);
+                }
+            }
+        }
+        catch (...)
+        {
+            if (fast_stream_out.state && fast_stream_out.destroy)
+                fast_stream_out.destroy(fast_stream_out.state);
+            self->buffers.release(bid);
+            self->begin_close();
+            return;
+        }
+
+        if (fast_stream_out.on_data != nullptr)
+        {
+            tl_out.clear();
+            tl_resp.append_serialized_to(tl_out);
+            self->buffers.release(bid);
+            const int fd = static_cast<int>(self->client.native_handle());
+            std::size_t sent_now = 0U;
+            for (;;)
+            {
+                const ssize_t n = ::send(fd, tl_out.data(), tl_out.size(),
+                    MSG_DONTWAIT | MSG_NOSIGNAL);
+                if (n >= 0)
+                {
+                    sent_now = static_cast<std::size_t>(n);
+                    break;
+                }
+                if (errno == EINTR)
+                    continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                    break;
+                if (fast_stream_out.state && fast_stream_out.destroy)
+                    fast_stream_out.destroy(fast_stream_out.state);
+                self->begin_close();
+                return;
+            }
+            if (sent_now == tl_out.size())
+            {
+                tl_out.clear();
+                self->upgraded_stream = fast_stream_out;
+                if (!more && !self->arm_recv())
+                {
+                    auto fallback = self->upgraded_stream.take_fallback(
+                        self->upgraded_stream.state);
+                    self->upgraded_stream.destroy(self->upgraded_stream.state);
+                    self->upgraded_stream = {};
+                    self->begin_handoff({}, {},
+                        request_context::connection_upgrade_state{
+                            std::move(fallback), {}});
+                }
+                return;
+            }
+            std::string rem(tl_out.data() + sent_now, tl_out.size() - sent_now);
+            tl_out.clear();
+            auto fallback = fast_stream_out.take_fallback(fast_stream_out.state);
+            fast_stream_out.destroy(fast_stream_out.state);
+            self->begin_handoff({}, std::move(rem),
+                request_context::connection_upgrade_state{
+                    std::move(fallback), {}});
+            return;
+        }
+
+        if (upgrade_out)
+        {
+            tl_out.clear();
+            tl_resp.append_serialized_to(tl_out);
+            self->buffers.release(bid);
+            // Send 101 Switching Protocols immediately without blocking so the
+            // client overlaps RTT while multishot_recv finishes cancelling.
+            const int fd = static_cast<int>(self->client.native_handle());
+            std::size_t sent_now = 0U;
+            for (;;)
+            {
+                const ssize_t n = ::send(fd, tl_out.data(), tl_out.size(),
+                    MSG_DONTWAIT | MSG_NOSIGNAL);
+                if (n >= 0)
+                {
+                    sent_now = static_cast<std::size_t>(n);
+                    break;
+                }
+                if (errno == EINTR)
+                    continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                    break;
+                self->begin_close();
+                return;
+            }
+            std::string rem;
+            if (sent_now < tl_out.size())
+                rem.assign(tl_out.data() + sent_now, tl_out.size() - sent_now);
+            tl_out.clear();
+            self->begin_handoff({}, std::move(rem), std::move(upgrade_out));
+            return;
+        }
+
+        if (tl_resp.body_source() || tl_resp.is_streamed() ||
+            (!tl_resp.has_content_length() && !tl_resp.body().empty() &&
+             tl_parser.version() == http_version::http_1_1) ||
+            tl_resp.response_delay_ns() > 0U)
+        {
+            std::string copy(raw_data, raw_len);
+            self->buffers.release(bid);
+            self->begin_handoff(std::move(copy));
+            return;
+        }
+
+        const bool keep_alive = (tl_parser.version() == http_version::http_1_1) &&
+            (tl_parser.connection_header() != "close");
+        tl_out.clear();
+        tl_resp.append_serialized_to(tl_out);
+        self->buffers.release(bid);
+
+        if (!tl_out.empty())
+        {
+            const int fd = static_cast<int>(self->client.native_handle());
+            std::size_t sent_now = 0U;
+            for (;;)
+            {
+                const ssize_t n = ::send(fd, tl_out.data(), tl_out.size(),
+                    MSG_DONTWAIT | MSG_NOSIGNAL);
+                if (n >= 0)
+                {
+                    sent_now = static_cast<std::size_t>(n);
+                    break;
+                }
+                if (errno == EINTR)
+                    continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                    break;
+                self->begin_close();
+                return;
+            }
+            if (sent_now < tl_out.size())
+            {
+                std::string rem(tl_out.data() + sent_now, tl_out.size() - sent_now);
+                tl_out.clear();
+                self->begin_handoff({}, std::move(rem));
+                return;
+            }
+            tl_out.clear();
+        }
+
+        if (!keep_alive)
+        {
+            self->begin_close();
+            return;
+        }
+        if (!more && !self->arm_recv())
+            self->begin_handoff({});
+    }
+};
+
+auto server::try_admit_fast_h1(io_context& owner, socket& client,
+    void* buffer_ring) -> bool
+{
+    if (!buffer_ring || !middlewares_.empty())
+        return false;
+#ifdef CNETMOD_HAS_SSL
+    if (ssl_ctx_)
+        return false;
+#endif
+    auto* fc = new h1_fast_conn(*this,
+        static_cast<io_uring_context&>(owner),
+        *static_cast<io_uring_buffer_ring*>(buffer_ring),
+        std::move(client));
+    fc->start();
+    return true;
+}
+
+void server::abort_fast_h1_shard(std::size_t shard_index) noexcept
+{
+    auto& shard = connection_shards_[shard_index];
+    for (auto* fc = shard.fast_head; fc; fc = fc->next)
+    {
+        fc->closing.store(true, std::memory_order_release);
+        fc->client.shutdown_both();
+    }
+}
+
+#else
+
+auto server::try_admit_fast_h1(io_context& /*owner*/, socket& /*client*/,
+    void* /*buffer_ring*/) -> bool
+{
+    return false;
+}
+
+void server::abort_fast_h1_shard(std::size_t /*shard_index*/) noexcept {}
+
+#endif
+
+} // namespace cnetmod::http

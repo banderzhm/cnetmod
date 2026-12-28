@@ -193,12 +193,27 @@ public:
 private:
     struct conn_count_guard;
     struct connection_registration;
+    struct h1_fast_conn;
     struct recv_service_state;
+
+    static auto current_connection_shard_index() noexcept -> std::uint8_t;
+    auto try_admit_fast_h1(io_context& owner, socket& client,
+        void* buffer_ring) -> bool;
+    void abort_fast_h1_shard(std::size_t shard_index) noexcept;
+    void spawn_handoff_from_fast(socket client, io_context& io,
+        std::string initial_bytes,
+        std::string pending_send,
+        std::optional<request_context::connection_upgrade_state> upgrade);
 
     void dispatch_connection(socket client);
     auto run_accept_shard(tcp::acceptor& listener, io_context& owner,
         cancel_token& cancellation, async_wait_group& completed) -> task<void>;
     auto handle_connection(socket client, io_context& io, conn_count_guard ownership) -> task<void>;
+    CNETMOD_HTTP_NOINLINE auto handle_connection_from_fast(
+        socket client, io_context& io, conn_count_guard ownership,
+        std::string initial_bytes,
+        std::string pending_send,
+        std::optional<request_context::connection_upgrade_state> upgrade) -> task<void>;
 #ifdef CNETMOD_HAS_SSL
     // Prevent LTO/HALO from inlining TLS (~8.5 KB) or HTTP/2 (~23 KB)
     // coroutine frames into cleartext HTTP/1.1 connection frames.
@@ -274,6 +289,7 @@ private:
     {
         concurrent_containers::atomic_rw_latch latch;
         connection_registration* head{};
+        h1_fast_conn* fast_head{};
         bool aborted{};
     };
     std::array<connection_shard, connection_shard_count> connection_shards_;

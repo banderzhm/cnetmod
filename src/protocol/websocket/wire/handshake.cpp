@@ -130,6 +130,18 @@ auto validate_upgrade_request(const http::request_parser& req)
 auto validate_upgrade_request(const http::request_context& req)
     -> std::expected<std::string, std::error_code>
 {
+    std::array<char, 28> buf{};
+    auto r = detail::validate_upgrade_request_into(req, buf);
+    if (!r)
+        return std::unexpected(r.error());
+    return std::string(*r);
+}
+
+namespace detail {
+auto validate_upgrade_request_into(const http::request_context& req,
+    std::array<char, 28>& out_accept) noexcept
+    -> std::expected<std::string_view, std::error_code>
+{
     if (!req.can_upgrade_connection())
         return std::unexpected(
             std::make_error_code(std::errc::operation_not_supported));
@@ -140,8 +152,38 @@ auto validate_upgrade_request(const http::request_context& req)
         sec_key.empty() ||
         req.get_header("Sec-WebSocket-Version") != "13")
         return std::unexpected(make_error_code(ws_errc::handshake_failed));
-    return compute_accept_key(sec_key);
+    if (sec_key.size() <= 32U)
+    {
+        thread_local std::array<char, 32U> cached_key{};
+        thread_local std::size_t cached_key_len = 0U;
+        thread_local std::array<char, 28U> cached_accept{};
+        if (cached_key_len == sec_key.size() && cached_key_len != 0U &&
+            std::memcmp(cached_key.data(), sec_key.data(), cached_key_len) == 0)
+        {
+            out_accept = cached_accept;
+            return std::string_view{out_accept.data(), out_accept.size()};
+        }
+        char stack_buf[32U + ws_guid.size()];
+        std::memcpy(stack_buf, sec_key.data(), sec_key.size());
+        std::memcpy(stack_buf + sec_key.size(), ws_guid.data(), ws_guid.size());
+        auto encoded = detail::base64_encode(
+            detail::sha1(std::string_view{stack_buf, sec_key.size() + ws_guid.size()}));
+        if (encoded.size() == 28U)
+        {
+            std::memcpy(cached_key.data(), sec_key.data(), sec_key.size());
+            cached_key_len = sec_key.size();
+            std::memcpy(cached_accept.data(), encoded.data(), 28U);
+            out_accept = cached_accept;
+            return std::string_view{out_accept.data(), out_accept.size()};
+        }
+    }
+    auto computed = compute_accept_key(sec_key);
+    if (computed.size() != 28U)
+        return std::unexpected(make_error_code(ws_errc::handshake_failed));
+    std::memcpy(out_accept.data(), computed.data(), 28U);
+    return std::string_view{out_accept.data(), out_accept.size()};
 }
+} // namespace detail
 
 auto build_upgrade_response(std::string_view accept_key,
     std::string_view subprotocol) -> http::response

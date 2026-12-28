@@ -34,6 +34,10 @@ public:
 
     [[nodiscard]] auto make_receiver(socket& socket)
         -> std::unique_ptr<io_uring_multishot_recv>;
+    [[nodiscard]] auto buffers() noexcept -> io_uring_buffer_ring&
+    {
+        return buffers_;
+    }
 
 private:
     io_uring_context* context_{};

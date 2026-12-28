@@ -37,6 +37,10 @@ export struct connect_options
 #endif
 };
 
+namespace detail {
+    struct fast_ws_stream;
+}
+
 /// Collects complete messages for the current receive burst. All queued frames
 /// are written before the loop waits for more input; no timer delays a reply.
 export class message_writer
@@ -47,6 +51,10 @@ public:
 
 private:
     friend class connection;
+    friend struct detail::fast_ws_stream;
+
+    void set_borrow_input(bool v) noexcept { borrow_input_ = v; }
+    void reset_error() noexcept { error_.clear(); }
 
     struct borrowed_frame
     {

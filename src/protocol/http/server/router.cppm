@@ -65,6 +65,28 @@ export using connection_upgrade_handler_with_headers = std::function<task<void>(
     io_context&, socket, std::string, request_header_snapshot)>;
 
 /**
+ * @brief Protocol-agnostic zero-coroutine stream callbacks for upgraded
+ * connections that can process incoming buffers directly inside the io_uring
+ * CQE callback and seamlessly hand off to a coroutine handler on backpressure
+ * or unsupported framing.
+ */
+export struct upgraded_stream_ops
+{
+    enum class action : std::uint8_t
+    {
+        keep_open = 0,
+        close = 1,
+        handoff = 2,
+    };
+
+    void* state{};
+    action (*on_data)(void* state, int fd, std::span<std::byte> chunk) noexcept{};
+    void (*take_handoff)(void* state, std::string& initial, std::string& pending_send){};
+    connection_upgrade_handler_with_headers (*take_fallback)(void* state){};
+    void (*destroy)(void* state) noexcept{};
+};
+
+/**
  * @brief Owns typed values whose lifetime is exactly one HTTP request.
  *
  * Middleware may bind an authenticated principal or another request service.
@@ -395,6 +417,8 @@ public:
      */
     void upgrade_connection(connection_upgrade_handler handler);
     void upgrade_connection(connection_upgrade_handler_with_headers handler);
+    [[nodiscard]] auto can_upgrade_fast_stream() const noexcept -> bool;
+    void upgrade_fast_stream(upgraded_stream_ops ops) noexcept;
     /// IP address of the TCP peer (the proxy when one is in front); empty
     /// when the socket has no peer. Use resolve_client_ip() for the client.
     [[nodiscard]] auto peer_address() const -> std::string;
@@ -476,7 +500,7 @@ private:
         std::string_view, cnetmod::cancel_token&)>;
     void configure_sse(sse_stream_options options);
     void set_stream_writer(stream_write_fn writer);
-    void enable_connection_upgrade() noexcept;
+    void enable_connection_upgrade(upgraded_stream_ops* fast_sink = nullptr) noexcept;
 
     struct connection_upgrade_state
     {
@@ -511,6 +535,7 @@ private:
     mutable bool body_stream_drained_ = false;
     cnetmod::deadline deadline_{};
     bool connection_upgrade_enabled_{};
+    upgraded_stream_ops* fast_upgrade_sink_{};
 
     struct operation_registration;
 
