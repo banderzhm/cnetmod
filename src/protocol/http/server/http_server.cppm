@@ -211,6 +211,14 @@ private:
         std::size_t initial_len,
         cancel_token& cancellation) -> task<void>;
 
+    CNETMOD_HTTP_NOINLINE auto handle_h1_clear_slow(socket& client, io_context& io,
+        std::unique_ptr<std::array<std::byte, 2048>> initial_buffer,
+        std::size_t initial_len,
+        std::unique_ptr<request_parser> owned_parser,
+        std::string migrated_data,
+        bool parser_already_fed,
+        cancel_token& cancellation) -> task<void>;
+
     CNETMOD_HTTP_NOINLINE auto handle_h2(socket& client, io_context& io,
         std::span<const std::byte> initial,
         cancel_token& cancellation, cancel_token& write_cancellation) -> task<void>;

@@ -2011,15 +2011,500 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
     cancel_token& cancellation)
     -> task<void>
 {
+    if (!middlewares_.empty())
+    {
+        co_await handle_h1_clear_slow(client, initial_io,
+            std::move(initial_buffer), initial_len, nullptr, {}, false,
+            cancellation);
+        co_return;
+    }
+
     io_context* cur_io = &initial_io;
     auto* initial_data = reinterpret_cast<const char*>(initial_buffer->data());
     bool keep_alive = true;
+    std::string pending_responses;
+    const router::route_entry* cached_route = nullptr;
+    const endpoint* cached_matched = nullptr;
+    std::optional<http_method> cached_method;
+    std::string cached_path;
+    std::string cached_param_key;
+    std::string cached_param_val;
+    bool cached_has_param = false;
+
+#if defined(CNETMOD_HAS_IO_URING) &&             \
+    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) &&            \
+    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
+    std::size_t worker_idx = recv_services_->find_index(*cur_io);
+    std::unique_ptr<io_uring_multishot_recv> recv_stream;
+    bool recv_stream_tried = false;
+
+    auto ensure_recv_stream = [&]() -> bool
+    {
+        if (recv_stream)
+            return true;
+        if (recv_stream_tried)
+            return false;
+        recv_stream_tried = true;
+        if (auto* service = recv_services_->find(*cur_io))
+        {
+            try
+            {
+                recv_stream = service->make_receiver(client);
+            }
+            catch (...)
+            {
+                recv_stream.reset();
+            }
+        }
+        return static_cast<bool>(recv_stream);
+    };
+
+    auto stop_recv = [&]() -> task<void>
+    {
+        if (recv_stream)
+            (void)co_await recv_stream->async_stop();
+    };
+
+    struct fast_send_awaitable
+    {
+        io_uring_context& uring;
+        int fd;
+        const void* data;
+        std::size_t size;
+        uring_overlapped ov{};
+        std::error_code immediate_err{};
+        std::size_t immediate_sent{};
+        bool ready{false};
+
+        auto await_ready() noexcept -> bool
+        {
+            for (;;)
+            {
+                const ssize_t n = ::send(fd, data, size,
+                    MSG_DONTWAIT | MSG_NOSIGNAL);
+                if (n >= 0)
+                {
+                    immediate_sent = static_cast<std::size_t>(n);
+                    ready = true;
+                    return true;
+                }
+                const int err = errno;
+                if (err == EINTR)
+                    continue;
+                if (err == EAGAIN || err == EWOULDBLOCK)
+                    break;
+                immediate_err = std::error_code(err, std::generic_category());
+                ready = true;
+                return true;
+            }
+            auto* sqe = uring.prepare_sqe();
+            if (!sqe)
+            {
+                immediate_err = std::make_error_code(std::errc::no_buffer_space);
+                ready = true;
+                return true;
+            }
+            ::io_uring_prep_send(sqe, fd, data, size, MSG_NOSIGNAL);
+            ::io_uring_sqe_set_data(sqe, &ov);
+            if (auto r = uring.flush(); !r)
+            {
+                immediate_err = r.error();
+                ready = true;
+                return true;
+            }
+            return false;
+        }
+        void await_suspend(std::coroutine_handle<> h) noexcept
+        {
+            ov.coroutine = h;
+        }
+        auto await_resume() const noexcept
+            -> std::expected<std::size_t, std::error_code>
+        {
+            if (ready)
+            {
+                if (immediate_err)
+                    return std::unexpected(immediate_err);
+                return immediate_sent;
+            }
+            if (ov.result < 0)
+                return std::unexpected(std::error_code(
+                    -ov.result, std::generic_category()));
+            return static_cast<std::size_t>(ov.result);
+        }
+    };
+#endif
+
+    enum class fast_sync_status : std::uint8_t
+    {
+        handled,
+        fallback,
+        parse_error,
+    };
+
+    // Worker-local synchronous fast path: borrows thread_local parser and
+    // response strictly without crossing any co_await suspension point, so
+    // idle and single-packet keep-alive connections hold zero parser/response
+    // state (critical for 1M+ held connections and L1/L3 cache locality).
+    auto try_sync_fast = [&](const char* raw_data, std::size_t raw_len,
+                             std::uint64_t& delay_ns_out,
+                             std::optional<request_context::connection_upgrade_state>& upgrade_out)
+        -> fast_sync_status
+    {
+        thread_local request_parser tl_parser;
+        thread_local response tl_resp(status::ok);
+        tl_parser.reset();
+        auto consumed = tl_parser.consume(raw_data, raw_len);
+        if (!consumed)
+            return fast_sync_status::parse_error;
+        if (!tl_parser.ready() || tl_parser.has_buffered_data())
+            return fast_sync_status::fallback;
+
+        auto uri = tl_parser.uri();
+        auto qpos = uri.find('?');
+        auto path = (qpos != std::string_view::npos) ? uri.substr(0, qpos) : uri;
+        const auto parsed_method = tl_parser.method_enum();
+        const router::route_entry* matched_route = nullptr;
+        route_params rp;
+        if (cached_route != nullptr &&
+            parsed_method.has_value() &&
+            parsed_method == cached_method &&
+            path == cached_path)
+        {
+            matched_route = cached_route;
+            rp.matched = cached_matched;
+            if (cached_has_param)
+            {
+                rp.inline_named[0] = {cached_param_key, cached_param_val};
+                rp.inline_count = 1U;
+            }
+        }
+        else
+        {
+            auto mr = parsed_method
+                ? router_.match_borrowed(*parsed_method, path)
+                : router_.match_borrowed(tl_parser.method(), path);
+            if (mr)
+            {
+                matched_route = mr->route;
+                rp = std::move(mr->params);
+                if (parsed_method.has_value() &&
+                    rp.inline_count <= 1U && rp.named.empty() &&
+                    rp.wildcard.empty())
+                {
+                    cached_route = matched_route;
+                    cached_matched = rp.matched;
+                    cached_method = parsed_method;
+                    cached_path.assign(path);
+                    cached_has_param = (rp.inline_count == 1U);
+                    if (cached_has_param)
+                    {
+                        cached_param_key.assign(rp.inline_named[0].key);
+                        cached_param_val.assign(rp.inline_named[0].value);
+                    }
+                }
+            }
+        }
+
+        if (!matched_route || matched_route->request_stream ||
+            (!matched_route->prepared && !matched_route->sync_handler))
+            return fast_sync_status::fallback;
+
+        tl_resp.reset(status::ok, tl_parser.version());
+        if (response_headers_.emit_server)
+            tl_resp.set_header("Server", "cnetmod");
+        if (response_headers_.emit_date)
+            tl_resp.set_cached_date_header(date_cache_.get());
+
+        if (matched_route->prepared)
+        {
+            tl_resp.set_prepared(*matched_route->prepared);
+        }
+        else
+        {
+            request_context rctx(*cur_io, client, tl_parser, tl_resp, std::move(rp));
+            rctx.enable_connection_upgrade();
+            matched_route->sync_handler(rctx);
+            if (auto upg = rctx.take_connection_upgrade(); upg.has_value())
+            {
+                if (tl_parser.version() != http_version::http_1_1 ||
+                    tl_resp.status_code() != status::switching_protocols ||
+                    !tl_resp.body().empty() || tl_resp.body_source() ||
+                    tl_resp.is_streamed())
+                    return fast_sync_status::parse_error;
+                tl_resp.append_serialized_to(pending_responses);
+                upgrade_out = std::move(upg);
+                return fast_sync_status::handled;
+            }
+        }
+
+        if (tl_resp.body_source() || tl_resp.is_streamed() ||
+            (!tl_resp.has_content_length() && !tl_resp.body().empty() &&
+             tl_parser.version() == http_version::http_1_1))
+            return fast_sync_status::fallback;
+
+        delay_ns_out = tl_resp.response_delay_ns();
+        keep_alive = (tl_parser.version() == http_version::http_1_1) &&
+            (tl_parser.connection_header() != "close");
+        tl_resp.append_serialized_to(pending_responses);
+        return fast_sync_status::handled;
+    };
+
+    bool handoff_slow = false;
+    std::unique_ptr<request_parser> slow_parser;
+    std::string slow_migrated;
+    bool slow_parser_fed = false;
+    std::exception_ptr failure;
+
+    auto run_sync_fast = [&](const char* raw_data, std::size_t raw_len,
+                             std::uint64_t& delay_ns_out,
+                             std::optional<request_context::connection_upgrade_state>& upgrade_out)
+        noexcept -> fast_sync_status
+    {
+        try
+        {
+            return try_sync_fast(raw_data, raw_len, delay_ns_out, upgrade_out);
+        }
+        catch (...)
+        {
+            failure = std::current_exception();
+            return fast_sync_status::parse_error;
+        }
+    };
+
+    while (keep_alive)
+    {
+        std::uint64_t fast_delay_ns = 0U;
+        std::optional<request_context::connection_upgrade_state> fast_upgrade;
+        bool fast_done = false;
+        if (initial_data && initial_len > 0)
+        {
+            const auto st = run_sync_fast(initial_data, initial_len,
+                fast_delay_ns, fast_upgrade);
+            if (st == fast_sync_status::parse_error)
+                break;
+            if (st == fast_sync_status::handled)
+            {
+                initial_data = nullptr;
+                initial_len = 0;
+                initial_buffer.reset();
+                fast_done = true;
+            }
+            else
+            {
+                handoff_slow = true;
+                break;
+            }
+        }
+#if defined(CNETMOD_HAS_IO_URING) &&             \
+    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) &&            \
+    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
+        else if (recv_stream || ensure_recv_stream())
+        {
+            auto rd = co_await recv_stream->async_next();
+            if (!rd)
+            {
+                co_await stop_recv();
+                recv_stream.reset();
+                handoff_slow = true;
+                break;
+            }
+            if (rd->size() == 0)
+            {
+                break;
+            }
+            auto data = rd->data();
+            const auto st = run_sync_fast(
+                static_cast<const char*>(data.data), data.size,
+                fast_delay_ns, fast_upgrade);
+            if (st == fast_sync_status::parse_error)
+            {
+                rd->release();
+                break;
+            }
+            if (st == fast_sync_status::handled)
+            {
+                rd->release();
+                fast_done = true;
+            }
+            else
+            {
+                slow_parser = std::make_unique<request_parser>();
+                slow_parser->reset();
+                auto c = slow_parser->consume(
+                    static_cast<const char*>(data.data), data.size);
+                rd->release();
+                if (!c)
+                    break;
+                slow_parser_fed = true;
+                handoff_slow = true;
+                break;
+            }
+        }
+#endif
+        else
+        {
+            handoff_slow = true;
+            break;
+        }
+
+        if (fast_done)
+        {
+            if (fast_upgrade)
+            {
+                std::string received;
+#if defined(CNETMOD_HAS_IO_URING) &&             \
+    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) &&            \
+    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
+                if (recv_stream)
+                {
+                    co_await stop_recv();
+                    recv_stream->append_buffered_data(received);
+                    recv_stream.reset();
+                }
+                auto sent = co_await fast_send_awaitable{
+                    static_cast<io_uring_context&>(*cur_io),
+                    static_cast<int>(client.native_handle()),
+                    pending_responses.data(),
+                    pending_responses.size()};
+                if (!sent)
+                    break;
+                if (*sent < pending_responses.size())
+                {
+                    auto rem = co_await async_write_all(*cur_io, client,
+                        const_buffer{pending_responses.data() + *sent,
+                            pending_responses.size() - *sent},
+                        cancellation);
+                    if (!rem)
+                        break;
+                }
+#else
+                auto written = co_await async_write_all(*cur_io, client,
+                    const_buffer{pending_responses.data(),
+                        pending_responses.size()},
+                    cancellation);
+                if (!written)
+                    break;
+#endif
+                pending_responses.clear();
+                co_await fast_upgrade->handler(*cur_io, std::move(client),
+                    std::move(received), std::move(fast_upgrade->headers));
+                break;
+            }
+            if (fast_delay_ns > 0U)
+                co_await async_sleep_fast(
+                    *cur_io, std::chrono::nanoseconds{fast_delay_ns});
+            if (!pending_responses.empty())
+            {
+                std::expected<std::size_t, std::error_code> written;
+#if defined(CNETMOD_HAS_IO_URING) &&             \
+    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) &&            \
+    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
+                written = co_await fast_send_awaitable{
+                    static_cast<io_uring_context&>(*cur_io),
+                    static_cast<int>(client.native_handle()),
+                    pending_responses.data(),
+                    pending_responses.size()};
+#else
+                written = co_await async_write(*cur_io, client,
+                    const_buffer{pending_responses.data(),
+                        pending_responses.size()});
+#endif
+                if (!written)
+                    break;
+                if (*written < pending_responses.size())
+                {
+                    auto remainder = co_await async_write_all(*cur_io, client,
+                        const_buffer{pending_responses.data() + *written,
+                            pending_responses.size() - *written},
+                        cancellation);
+                    if (!remainder)
+                        break;
+                }
+                pending_responses.clear();
+                if (pending_responses.capacity() > 4096U)
+                    std::string{}.swap(pending_responses);
+            }
+#if defined(CNETMOD_HAS_IO_URING) &&             \
+    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) &&            \
+    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
+            if (keep_alive && recv_stream && fast_delay_ns == 0U)
+            {
+                thread_local std::uint32_t worker_req_tick = 0;
+                thread_local std::size_t worker_probe_cursor = 0;
+                if (auto [target_io, target_idx] =
+                        recv_services_->maybe_pick_migration_target(
+                            worker_idx, worker_req_tick, worker_probe_cursor);
+                    target_io != nullptr)
+                {
+                    co_await stop_recv();
+                    if (recv_stream)
+                        recv_stream->append_buffered_data(slow_migrated);
+                    recv_stream.reset();
+                    recv_stream_tried = false;
+                    co_await post_awaitable{*target_io};
+                    cur_io = target_io;
+                    worker_idx = target_idx;
+                    if (!slow_migrated.empty())
+                    {
+                        handoff_slow = true;
+                        break;
+                    }
+                }
+            }
+#endif
+        }
+    }
+
+#if defined(CNETMOD_HAS_IO_URING) &&             \
+    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) &&            \
+    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
+    if (recv_stream)
+    {
+        co_await stop_recv();
+        if (handoff_slow)
+            recv_stream->append_buffered_data(slow_migrated);
+        recv_stream.reset();
+    }
+#endif
+
+    if (failure)
+        std::rethrow_exception(failure);
+
+    if (handoff_slow)
+    {
+        co_await handle_h1_clear_slow(client, *cur_io,
+            std::move(initial_buffer), initial_len,
+            std::move(slow_parser), std::move(slow_migrated),
+            slow_parser_fed, cancellation);
+    }
+}
+
+auto server::handle_h1_clear_slow(socket& client, io_context& initial_io,
+    std::unique_ptr<std::array<std::byte, 2048>> initial_buffer,
+    std::size_t initial_len,
+    std::unique_ptr<request_parser> owned_parser,
+    std::string migrated_data,
+    bool initial_parser_fed,
+    cancel_token& cancellation)
+    -> task<void>
+{
+    io_context* cur_io = &initial_io;
+    auto* initial_data = initial_buffer
+        ? reinterpret_cast<const char*>(initial_buffer->data())
+        : nullptr;
+    bool keep_alive = true;
     std::unique_ptr<response> owned_resp;
     std::string pending_responses;
-    std::string migrated_data;
-    std::unique_ptr<request_parser> owned_parser;
     std::unique_ptr<std::array<std::byte, 8192>> fallback_buffer;
     bool parse_buffered_request = false;
+    bool first_iter_parser_fed = initial_parser_fed;
 
 #if defined(CNETMOD_HAS_IO_URING) &&             \
     defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
@@ -2050,11 +2535,6 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
     defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
     defined(IORING_RECV_MULTISHOT) &&            \
     defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
-    // Keep every early return inside a child task so the owning coroutine can
-    // always join the persistent io_uring receive before its operation state
-    // is destroyed.  Handler and middleware exceptions are preserved after
-    // the kernel operation has settled. Other backends retain the direct loop
-    // below and therefore pay no additional coroutine-frame cost.
     auto serve_connection = [&]() -> task<void>
     {
 #endif
@@ -2079,369 +2559,9 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
             return *owned_resp;
         };
 
-        enum class fast_sync_status : std::uint8_t
-        {
-            handled,
-            fallback,
-            parse_error,
-        };
-
-        // Worker-local synchronous fast path: borrows thread_local parser and
-        // response strictly without crossing any co_await suspension point, so
-        // idle and single-packet keep-alive connections hold zero parser/response
-        // state (critical for 1M+ held connections and L1/L3 cache locality).
-        auto try_sync_fast = [&](const char* raw_data, std::size_t raw_len,
-                                 std::uint64_t& delay_ns_out,
-                                 std::optional<request_context::connection_upgrade_state>& upgrade_out)
-            -> fast_sync_status
-        {
-            thread_local request_parser tl_parser;
-            thread_local response tl_resp(status::ok);
-            tl_parser.reset();
-            auto consumed = tl_parser.consume(raw_data, raw_len);
-            if (!consumed)
-                return fast_sync_status::parse_error;
-            if (!tl_parser.ready() || tl_parser.has_buffered_data())
-                return fast_sync_status::fallback;
-
-            auto uri = tl_parser.uri();
-            auto qpos = uri.find('?');
-            auto path = (qpos != std::string_view::npos) ? uri.substr(0, qpos) : uri;
-            const auto parsed_method = tl_parser.method_enum();
-            const router::route_entry* matched_route = nullptr;
-            route_params rp;
-            if (cached_route != nullptr &&
-                parsed_method.has_value() &&
-                parsed_method == cached_method &&
-                path == cached_path)
-            {
-                matched_route = cached_route;
-                rp.matched = cached_matched;
-                if (cached_has_param)
-                {
-                    rp.inline_named[0] = {cached_param_key, cached_param_val};
-                    rp.inline_count = 1U;
-                }
-            }
-            else
-            {
-                auto mr = parsed_method
-                    ? router_.match_borrowed(*parsed_method, path)
-                    : router_.match_borrowed(tl_parser.method(), path);
-                if (mr)
-                {
-                    matched_route = mr->route;
-                    rp = std::move(mr->params);
-                    if (parsed_method.has_value() &&
-                        rp.inline_count <= 1U && rp.named.empty() &&
-                        rp.wildcard.empty())
-                    {
-                        cached_route = matched_route;
-                        cached_matched = rp.matched;
-                        cached_method = parsed_method;
-                        cached_path.assign(path);
-                        cached_has_param = (rp.inline_count == 1U);
-                        if (cached_has_param)
-                        {
-                            cached_param_key.assign(rp.inline_named[0].key);
-                            cached_param_val.assign(rp.inline_named[0].value);
-                        }
-                    }
-                }
-            }
-
-            if (!matched_route || matched_route->request_stream ||
-                (!matched_route->prepared && !matched_route->sync_handler))
-                return fast_sync_status::fallback;
-
-            tl_resp.reset(status::ok, tl_parser.version());
-            if (response_headers_.emit_server)
-                tl_resp.set_header("Server", "cnetmod");
-            if (response_headers_.emit_date)
-                tl_resp.set_cached_date_header(date_cache_.get());
-
-            if (matched_route->prepared)
-            {
-                tl_resp.set_prepared(*matched_route->prepared);
-            }
-            else
-            {
-                request_context rctx(*cur_io, client, tl_parser, tl_resp, std::move(rp));
-                rctx.enable_connection_upgrade();
-                matched_route->sync_handler(rctx);
-                if (auto upg = rctx.take_connection_upgrade(); upg.has_value())
-                {
-                    if (tl_parser.version() != http_version::http_1_1 ||
-                        tl_resp.status_code() != status::switching_protocols ||
-                        !tl_resp.body().empty() || tl_resp.body_source() ||
-                        tl_resp.is_streamed())
-                        return fast_sync_status::parse_error;
-                    tl_resp.append_serialized_to(pending_responses);
-                    upgrade_out = std::move(upg);
-                    return fast_sync_status::handled;
-                }
-            }
-
-            if (tl_resp.body_source() || tl_resp.is_streamed() ||
-                (!tl_resp.has_content_length() && !tl_resp.body().empty() &&
-                 tl_parser.version() == http_version::http_1_1))
-                return fast_sync_status::fallback;
-
-            delay_ns_out = tl_resp.response_delay_ns();
-            keep_alive = (tl_parser.version() == http_version::http_1_1) &&
-                (tl_parser.connection_header() != "close");
-            tl_resp.append_serialized_to(pending_responses);
-            return fast_sync_status::handled;
-        };
-
         while (keep_alive)
         {
-            bool parser_already_fed = false;
-            if (!parse_buffered_request && !owned_parser && !owned_resp &&
-                middlewares_.empty() && migrated_data.empty())
-            {
-                std::uint64_t fast_delay_ns = 0U;
-                std::optional<request_context::connection_upgrade_state> fast_upgrade;
-                bool fast_done = false;
-                if (initial_data && initial_len > 0)
-                {
-                    const auto st = try_sync_fast(initial_data, initial_len,
-                        fast_delay_ns, fast_upgrade);
-                    if (st == fast_sync_status::parse_error)
-                        co_return;
-                    if (st == fast_sync_status::handled)
-                    {
-                        initial_data = nullptr;
-                        initial_len = 0;
-                        initial_buffer.reset();
-                        fast_done = true;
-                    }
-                }
-#if defined(CNETMOD_HAS_IO_URING) &&             \
-    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
-    defined(IORING_RECV_MULTISHOT) &&            \
-    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
-                else if (recv_stream)
-                {
-                    auto rd = co_await recv_stream->async_next();
-                    if (!rd)
-                    {
-                        co_await stop_recv();
-                        recv_stream.reset();
-                    }
-                    else if (rd->size() == 0)
-                    {
-                        co_await stop_recv();
-                        co_return;
-                    }
-                    else
-                    {
-                        auto data = rd->data();
-                        const auto st = try_sync_fast(
-                            static_cast<const char*>(data.data), data.size,
-                            fast_delay_ns, fast_upgrade);
-                        if (st == fast_sync_status::parse_error)
-                        {
-                            rd->release();
-                            co_await stop_recv();
-                            co_return;
-                        }
-                        if (st == fast_sync_status::handled)
-                        {
-                            rd->release();
-                            fast_done = true;
-                        }
-                        else
-                        {
-                            auto& p = ensure_parser();
-                            p.reset();
-                            auto c = p.consume(
-                                static_cast<const char*>(data.data), data.size);
-                            rd->release();
-                            if (!c)
-                            {
-                                co_await stop_recv();
-                                co_return;
-                            }
-                            parser_already_fed = true;
-                        }
-                    }
-                }
-#endif
-                if (fast_done)
-                {
-                    if (fast_upgrade)
-                    {
-                        std::string received;
-#if defined(CNETMOD_HAS_IO_URING) &&             \
-    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
-    defined(IORING_RECV_MULTISHOT) &&            \
-    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
-                        co_await stop_recv();
-                        if (recv_stream)
-                            recv_stream->append_buffered_data(received);
-                        recv_stream.reset();
-#endif
-                        auto written = co_await async_write_all(*cur_io, client,
-                            const_buffer{pending_responses.data(),
-                                pending_responses.size()},
-                            cancellation);
-                        if (!written)
-                            co_return;
-                        pending_responses.clear();
-                        co_await fast_upgrade->handler(*cur_io, std::move(client),
-                            std::move(received), std::move(fast_upgrade->headers));
-                        co_return;
-                    }
-                    if (fast_delay_ns > 0U)
-                        co_await async_sleep_fast(
-                            *cur_io, std::chrono::nanoseconds{fast_delay_ns});
-                    if (!pending_responses.empty())
-                    {
-                        std::expected<std::size_t, std::error_code> written;
-#if defined(CNETMOD_HAS_IO_URING) &&             \
-    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
-    defined(IORING_RECV_MULTISHOT) &&            \
-    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
-                        if (recv_stream)
-                        {
-                            struct fast_send_awaitable
-                            {
-                                io_uring_context& uring;
-                                int fd;
-                                const void* data;
-                                std::size_t size;
-                                uring_overlapped ov{};
-                                std::error_code immediate_err{};
-                                std::size_t immediate_sent{};
-                                bool ready{false};
-
-                                auto await_ready() noexcept -> bool
-                                {
-                                    for (;;)
-                                    {
-                                        const ssize_t n = ::send(fd, data, size,
-                                            MSG_DONTWAIT | MSG_NOSIGNAL);
-                                        if (n >= 0)
-                                        {
-                                            immediate_sent = static_cast<std::size_t>(n);
-                                            ready = true;
-                                            return true;
-                                        }
-                                        const int err = errno;
-                                        if (err == EINTR)
-                                            continue;
-                                        if (err == EAGAIN || err == EWOULDBLOCK)
-                                            break;
-                                        immediate_err = std::error_code(
-                                            err, std::generic_category());
-                                        ready = true;
-                                        return true;
-                                    }
-                                    auto* sqe = uring.prepare_sqe();
-                                    if (!sqe)
-                                    {
-                                        immediate_err = std::make_error_code(
-                                            std::errc::no_buffer_space);
-                                        ready = true;
-                                        return true;
-                                    }
-                                    ::io_uring_prep_send(sqe, fd, data, size,
-                                        MSG_NOSIGNAL);
-                                    ::io_uring_sqe_set_data(sqe, &ov);
-                                    if (auto r = uring.flush(); !r)
-                                    {
-                                        immediate_err = r.error();
-                                        ready = true;
-                                        return true;
-                                    }
-                                    return false;
-                                }
-                                void await_suspend(std::coroutine_handle<> h) noexcept
-                                {
-                                    ov.coroutine = h;
-                                }
-                                auto await_resume() const noexcept
-                                    -> std::expected<std::size_t, std::error_code>
-                                {
-                                    if (ready)
-                                    {
-                                        if (immediate_err)
-                                            return std::unexpected(immediate_err);
-                                        return immediate_sent;
-                                    }
-                                    if (ov.result < 0)
-                                        return std::unexpected(std::error_code(
-                                            -ov.result, std::generic_category()));
-                                    return static_cast<std::size_t>(ov.result);
-                                }
-                            };
-                            written = co_await fast_send_awaitable{
-                                static_cast<io_uring_context&>(*cur_io),
-                                static_cast<int>(client.native_handle()),
-                                pending_responses.data(),
-                                pending_responses.size()};
-                        }
-                        else
-#endif
-                        {
-                            written = co_await async_write(*cur_io, client,
-                                const_buffer{pending_responses.data(),
-                                    pending_responses.size()});
-                        }
-                        if (!written)
-                            co_return;
-                        if (*written < pending_responses.size())
-                        {
-                            auto remainder = co_await async_write_all(*cur_io, client,
-                                const_buffer{pending_responses.data() + *written,
-                                    pending_responses.size() - *written},
-                                cancellation);
-                            if (!remainder)
-                                co_return;
-                        }
-                        pending_responses.clear();
-                        if (pending_responses.capacity() > 4096U)
-                            std::string{}.swap(pending_responses);
-                    }
-#if defined(CNETMOD_HAS_IO_URING) &&             \
-    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
-    defined(IORING_RECV_MULTISHOT) &&            \
-    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
-                    if (keep_alive && recv_stream && fast_delay_ns == 0U)
-                    {
-                        thread_local std::uint32_t worker_req_tick = 0;
-                        thread_local std::size_t worker_probe_cursor = 0;
-                        if (auto [target_io, target_idx] =
-                                recv_services_->maybe_pick_migration_target(
-                                    worker_idx, worker_req_tick, worker_probe_cursor);
-                            target_io != nullptr)
-                        {
-                            co_await stop_recv();
-                            if (recv_stream)
-                                recv_stream->append_buffered_data(migrated_data);
-                            recv_stream.reset();
-                            co_await post_awaitable{*target_io};
-                            cur_io = target_io;
-                            worker_idx = target_idx;
-                            if (auto* service = recv_services_->find(*cur_io))
-                            {
-                                try
-                                {
-                                    recv_stream = service->make_receiver(client);
-                                }
-                                catch (...)
-                                {
-                                    recv_stream.reset();
-                                }
-                            }
-                        }
-                    }
-#endif
-                    continue;
-                }
-            }
-
+            bool parser_already_fed = std::exchange(first_iter_parser_fed, false);
             auto& parser = ensure_parser();
             auto& resp = ensure_resp();
             if (parse_buffered_request)
