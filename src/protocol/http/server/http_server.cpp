@@ -2022,7 +2022,6 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
     io_context* cur_io = &initial_io;
     auto* initial_data = reinterpret_cast<const char*>(initial_buffer->data());
     bool keep_alive = true;
-    std::string pending_responses;
     const router::route_entry* cached_route = nullptr;
     const endpoint* cached_matched = nullptr;
     std::optional<http_method> cached_method;
@@ -2143,11 +2142,12 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
         parse_error,
     };
 
-    // Worker-local synchronous fast path: borrows thread_local parser and
-    // response strictly without crossing any co_await suspension point, so
-    // idle and single-packet keep-alive connections hold zero parser/response
-    // state (critical for 1M+ held connections and L1/L3 cache locality).
+    // Worker-local synchronous fast path: borrows thread_local parser,
+    // response, and output scratch strictly without crossing any co_await
+    // suspension point, so idle and keep-alive connections hold zero
+    // parser/response/send-buffer heap memory.
     auto try_sync_fast = [&](const char* raw_data, std::size_t raw_len,
+                             std::string& out_buf,
                              std::uint64_t& delay_ns_out,
                              std::optional<request_context::connection_upgrade_state>& upgrade_out)
         -> fast_sync_status
@@ -2233,7 +2233,8 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                     !tl_resp.body().empty() || tl_resp.body_source() ||
                     tl_resp.is_streamed())
                     return fast_sync_status::parse_error;
-                tl_resp.append_serialized_to(pending_responses);
+                out_buf.clear();
+                tl_resp.append_serialized_to(out_buf);
                 upgrade_out = std::move(upg);
                 return fast_sync_status::handled;
             }
@@ -2247,7 +2248,8 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
         delay_ns_out = tl_resp.response_delay_ns();
         keep_alive = (tl_parser.version() == http_version::http_1_1) &&
             (tl_parser.connection_header() != "close");
-        tl_resp.append_serialized_to(pending_responses);
+        out_buf.clear();
+        tl_resp.append_serialized_to(out_buf);
         return fast_sync_status::handled;
     };
 
@@ -2258,13 +2260,14 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
     std::exception_ptr failure;
 
     auto run_sync_fast = [&](const char* raw_data, std::size_t raw_len,
+                             std::string& out_buf,
                              std::uint64_t& delay_ns_out,
                              std::optional<request_context::connection_upgrade_state>& upgrade_out)
         noexcept -> fast_sync_status
     {
         try
         {
-            return try_sync_fast(raw_data, raw_len, delay_ns_out, upgrade_out);
+            return try_sync_fast(raw_data, raw_len, out_buf, delay_ns_out, upgrade_out);
         }
         catch (...)
         {
@@ -2275,13 +2278,15 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
 
     while (keep_alive)
     {
+        thread_local std::string tl_out;
+        tl_out.clear();
         std::uint64_t fast_delay_ns = 0U;
         std::optional<request_context::connection_upgrade_state> fast_upgrade;
         bool fast_done = false;
         if (initial_data && initial_len > 0)
         {
             const auto st = run_sync_fast(initial_data, initial_len,
-                fast_delay_ns, fast_upgrade);
+                tl_out, fast_delay_ns, fast_upgrade);
             if (st == fast_sync_status::parse_error)
                 break;
             if (st == fast_sync_status::handled)
@@ -2298,38 +2303,56 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
             else if (initial_len == initial_buffer->size() && ensure_recv_stream())
             {
                 // First packet filled the 2 KiB peek buffer (e.g. 10 KiB POST
-                // /echo). Pull one 16 KiB provided-buffer chunk to complete
-                // the first request without permanently demoting the whole
-                // keep-alive connection to handle_h1_clear_slow.
-                auto rd = co_await recv_stream->async_next();
-                if (!rd)
-                {
-                    co_await stop_recv();
-                    recv_stream.reset();
-                    handoff_slow = true;
-                    break;
-                }
-                if (rd->size() == 0)
-                    break;
+                // /echo). Pull chunks into a scratch buffer (up to 32 KiB) so
+                // the connection stays on the thin fast path instead of being
+                // permanently demoted to handle_h1_clear_slow.
                 std::string combined;
-                combined.reserve(initial_len + rd->size());
+                combined.reserve(16384U);
                 combined.append(initial_data, initial_len);
-                auto d = rd->data();
-                combined.append(static_cast<const char*>(d.data), d.size);
-                rd->release();
-                const auto st2 = run_sync_fast(
-                    combined.data(), combined.size(),
-                    fast_delay_ns, fast_upgrade);
-                if (st2 == fast_sync_status::parse_error)
-                    break;
-                if (st2 == fast_sync_status::handled)
+                bool completed = false;
+                bool fatal = false;
+                for (int extra = 0; extra < 3; ++extra)
                 {
-                    initial_data = nullptr;
-                    initial_len = 0;
-                    initial_buffer.reset();
-                    fast_done = true;
+                    auto rd = co_await recv_stream->async_next();
+                    if (!rd)
+                    {
+                        co_await stop_recv();
+                        recv_stream.reset();
+                        handoff_slow = true;
+                        fatal = true;
+                        break;
+                    }
+                    if (rd->size() == 0)
+                    {
+                        fatal = true;
+                        break;
+                    }
+                    auto d = rd->data();
+                    combined.append(static_cast<const char*>(d.data), d.size);
+                    rd->release();
+                    const auto st2 = run_sync_fast(
+                        combined.data(), combined.size(),
+                        tl_out, fast_delay_ns, fast_upgrade);
+                    if (st2 == fast_sync_status::parse_error)
+                    {
+                        fatal = true;
+                        break;
+                    }
+                    if (st2 == fast_sync_status::handled)
+                    {
+                        initial_data = nullptr;
+                        initial_len = 0;
+                        initial_buffer.reset();
+                        fast_done = true;
+                        completed = true;
+                        break;
+                    }
+                    if (d.size < 8192U)
+                        break;
                 }
-                else
+                if (fatal)
+                    break;
+                if (!completed)
                 {
                     slow_parser = std::make_unique<request_parser>();
                     slow_parser->reset();
@@ -2372,7 +2395,7 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
             auto data = rd->data();
             const auto st = run_sync_fast(
                 static_cast<const char*>(data.data), data.size,
-                fast_delay_ns, fast_upgrade);
+                tl_out, fast_delay_ns, fast_upgrade);
             if (st == fast_sync_status::parse_error)
             {
                 rd->release();
@@ -2382,6 +2405,52 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
             {
                 rd->release();
                 fast_done = true;
+            }
+            else if (data.size == 8192U)
+            {
+                // Request exceeded one 8 KiB provided buffer (e.g. 10 KiB POST
+                // /echo). Pull one more chunk before demoting to slow path.
+                std::string combined;
+                combined.reserve(16384U);
+                combined.append(static_cast<const char*>(data.data), data.size);
+                rd->release();
+                auto rd2 = co_await recv_stream->async_next();
+                if (!rd2)
+                {
+                    co_await stop_recv();
+                    recv_stream.reset();
+                    slow_parser = std::make_unique<request_parser>();
+                    slow_parser->reset();
+                    if (!slow_parser->consume(combined.data(), combined.size()))
+                        break;
+                    slow_parser_fed = true;
+                    handoff_slow = true;
+                    break;
+                }
+                if (rd2->size() == 0)
+                    break;
+                auto d2 = rd2->data();
+                combined.append(static_cast<const char*>(d2.data), d2.size);
+                rd2->release();
+                const auto st2 = run_sync_fast(
+                    combined.data(), combined.size(),
+                    tl_out, fast_delay_ns, fast_upgrade);
+                if (st2 == fast_sync_status::parse_error)
+                    break;
+                if (st2 == fast_sync_status::handled)
+                {
+                    fast_done = true;
+                }
+                else
+                {
+                    slow_parser = std::make_unique<request_parser>();
+                    slow_parser->reset();
+                    if (!slow_parser->consume(combined.data(), combined.size()))
+                        break;
+                    slow_parser_fed = true;
+                    handoff_slow = true;
+                    break;
+                }
             }
             else
             {
@@ -2409,6 +2478,8 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
             if (fast_upgrade)
             {
                 std::string received;
+                std::string upgrade_resp = std::move(tl_out);
+                tl_out.clear();
 #if defined(CNETMOD_HAS_IO_URING) &&             \
     defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
     defined(IORING_RECV_MULTISHOT) &&            \
@@ -2422,66 +2493,116 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                 auto sent = co_await fast_send_awaitable{
                     static_cast<io_uring_context&>(*cur_io),
                     static_cast<int>(client.native_handle()),
-                    pending_responses.data(),
-                    pending_responses.size()};
+                    upgrade_resp.data(),
+                    upgrade_resp.size()};
                 if (!sent)
                     break;
-                if (*sent < pending_responses.size())
+                if (*sent < upgrade_resp.size())
                 {
                     auto rem = co_await async_write_all(*cur_io, client,
-                        const_buffer{pending_responses.data() + *sent,
-                            pending_responses.size() - *sent},
+                        const_buffer{upgrade_resp.data() + *sent,
+                            upgrade_resp.size() - *sent},
                         cancellation);
                     if (!rem)
                         break;
                 }
 #else
                 auto written = co_await async_write_all(*cur_io, client,
-                    const_buffer{pending_responses.data(),
-                        pending_responses.size()},
+                    const_buffer{upgrade_resp.data(),
+                        upgrade_resp.size()},
                     cancellation);
                 if (!written)
                     break;
 #endif
-                pending_responses.clear();
+                upgrade_resp.clear();
                 co_await fast_upgrade->handler(*cur_io, std::move(client),
                     std::move(received), std::move(fast_upgrade->headers));
                 break;
             }
             if (fast_delay_ns > 0U)
+            {
+                std::string delayed_resp = std::move(tl_out);
+                tl_out.clear();
                 co_await async_sleep_fast(
                     *cur_io, std::chrono::nanoseconds{fast_delay_ns});
-            if (!pending_responses.empty())
+                if (!delayed_resp.empty())
+                {
+                    auto written = co_await async_write_all(*cur_io, client,
+                        const_buffer{delayed_resp.data(), delayed_resp.size()},
+                        cancellation);
+                    if (!written)
+                        break;
+                }
+            }
+            else if (!tl_out.empty())
             {
-                std::expected<std::size_t, std::error_code> written;
 #if defined(CNETMOD_HAS_IO_URING) &&             \
     defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
     defined(IORING_RECV_MULTISHOT) &&            \
     defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
-                written = co_await fast_send_awaitable{
-                    static_cast<io_uring_context&>(*cur_io),
-                    static_cast<int>(client.native_handle()),
-                    pending_responses.data(),
-                    pending_responses.size()};
+                const int fd = static_cast<int>(client.native_handle());
+                std::size_t sent_now = 0U;
+                bool send_err = false;
+                for (;;)
+                {
+                    const ssize_t n = ::send(fd, tl_out.data(), tl_out.size(),
+                        MSG_DONTWAIT | MSG_NOSIGNAL);
+                    if (n >= 0)
+                    {
+                        sent_now = static_cast<std::size_t>(n);
+                        break;
+                    }
+                    const int err = errno;
+                    if (err == EINTR)
+                        continue;
+                    if (err == EAGAIN || err == EWOULDBLOCK)
+                        break;
+                    send_err = true;
+                    break;
+                }
+                if (send_err)
+                    break;
+                if (sent_now < tl_out.size())
+                {
+                    std::string remainder_buf(
+                        tl_out.data() + sent_now, tl_out.size() - sent_now);
+                    tl_out.clear();
+                    auto written = co_await fast_send_awaitable{
+                        static_cast<io_uring_context&>(*cur_io), fd,
+                        remainder_buf.data(), remainder_buf.size()};
+                    if (!written)
+                        break;
+                    if (*written < remainder_buf.size())
+                    {
+                        auto rem = co_await async_write_all(*cur_io, client,
+                            const_buffer{remainder_buf.data() + *written,
+                                remainder_buf.size() - *written},
+                            cancellation);
+                        if (!rem)
+                            break;
+                    }
+                }
+                else
+                {
+                    tl_out.clear();
+                }
 #else
-                written = co_await async_write(*cur_io, client,
-                    const_buffer{pending_responses.data(),
-                        pending_responses.size()});
-#endif
+                std::string owned_out = std::move(tl_out);
+                tl_out.clear();
+                auto written = co_await async_write(*cur_io, client,
+                    const_buffer{owned_out.data(), owned_out.size()});
                 if (!written)
                     break;
-                if (*written < pending_responses.size())
+                if (*written < owned_out.size())
                 {
                     auto remainder = co_await async_write_all(*cur_io, client,
-                        const_buffer{pending_responses.data() + *written,
-                            pending_responses.size() - *written},
+                        const_buffer{owned_out.data() + *written,
+                            owned_out.size() - *written},
                         cancellation);
                     if (!remainder)
                         break;
                 }
-                pending_responses.clear();
-                if (pending_responses.capacity() > 16384U)
-                    std::string{}.swap(pending_responses);
+#endif
             }
 #if defined(CNETMOD_HAS_IO_URING) &&             \
     defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \

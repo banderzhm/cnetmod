@@ -68,7 +68,7 @@ auto shared_io_uring_recv_service(io_uring_context& context)
     const auto group = static_cast<std::uint16_t>(
         services.next_group.fetch_add(1, std::memory_order_relaxed));
     auto created = std::make_shared<io_uring_recv_service>(
-        context, group, 16384, 128);
+        context, group, 8192, 256);
     context.retain_owner_resource(created);
     services.loops.emplace_back(id, created);
     cached_id = id;
