@@ -34,7 +34,15 @@ namespace cnetmod::http {
     defined(IORING_RECV_MULTISHOT) &&            \
     defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
 
-// Coroutine-free cleartext HTTP/1.1 connection state machine (~176 B per
+#if defined(_MSC_VER)
+    #define CNETMOD_HTTP_FAST_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+    #define CNETMOD_HTTP_FAST_NOINLINE __attribute__((noinline))
+#else
+    #define CNETMOD_HTTP_FAST_NOINLINE
+#endif
+
+// Coroutine-free cleartext HTTP/1.1 connection state machine (~192 B per
 // connection vs ~2 KiB for two suspended coroutine frames). Handles 99.9% of
 // synchronous keep-alive / short-lived requests directly in the io_uring CQE
 // callback and seamlessly hands off HTTP/2, WebSocket, async/streaming, or
@@ -346,6 +354,150 @@ struct server::h1_fast_conn
             self->begin_handoff({});
     }
 
+    enum class sync_invoke_result : std::uint8_t
+    {
+        ok = 0,
+        fast_upgrade = 1,
+        coro_upgrade = 2,
+        error = 3,
+    };
+
+    CNETMOD_HTTP_FAST_NOINLINE static auto invoke_sync_route(
+        h1_fast_conn* self, const router::route_entry* matched_route,
+        request_parser& parser, response& resp, route_params& rp,
+        upgraded_stream_ops& fast_stream_out,
+        std::optional<request_context::connection_upgrade_state>& coro_upgrade_out) noexcept
+        -> sync_invoke_result
+    {
+        try
+        {
+            request_context rctx(self->uring, self->client, parser, resp, std::move(rp));
+            rctx.enable_connection_upgrade(&fast_stream_out);
+            matched_route->sync_handler(rctx);
+            if (fast_stream_out.vtable != nullptr)
+            {
+                if (parser.version() != http_version::http_1_1 ||
+                    resp.status_code() != status::switching_protocols ||
+                    !resp.body().empty() || resp.body_source() ||
+                    resp.is_streamed())
+                {
+                    if (fast_stream_out.state && fast_stream_out.vtable->destroy)
+                        fast_stream_out.vtable->destroy(fast_stream_out.state);
+                    fast_stream_out = {};
+                    return sync_invoke_result::error;
+                }
+                return sync_invoke_result::fast_upgrade;
+            }
+            if (auto upg = rctx.take_connection_upgrade(); upg.has_value())
+            {
+                if (parser.version() != http_version::http_1_1 ||
+                    resp.status_code() != status::switching_protocols ||
+                    !resp.body().empty() || resp.body_source() ||
+                    resp.is_streamed())
+                    return sync_invoke_result::error;
+                coro_upgrade_out = std::move(upg);
+                return sync_invoke_result::coro_upgrade;
+            }
+            return sync_invoke_result::ok;
+        }
+        catch (...)
+        {
+            if (fast_stream_out.state && fast_stream_out.vtable &&
+                fast_stream_out.vtable->destroy)
+                fast_stream_out.vtable->destroy(fast_stream_out.state);
+            fast_stream_out = {};
+            return sync_invoke_result::error;
+        }
+    }
+
+    CNETMOD_HTTP_FAST_NOINLINE static void complete_fast_upgrade(
+        h1_fast_conn* self, response& resp, std::string& tl_out,
+        std::uint16_t bid, bool more, upgraded_stream_ops fast_stream_out)
+    {
+        const auto* vt = fast_stream_out.vtable;
+        tl_out.clear();
+        resp.append_serialized_to(tl_out);
+        self->buffers.release(bid);
+        const int fd = static_cast<int>(self->client.native_handle());
+        std::size_t sent_now = 0U;
+        for (;;)
+        {
+            const ssize_t n = ::send(fd, tl_out.data(), tl_out.size(),
+                MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (n >= 0)
+            {
+                sent_now = static_cast<std::size_t>(n);
+                break;
+            }
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                break;
+            if (fast_stream_out.state && vt->destroy)
+                vt->destroy(fast_stream_out.state);
+            self->begin_close();
+            return;
+        }
+        if (sent_now == tl_out.size())
+        {
+            tl_out.clear();
+            self->upgraded_stream = fast_stream_out;
+            if (!more && !self->arm_recv())
+            {
+                auto fallback = vt->take_fallback(self->upgraded_stream.state);
+                vt->destroy(self->upgraded_stream.state);
+                self->upgraded_stream = {};
+                self->begin_handoff({}, {},
+                    request_context::connection_upgrade_state{
+                        std::move(fallback), {}});
+            }
+            return;
+        }
+        std::string rem(tl_out.data() + sent_now, tl_out.size() - sent_now);
+        tl_out.clear();
+        auto fallback = vt->take_fallback(fast_stream_out.state);
+        vt->destroy(fast_stream_out.state);
+        self->begin_handoff({}, std::move(rem),
+            request_context::connection_upgrade_state{
+                std::move(fallback), {}});
+    }
+
+    CNETMOD_HTTP_FAST_NOINLINE static void complete_coro_upgrade(
+        h1_fast_conn* self, response& resp, std::string& tl_out,
+        std::uint16_t bid,
+        std::optional<request_context::connection_upgrade_state>& upgrade_out)
+    {
+        tl_out.clear();
+        resp.append_serialized_to(tl_out);
+        self->buffers.release(bid);
+        const int fd = static_cast<int>(self->client.native_handle());
+        std::size_t sent_now = 0U;
+        for (;;)
+        {
+            const ssize_t n = ::send(fd, tl_out.data(), tl_out.size(),
+                MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (n >= 0)
+            {
+                sent_now = static_cast<std::size_t>(n);
+                break;
+            }
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                break;
+            upgrade_out.reset();
+            self->begin_close();
+            return;
+        }
+        std::string rem;
+        if (sent_now < tl_out.size())
+            rem.assign(tl_out.data() + sent_now, tl_out.size() - sent_now);
+        tl_out.clear();
+        auto upg = std::move(upgrade_out);
+        upgrade_out.reset();
+        self->begin_handoff({}, std::move(rem), std::move(upg));
+    }
+
     static void on_recv_completion(uring_overlapped& op, int32_t result,
         std::uint32_t flags)
     {
@@ -551,140 +703,30 @@ struct server::h1_fast_conn
         if (self->owner.response_headers_.emit_date)
             tl_resp.set_cached_date_header(self->owner.date_cache_.get());
 
-        std::optional<request_context::connection_upgrade_state> upgrade_out;
-        upgraded_stream_ops fast_stream_out{};
-        try
+        if (matched_route->prepared)
         {
-            if (matched_route->prepared)
-            {
-                tl_resp.set_prepared(*matched_route->prepared);
-            }
-            else
-            {
-                request_context rctx(self->uring, self->client, tl_parser, tl_resp, std::move(rp));
-                rctx.enable_connection_upgrade(&fast_stream_out);
-                matched_route->sync_handler(rctx);
-                if (fast_stream_out.vtable != nullptr)
-                {
-                    if (tl_parser.version() != http_version::http_1_1 ||
-                        tl_resp.status_code() != status::switching_protocols ||
-                        !tl_resp.body().empty() || tl_resp.body_source() ||
-                        tl_resp.is_streamed())
-                    {
-                        if (fast_stream_out.state && fast_stream_out.vtable->destroy)
-                            fast_stream_out.vtable->destroy(fast_stream_out.state);
-                        self->buffers.release(bid);
-                        self->begin_close();
-                        return;
-                    }
-                }
-                else if (auto upg = rctx.take_connection_upgrade(); upg.has_value())
-                {
-                    if (tl_parser.version() != http_version::http_1_1 ||
-                        tl_resp.status_code() != status::switching_protocols ||
-                        !tl_resp.body().empty() || tl_resp.body_source() ||
-                        tl_resp.is_streamed())
-                    {
-                        self->buffers.release(bid);
-                        self->begin_close();
-                        return;
-                    }
-                    upgrade_out = std::move(upg);
-                }
-            }
+            tl_resp.set_prepared(*matched_route->prepared);
         }
-        catch (...)
+        else
         {
-            if (fast_stream_out.state && fast_stream_out.vtable &&
-                fast_stream_out.vtable->destroy)
-                fast_stream_out.vtable->destroy(fast_stream_out.state);
-            self->buffers.release(bid);
-            self->begin_close();
-            return;
-        }
-
-        if (fast_stream_out.vtable != nullptr)
-        {
-            const auto* vt = fast_stream_out.vtable;
-            tl_out.clear();
-            tl_resp.append_serialized_to(tl_out);
-            self->buffers.release(bid);
-            const int fd = static_cast<int>(self->client.native_handle());
-            std::size_t sent_now = 0U;
-            for (;;)
+            thread_local std::optional<request_context::connection_upgrade_state> tl_upgrade_out;
+            upgraded_stream_ops fast_stream_out{};
+            const auto inv = invoke_sync_route(
+                self, matched_route, tl_parser, tl_resp, rp,
+                fast_stream_out, tl_upgrade_out);
+            if (inv != sync_invoke_result::ok) [[unlikely]]
             {
-                const ssize_t n = ::send(fd, tl_out.data(), tl_out.size(),
-                    MSG_DONTWAIT | MSG_NOSIGNAL);
-                if (n >= 0)
+                if (inv == sync_invoke_result::fast_upgrade)
+                    complete_fast_upgrade(self, tl_resp, tl_out, bid, more, fast_stream_out);
+                else if (inv == sync_invoke_result::coro_upgrade)
+                    complete_coro_upgrade(self, tl_resp, tl_out, bid, tl_upgrade_out);
+                else
                 {
-                    sent_now = static_cast<std::size_t>(n);
-                    break;
-                }
-                if (errno == EINTR)
-                    continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK)
-                    break;
-                if (fast_stream_out.state && vt->destroy)
-                    vt->destroy(fast_stream_out.state);
-                self->begin_close();
-                return;
-            }
-            if (sent_now == tl_out.size())
-            {
-                tl_out.clear();
-                self->upgraded_stream = fast_stream_out;
-                if (!more && !self->arm_recv())
-                {
-                    auto fallback = vt->take_fallback(self->upgraded_stream.state);
-                    vt->destroy(self->upgraded_stream.state);
-                    self->upgraded_stream = {};
-                    self->begin_handoff({}, {},
-                        request_context::connection_upgrade_state{
-                            std::move(fallback), {}});
+                    self->buffers.release(bid);
+                    self->begin_close();
                 }
                 return;
             }
-            std::string rem(tl_out.data() + sent_now, tl_out.size() - sent_now);
-            tl_out.clear();
-            auto fallback = vt->take_fallback(fast_stream_out.state);
-            vt->destroy(fast_stream_out.state);
-            self->begin_handoff({}, std::move(rem),
-                request_context::connection_upgrade_state{
-                    std::move(fallback), {}});
-            return;
-        }
-
-        if (upgrade_out)
-        {
-            tl_out.clear();
-            tl_resp.append_serialized_to(tl_out);
-            self->buffers.release(bid);
-            // Send 101 Switching Protocols immediately without blocking so the
-            // client overlaps RTT while multishot_recv finishes cancelling.
-            const int fd = static_cast<int>(self->client.native_handle());
-            std::size_t sent_now = 0U;
-            for (;;)
-            {
-                const ssize_t n = ::send(fd, tl_out.data(), tl_out.size(),
-                    MSG_DONTWAIT | MSG_NOSIGNAL);
-                if (n >= 0)
-                {
-                    sent_now = static_cast<std::size_t>(n);
-                    break;
-                }
-                if (errno == EINTR)
-                    continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK)
-                    break;
-                self->begin_close();
-                return;
-            }
-            std::string rem;
-            if (sent_now < tl_out.size())
-                rem.assign(tl_out.data() + sent_now, tl_out.size() - sent_now);
-            tl_out.clear();
-            self->begin_handoff({}, std::move(rem), std::move(upgrade_out));
-            return;
         }
 
         if (tl_resp.body_source() || tl_resp.is_streamed() ||
