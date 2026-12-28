@@ -2053,6 +2053,9 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
         const endpoint* cached_matched = nullptr;
         std::optional<http_method> cached_method;
         std::string cached_path;
+        std::string cached_param_key;
+        std::string cached_param_val;
+        bool cached_has_param = false;
         while (keep_alive)
         {
             if (parse_buffered_request)
@@ -2229,6 +2232,11 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
             {
                 matched_route = cached_route;
                 rp.matched = cached_matched;
+                if (cached_has_param)
+                {
+                    rp.inline_named[0] = {cached_param_key, cached_param_val};
+                    rp.inline_count = 1U;
+                }
             }
             else
             {
@@ -2240,13 +2248,19 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                     matched_route = mr->route;
                     rp = std::move(mr->params);
                     if (parsed_method.has_value() &&
-                        rp.inline_count == 0U && rp.named.empty() &&
+                        rp.inline_count <= 1U && rp.named.empty() &&
                         rp.wildcard.empty())
                     {
                         cached_route = matched_route;
                         cached_matched = rp.matched;
                         cached_method = parsed_method;
                         cached_path.assign(path);
+                        cached_has_param = (rp.inline_count == 1U);
+                        if (cached_has_param)
+                        {
+                            cached_param_key.assign(rp.inline_named[0].key);
+                            cached_param_val.assign(rp.inline_named[0].value);
+                        }
                     }
                 }
             }
@@ -2414,6 +2428,9 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                     connection_upgrade = rctx.take_connection_upgrade();
                 }
             }
+
+            if (const auto delay_ns = resp.response_delay_ns(); delay_ns > 0U)
+                co_await async_sleep_fast(*cur_io, std::chrono::nanoseconds{delay_ns});
 
             if (connection_upgrade)
             {
@@ -2623,7 +2640,8 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
     defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
     defined(IORING_RECV_MULTISHOT) &&            \
     defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
-            if (keep_alive && recv_stream && sync_route != nullptr)
+            if (keep_alive && recv_stream && sync_route != nullptr &&
+                resp.response_delay_ns() == 0U)
             {
                 thread_local std::uint32_t worker_req_tick = 0;
                 thread_local std::size_t worker_probe_cursor = 0;

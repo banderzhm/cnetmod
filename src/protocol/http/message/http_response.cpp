@@ -437,6 +437,7 @@ void response::reset(int status_code, http_version version) noexcept
     if (!body_.empty())
         body_.clear();
     omit_h2_content_length_ = false;
+    response_delay_ns_ = 0U;
     if (has_extended_state_ || headers_snapshot_valid_ || body_is_transformed_) [[unlikely]]
         reset_extended();
 }

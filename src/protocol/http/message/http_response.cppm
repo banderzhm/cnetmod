@@ -90,6 +90,22 @@ public:
         return omit_h2_content_length_;
     }
 
+    /// Schedule a non-blocking server-side delay before transmitting this
+    /// response (useful for rate-limiting, tarpitting, or simulated latency
+    /// without allocating a per-request child coroutine frame).
+    auto set_response_delay(std::chrono::nanoseconds delay) noexcept -> response&
+    {
+        response_delay_ns_ = delay.count() > 0
+            ? static_cast<std::uint64_t>(delay.count())
+            : 0U;
+        return *this;
+    }
+
+    [[nodiscard]] auto response_delay_ns() const noexcept -> std::uint64_t
+    {
+        return response_delay_ns_;
+    }
+
     auto set_body(std::string_view body) -> response&;
 
     auto set_body(std::string body) -> response&;
@@ -417,6 +433,7 @@ private:
     std::uint16_t active_common_headers_{};
     bool has_extended_state_{false};
     bool omit_h2_content_length_{false};
+    std::uint64_t response_delay_ns_{0U};
     mutable header_map headers_snapshot_;
     mutable bool headers_snapshot_valid_{};
     header_map trailers_;
