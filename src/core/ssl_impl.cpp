@@ -1096,9 +1096,14 @@ auto ssl_stream::async_read(mutable_buffer buffer)
 auto ssl_stream::async_read(mutable_buffer buffer, cancel_token& token)
     -> task<std::expected<std::size_t, std::error_code>>
 {
+    bool locked = false;
     for (;;)
     {
-        co_await engine_mutex_.lock();
+        if (!locked)
+        {
+            co_await engine_mutex_.lock();
+            locked = true;
+        }
         const int ret = SSL_read(ssl_, buffer.data, static_cast<int>(buffer.size));
         if (ret > 0)
         {
@@ -1113,6 +1118,7 @@ auto ssl_stream::async_read(mutable_buffer buffer, cancel_token& token)
             if (direct_socket_bio_)
             {
                 engine_mutex_.unlock();
+                locked = false;
     #if defined(CNETMOD_PLATFORM_LINUX)
                 auto ready = co_await wait_for_ssl_socket(io_ctx_, sock_, false, token);
                 if (!ready)
@@ -1129,12 +1135,17 @@ auto ssl_stream::async_read(mutable_buffer buffer, cancel_token& token)
                     co_return std::unexpected(flushed.error());
                 }
             }
-            engine_mutex_.unlock();
     #if defined(CNETMOD_PLATFORM_LINUX)
             if (is_queue_bio(rbio_))
             {
+                // Keep rbio_ within its 16 KiB initial slab (avoids doubling
+                // to 32 KiB per TLS connection on json-tls-4096) and perform
+                // prepare_write/commit_write under engine_mutex_ with zero
+                // extra lock/unlock pairs (lock carries into next SSL_read).
                 auto* const rq = queue_of(rbio_);
-                auto dst = rq->prepare_write(16640U);
+                auto dst = rq->prepare_write(16384U);
+                engine_mutex_.unlock();
+                locked = false;
                 if (dst.data != nullptr)
                 {
                     auto read = co_await cnetmod::async_read(
@@ -1144,10 +1155,20 @@ auto ssl_stream::async_read(mutable_buffer buffer, cancel_token& token)
                     if (*read == 0)
                         co_return std::unexpected(
                             std::make_error_code(std::errc::connection_reset));
+                    co_await engine_mutex_.lock();
+                    locked = true;
                     rq->commit_write(*read);
                     break;
                 }
             }
+            else
+            {
+                engine_mutex_.unlock();
+                locked = false;
+            }
+    #else
+            engine_mutex_.unlock();
+            locked = false;
     #endif
             auto filled = co_await fill_rbio(token);
             if (!filled)
@@ -1161,6 +1182,7 @@ auto ssl_stream::async_read(mutable_buffer buffer, cancel_token& token)
             if (direct_socket_bio_)
             {
                 engine_mutex_.unlock();
+                locked = false;
     #if defined(CNETMOD_PLATFORM_LINUX)
                 auto ready = co_await wait_for_ssl_socket(io_ctx_, sock_, true, token);
                 if (!ready)
@@ -1170,6 +1192,7 @@ auto ssl_stream::async_read(mutable_buffer buffer, cancel_token& token)
             }
             auto flushed = co_await flush_wbio(token);
             engine_mutex_.unlock();
+            locked = false;
             if (!flushed)
             {
                 co_return std::unexpected(flushed.error());
@@ -1309,12 +1332,16 @@ auto ssl_stream::async_write(const_buffer buffer, cancel_token& token)
                     co_return std::unexpected(flushed.error());
                 }
             }
-            engine_mutex_.unlock();
     #if defined(CNETMOD_PLATFORM_LINUX)
             if (is_queue_bio(rbio_))
             {
+                // Keep rbio_ within its 16 KiB initial slab (avoids doubling
+                // to 32 KiB per TLS connection on json-tls-4096) and perform
+                // prepare_write/commit_write under engine_mutex_ so concurrent
+                // HTTP/2 TLS / SSL_shutdown cannot race on rbio_ metadata.
                 auto* const rq = queue_of(rbio_);
-                auto dst = rq->prepare_write(16640U);
+                auto dst = rq->prepare_write(16384U);
+                engine_mutex_.unlock();
                 if (dst.data != nullptr)
                 {
                     auto read = co_await cnetmod::async_read(
@@ -1324,10 +1351,18 @@ auto ssl_stream::async_write(const_buffer buffer, cancel_token& token)
                     if (*read == 0)
                         co_return std::unexpected(
                             std::make_error_code(std::errc::connection_reset));
+                    co_await engine_mutex_.lock();
                     rq->commit_write(*read);
+                    engine_mutex_.unlock();
                     break;
                 }
             }
+            else
+            {
+                engine_mutex_.unlock();
+            }
+    #else
+            engine_mutex_.unlock();
     #endif
             auto filled = co_await fill_rbio(token);
             if (!filled)
