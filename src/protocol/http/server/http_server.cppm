@@ -2,6 +2,14 @@ module;
 
 #include <cnetmod/config.hpp>
 
+#if defined(_MSC_VER) && !defined(__clang__)
+    #define CNETMOD_HTTP_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+    #define CNETMOD_HTTP_NOINLINE __attribute__((noinline))
+#else
+    #define CNETMOD_HTTP_NOINLINE
+#endif
+
 export module cnetmod.protocol.http:server;
 
 import std;
@@ -192,7 +200,9 @@ private:
         cancel_token& cancellation, async_wait_group& completed) -> task<void>;
     auto handle_connection(socket client, io_context& io, conn_count_guard ownership) -> task<void>;
 #ifdef CNETMOD_HAS_SSL
-    auto handle_tls_connection(socket& client, io_context& io,
+    // Prevent LTO/HALO from inlining TLS (~8.5 KB) or HTTP/2 (~23 KB)
+    // coroutine frames into cleartext HTTP/1.1 connection frames.
+    CNETMOD_HTTP_NOINLINE auto handle_tls_connection(socket& client, io_context& io,
         cancel_token& cancellation, cancel_token& write_cancellation) -> task<void>;
 #endif
 
@@ -201,7 +211,7 @@ private:
         std::size_t initial_len,
         cancel_token& cancellation) -> task<void>;
 
-    auto handle_h2(socket& client, io_context& io,
+    CNETMOD_HTTP_NOINLINE auto handle_h2(socket& client, io_context& io,
         std::span<const std::byte> initial,
         cancel_token& cancellation, cancel_token& write_cancellation) -> task<void>;
 
@@ -214,9 +224,9 @@ private:
     auto make_h2_buffered_request_filter() -> v2::buffered_request_filter;
 
 #ifdef CNETMOD_HAS_SSL
-    auto handle_h1_tls(socket& client, io_context& io, ssl_stream& ssl,
+    CNETMOD_HTTP_NOINLINE auto handle_h1_tls(socket& client, io_context& io, ssl_stream& ssl,
         cancel_token& cancellation) -> task<void>;
-    auto handle_h2_tls(socket& client, io_context& io, ssl_stream& ssl,
+    CNETMOD_HTTP_NOINLINE auto handle_h2_tls(socket& client, io_context& io, ssl_stream& ssl,
         cancel_token& cancellation, cancel_token& write_cancellation) -> task<void>;
 #endif
 
