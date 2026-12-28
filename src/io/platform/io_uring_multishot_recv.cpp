@@ -121,10 +121,38 @@ io_uring_multishot_recv::io_uring_multishot_recv(
     operation_.completion_context = this;
 }
 
+void io_uring_multishot_recv::push_ready(ready_buffer item)
+{
+    if (overflow_ready_.empty() && inline_count_ < inline_ready_.size())
+    {
+        const auto tail = static_cast<std::size_t>(
+            (inline_head_ + inline_count_) & (inline_ready_.size() - 1U));
+        inline_ready_[tail] = item;
+        ++inline_count_;
+        return;
+    }
+    overflow_ready_.push_back(item);
+}
+
+auto io_uring_multishot_recv::pop_ready() noexcept -> ready_buffer
+{
+    if (inline_count_ != 0U)
+    {
+        const auto item = inline_ready_[inline_head_];
+        inline_head_ = static_cast<std::uint8_t>(
+            (inline_head_ + 1U) & (inline_ready_.size() - 1U));
+        --inline_count_;
+        return item;
+    }
+    const auto item = overflow_ready_.front();
+    overflow_ready_.pop_front();
+    return item;
+}
+
 io_uring_multishot_recv::~io_uring_multishot_recv()
 {
-    for (const auto& ready : ready_)
-        release_buffer(ready.buffer_id);
+    while (has_ready())
+        release_buffer(pop_ready().buffer_id);
 }
 
 void io_uring_multishot_recv::on_completion(
@@ -151,7 +179,7 @@ void io_uring_multishot_recv::handle_completion(int32_t result, std::uint32_t fl
         }
         else
         {
-            ready_.push_back({buffer_id, static_cast<std::size_t>(result)});
+            push_ready({buffer_id, static_cast<std::size_t>(result)});
         }
     }
     else if (result <= 0)
@@ -207,10 +235,9 @@ auto io_uring_multishot_recv::start() -> std::expected<void, std::error_code>
 
 auto io_uring_multishot_recv::next_awaitable::await_ready() noexcept -> bool
 {
-    if (!owner_->ready_.empty())
+    if (owner_->has_ready())
     {
-        const auto ready = owner_->ready_.front();
-        owner_->ready_.pop_front();
+        const auto ready = owner_->pop_ready();
         immediate_ = io_uring_received_buffer{owner_, ready.buffer_id, ready.size};
         has_immediate_ = true;
         return true;
@@ -297,13 +324,13 @@ auto io_uring_multishot_recv::async_stop()
 
 void io_uring_multishot_recv::append_buffered_data(std::string& output)
 {
-    for (const auto& ready : ready_)
+    while (has_ready())
     {
+        const auto ready = pop_ready();
         const auto view = buffers_->buffer(ready.buffer_id);
         output.append(static_cast<const char*>(view.data), ready.size);
         release_buffer(ready.buffer_id);
     }
-    ready_.clear();
 }
 
 void io_uring_multishot_recv::release_buffer(std::uint16_t buffer_id) noexcept

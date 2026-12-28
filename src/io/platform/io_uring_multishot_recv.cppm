@@ -105,11 +105,21 @@ private:
     auto start() -> std::expected<void, std::error_code>;
     void release_buffer(std::uint16_t buffer_id) noexcept;
 
+    void push_ready(ready_buffer item);
+    [[nodiscard]] auto has_ready() const noexcept -> bool
+    {
+        return inline_count_ != 0U || !overflow_ready_.empty();
+    }
+    [[nodiscard]] auto pop_ready() noexcept -> ready_buffer;
+
     io_uring_context* context_{};
     int socket_fd_ = -1;
     io_uring_buffer_ring* buffers_{};
     uring_overlapped operation_{};
-    std::deque<ready_buffer> ready_;
+    std::array<ready_buffer, 4U> inline_ready_{};
+    std::uint8_t inline_head_{0U};
+    std::uint8_t inline_count_{0U};
+    std::deque<ready_buffer> overflow_ready_;
     uring_overlapped* next_waiter_{};
     uring_overlapped* stop_waiter_{};
     int terminal_result_{};

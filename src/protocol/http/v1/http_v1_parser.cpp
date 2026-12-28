@@ -160,13 +160,12 @@ namespace detail {
 } // namespace detail
 
 request_parser::request_parser()
-    : request_parser(4096) {}
+    : request_parser(512) {}
 
 request_parser::request_parser(std::size_t initial_capacity)
 {
     buf_.reserve(std::min(initial_capacity, max_header_size));
-    header_fields_.reserve(16);
-    header_index_.reserve(32);
+    header_fields_.reserve(8);
     common_headers_mask_ = 0U;
 }
 
