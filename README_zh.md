@@ -1,6 +1,6 @@
 # cnetmod
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **cnetmod** 是一个面向生产环境的高性能跨平台 **C++23 模块（Modules）** 异步网络引擎与全栈协议库，基于 C++ 原生无栈协程与各平台原生异步 I/O 后端（`io_uring`、`IOCP`、`kqueue`、`epoll`）构建。
 
@@ -319,4 +319,4 @@ cmake --build build-full --target cnetmod_build_all
 
 ## 许可证
 
-MITNC-1.0 许可证。详见 [LICENSE](LICENSE)。
+MIT 许可证。详见 [LICENSE](LICENSE)。

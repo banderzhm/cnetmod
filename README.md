@@ -1,6 +1,6 @@
 # cnetmod
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **cnetmod** is a high-performance, cross-platform **C++23 Modules** asynchronous networking engine and full-stack protocol library, built on native stackless coroutines and platform-native I/O backends (`io_uring`, `IOCP`, `kqueue`, `epoll`).
 
@@ -319,4 +319,4 @@ Pure C++23 module interfaces (`.cppm`) with platform-specific I/O implementation
 
 ## License
 
-MITNC-1.0. See [LICENSE](LICENSE) for details.
+MIT. See [LICENSE](LICENSE) for details.
