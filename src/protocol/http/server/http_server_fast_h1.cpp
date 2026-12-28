@@ -50,6 +50,8 @@ struct server::h1_fast_conn
 
     struct delay_state
     {
+        uring_overlapped timer_op{};
+        __kernel_timespec ts{};
         std::string pending_reply;
         std::string queued_input;
         bool keep_alive{true};
@@ -202,6 +204,24 @@ struct server::h1_fast_conn
         return delay && delay->timer_active;
     }
 
+    void cancel_timer() noexcept
+    {
+        if (!has_active_timer())
+            return;
+        auto* sqe = uring.prepare_sqe();
+        if (!sqe)
+        {
+            (void)uring.submit();
+            sqe = uring.prepare_sqe();
+        }
+        if (sqe)
+        {
+            ::io_uring_prep_cancel(sqe, &delay->timer_op, 0);
+            ::io_uring_sqe_set_data(sqe, nullptr);
+            (void)uring.flush();
+        }
+    }
+
     void begin_close() noexcept
     {
         closing.store(true, std::memory_order_release);
@@ -211,6 +231,7 @@ struct server::h1_fast_conn
             return;
         }
         cancel_recv();
+        cancel_timer();
     }
 
     void begin_handoff(std::string initial, std::string pending_send = {},
@@ -225,26 +246,42 @@ struct server::h1_fast_conn
             return;
         }
         cancel_recv();
+        cancel_timer();
     }
 
     auto arm_delay_timer(std::uint64_t delay_ns, std::string_view reply,
         bool keep_alive) -> bool
     {
         if (!delay)
+        {
             delay = std::make_unique<delay_state>();
+            delay->timer_op.completion = &on_delay_timer;
+            delay->timer_op.completion_context = this;
+        }
         delay->pending_reply.assign(reply.data(), reply.size());
         delay->queued_input.clear();
         delay->keep_alive = keep_alive;
+        delay->ts.tv_sec = static_cast<long long>(delay_ns / 1000000000ULL);
+        delay->ts.tv_nsec = static_cast<long long>(delay_ns % 1000000000ULL);
+        auto* sqe = uring.prepare_sqe();
+        if (!sqe)
+        {
+            (void)uring.submit();
+            sqe = uring.prepare_sqe();
+        }
+        if (!sqe)
+            return false;
+        ::io_uring_prep_timeout(sqe, &delay->ts, 0, 0);
+        ::io_uring_sqe_set_data(sqe, &delay->timer_op);
         delay->timer_active = true;
-        uring.schedule_timer_callback(
-            io_uring_context::monotonic_now_ns() + delay_ns,
-            &on_delay_timer, this);
+        (void)uring.flush();
         return true;
     }
 
-    static void on_delay_timer(void* raw_self) noexcept
+    static void on_delay_timer(uring_overlapped& op, int32_t /*result*/,
+        std::uint32_t /*flags*/)
     {
-        auto* self = static_cast<h1_fast_conn*>(raw_self);
+        auto* self = static_cast<h1_fast_conn*>(op.completion_context);
         auto& d = *self->delay;
         d.timer_active = false;
 
