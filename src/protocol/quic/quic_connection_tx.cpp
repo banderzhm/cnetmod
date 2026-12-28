@@ -272,6 +272,7 @@ auto quic_connection::pack_and_send_packets()
         {
             primary_socket_only = true;
             impl_->sending_application_path_id = 0U;
+            const auto batch_now = std::chrono::steady_clock::now();
             for (std::size_t index{};
                 index < quic_connection_impl::max_send_batch_datagrams; ++index)
             {
@@ -280,7 +281,8 @@ auto quic_connection::pack_and_send_packets()
                 {
                     auto built = pack_one_rtt_packet(false,
                         std::move(impl_->application_packet_storage[index]),
-                        std::addressof(impl_->application_payload_storage[index]));
+                        std::addressof(impl_->application_payload_storage[index]),
+                        batch_now);
                     // No datagram in this batch has been submitted yet. Abort
                     // the entire local prefix before pacing, observers, or UDP;
                     // the caller closes recovery after this lock is released.
@@ -740,7 +742,8 @@ auto quic_connection::pack_handshake_packet() -> std::vector<std::byte>
 
 auto quic_connection::pack_one_rtt_packet(bool pto_probe,
     std::vector<std::byte> packet_storage,
-    std::vector<std::byte>* payload_storage)
+    std::vector<std::byte>* payload_storage,
+    std::optional<time_point> batch_now)
     -> std::expected<std::vector<std::byte>, std::error_code>
 {
     if (!impl_->tls)
@@ -1127,7 +1130,7 @@ auto quic_connection::pack_one_rtt_packet(bool pto_probe,
                                       contains_path_mtu_probe) &&
         !contains_connection_close;
     path.recovery.on_packet_sent(packet_number, packet.size(),
-        std::chrono::steady_clock::now(), recovery_tracked,
+        batch_now ? *batch_now : std::chrono::steady_clock::now(), recovery_tracked,
         pn_space::application, std::move(retransmittable_frames),
         path_mtu_probe_target, pto_probe);
     return packet;

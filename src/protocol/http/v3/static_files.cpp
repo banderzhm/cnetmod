@@ -57,12 +57,30 @@ namespace {
         std::unordered_map<std::string, std::shared_ptr<const cached_static_file>, sv_hash, sv_equal> entries;
     };
 
+    struct worker_static_holder
+    {
+        std::shared_ptr<const cached_static_file> keep_alive;
+        std::string body;
+    };
+
+    struct worker_cached_handles
+    {
+        std::shared_ptr<const cached_static_file> source;
+        std::shared_ptr<const std::string> local_content;
+        std::shared_ptr<const qpack_static_response_headers> local_headers;
+    };
+
     struct worker_v3_pin
     {
         std::shared_ptr<const v3_catalog_snapshot> current;
         std::uint64_t local_gen{0};
         std::int64_t next_check_ns{0};
         std::uint32_t req_tick{0};
+        // Per-worker isolated shared_ptr control blocks for hot small files
+        // (<= 256 KiB): every QUIC STREAM frame created and retired on this
+        // worker increments/decrements an L1-local refcount with zero
+        // cross-core / cross-NUMA atomic cache-line bouncing.
+        std::unordered_map<std::string, worker_cached_handles, sv_hash, sv_equal> local_handles;
     };
 
     inline std::atomic<std::uint64_t> g_next_static_state_id{1U};
@@ -178,16 +196,19 @@ namespace {
     }
 
     auto populate_response(const cached_static_file& resource,
-        http_method method, http3_response& response)
+        http_method method, http3_response& response,
+        const worker_cached_handles* local = nullptr)
         -> std::expected<void, std::error_code>
     {
         response.status = status::ok;
+        const auto& content = (local && local->local_content) ? local->local_content : resource.content;
+        const auto& headers = (local && local->local_headers) ? local->local_headers : resource.encoded_headers;
         // Decide before constructing fields: a resource-only response uses
         // the cached block without allocating a temporary header map.
         // Existing caller fields retain their values on the ordinary path.
-        if (resource.content && resource.encoded_headers && response.headers.empty())
+        if (content && headers && response.headers.empty())
         {
-            response.static_headers = resource.encoded_headers;
+            response.static_headers = headers;
         }
         else
         {
@@ -201,9 +222,9 @@ namespace {
 
         if (method == http_method::HEAD || resource.size == 0)
             return {};
-        if (resource.content)
+        if (content)
         {
-            response.shared_body = resource.content;
+            response.shared_body = content;
             return {};
         }
 
@@ -332,6 +353,7 @@ auto serve_dir(static_file_options options) -> static_file_handler
             auto [snap, gen] = shared->snapshot();
             pin.current = std::move(snap);
             pin.local_gen = gen;
+            pin.local_handles.clear();
         }
 
         // Single-flight periodic revalidation using coarse monotonic clock (~4ns vDSO),
@@ -388,7 +410,33 @@ auto serve_dir(static_file_options options) -> static_file_handler
         if (auto cached_it = pin.current->entries.find(std::string_view{key_buf});
             cached_it != pin.current->entries.end())
         {
-            auto populated = populate_response(*cached_it->second, request.method, response);
+            const auto& entry_ptr = cached_it->second;
+            const worker_cached_handles* local_ptr = nullptr;
+            constexpr std::uintmax_t kPerWorkerCloneLimit = 256U * 1024U;
+            if (entry_ptr->content && entry_ptr->size <= kPerWorkerCloneLimit)
+            {
+                auto local_it = pin.local_handles.find(std::string_view{key_buf});
+                if (local_it == pin.local_handles.end() || local_it->second.source != entry_ptr)
+                {
+                    auto holder = std::make_shared<worker_static_holder>(
+                        worker_static_holder{entry_ptr, *entry_ptr->content});
+                    worker_cached_handles h;
+                    h.source = entry_ptr;
+                    h.local_content = std::shared_ptr<const std::string>(
+                        holder, std::addressof(holder->body));
+                    if (entry_ptr->encoded_headers)
+                        h.local_headers = std::shared_ptr<const qpack_static_response_headers>(
+                            holder, entry_ptr->encoded_headers.get());
+                    auto [ins_it, _] = pin.local_handles.insert_or_assign(
+                        cached_it->first, std::move(h));
+                    local_ptr = std::addressof(ins_it->second);
+                }
+                else
+                {
+                    local_ptr = std::addressof(local_it->second);
+                }
+            }
+            auto populated = populate_response(*entry_ptr, request.method, response, local_ptr);
             if (!populated)
                 return std::unexpected(populated.error());
             return true;

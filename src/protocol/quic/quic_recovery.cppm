@@ -25,6 +25,7 @@ public:
     [[nodiscard]] auto empty() const noexcept -> bool;
     [[nodiscard]] auto size() const noexcept -> std::size_t;
     auto push_back(quic_send_frame frame) -> void;
+    auto clear() noexcept -> void;
     [[nodiscard]] auto operator[](std::size_t index) -> quic_send_frame&;
     [[nodiscard]] auto operator[](std::size_t index) const
         -> const quic_send_frame&;
@@ -222,6 +223,8 @@ private:
     congestion_controller congestion_;
     std::array<sent_packet_store, packet_number_space_count> sent_packets_;
     std::array<std::size_t, packet_number_space_count> alias_counts_{};
+    std::vector<std::uint64_t> ack_scratch_;
+    std::vector<std::uint64_t> lost_scratch_;
 };
 
 } // namespace cnetmod::quic

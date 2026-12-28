@@ -548,7 +548,8 @@ private:
     [[nodiscard]] auto pack_handshake_packet() -> std::vector<std::byte>;
     [[nodiscard]] auto pack_one_rtt_packet(bool pto_probe = false,
         std::vector<std::byte> packet_storage = {},
-        std::vector<std::byte>* payload_storage = nullptr)
+        std::vector<std::byte>* payload_storage = nullptr,
+        std::optional<time_point> batch_now = std::nullopt)
         -> std::expected<std::vector<std::byte>, std::error_code>;
     [[nodiscard]] auto pack_path_validation_packet(std::span<const std::byte> frame)
         -> std::vector<std::byte>;

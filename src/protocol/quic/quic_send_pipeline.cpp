@@ -93,7 +93,11 @@ auto quic_send_frame::owned(std::vector<std::byte> bytes,
 {
     quic_send_frame result;
     result.owned_bytes_ = std::move(bytes);
-    result.stream_ = stream;
+    if (stream)
+    {
+        result.stream_id_ = *stream;
+        result.flags_ |= 0x20U;
+    }
     return result;
 }
 
@@ -110,8 +114,9 @@ auto quic_send_frame::inline_stream(std::span<const std::byte> header,
     if (!payload.empty())
         std::memcpy(result.stream_header_.data() + header.size(),
             payload.data(), payload.size());
-    result.stream_header_size_ = header.size() + payload.size();
-    result.stream_ = stream;
+    result.stream_header_size_ = static_cast<std::uint16_t>(header.size() + payload.size());
+    result.stream_id_ = stream;
+    result.flags_ |= 0x20U;
     return result;
 }
 
@@ -119,16 +124,19 @@ auto quic_send_frame::shared_stream(std::span<const std::byte> header,
     std::shared_ptr<const std::string> body, std::size_t body_offset,
     std::size_t body_size, std::uint64_t stream) -> quic_send_frame
 {
-    if (!body || header.size() > quic_send_frame{}.stream_header_.size() ||
-        body_offset > body->size() || body_size > body->size() - body_offset)
+    if (!body || header.size() > inline_capacity ||
+        body_offset > body->size() || body_size > body->size() - body_offset ||
+        body_offset > std::numeric_limits<std::uint32_t>::max() ||
+        body_size > std::numeric_limits<std::uint32_t>::max())
         std::terminate();
     quic_send_frame result;
-    std::ranges::copy(header, result.stream_header_.begin());
-    result.stream_header_size_ = header.size();
+    std::memcpy(result.stream_header_.data(), header.data(), header.size());
+    result.stream_header_size_ = static_cast<std::uint16_t>(header.size());
     result.shared_bytes_ = std::move(body);
-    result.shared_offset_ = body_offset;
-    result.shared_size_ = body_size;
-    result.stream_ = stream;
+    result.shared_offset_ = static_cast<std::uint32_t>(body_offset);
+    result.shared_size_ = static_cast<std::uint32_t>(body_size);
+    result.stream_id_ = stream;
+    result.flags_ |= 0x20U;
     return result;
 }
 
@@ -138,8 +146,10 @@ auto quic_send_frame::shared_stream_with_prefix(
     std::size_t body_size, std::uint64_t stream) -> quic_send_frame
 {
     if (!body || header.empty() ||
-        header.size() > quic_send_frame{}.stream_header_.size() ||
+        header.size() > inline_capacity ||
         body_offset > body->size() || body_size > body->size() - body_offset ||
+        body_offset > std::numeric_limits<std::uint32_t>::max() ||
+        body_size > std::numeric_limits<std::uint32_t>::max() ||
         prefix.size() > std::numeric_limits<std::size_t>::max() - header.size() ||
         body_size > std::numeric_limits<std::size_t>::max() - header.size() - prefix.size())
         std::terminate();
@@ -150,7 +160,7 @@ auto quic_send_frame::shared_stream_with_prefix(
         if (!prefix.empty())
             std::memcpy(result.stream_header_.data() + header.size(),
                 prefix.data(), prefix.size());
-        result.stream_header_size_ = header.size() + prefix.size();
+        result.stream_header_size_ = static_cast<std::uint16_t>(header.size() + prefix.size());
     }
     else
     {
@@ -159,9 +169,10 @@ auto quic_send_frame::shared_stream_with_prefix(
         result.owned_bytes_.insert(result.owned_bytes_.end(), prefix.begin(), prefix.end());
     }
     result.shared_bytes_ = std::move(body);
-    result.shared_offset_ = body_offset;
-    result.shared_size_ = body_size;
-    result.stream_ = stream;
+    result.shared_offset_ = static_cast<std::uint32_t>(body_offset);
+    result.shared_size_ = static_cast<std::uint32_t>(body_size);
+    result.stream_id_ = stream;
+    result.flags_ |= 0x20U;
     return result;
 }
 
@@ -179,27 +190,27 @@ auto quic_send_frame::size() const noexcept -> std::size_t
 
 auto quic_send_frame::stream() const noexcept -> std::optional<std::uint64_t>
 {
-    return stream_;
+    return (flags_ & 0x20U) != 0U ? std::optional{stream_id_} : std::nullopt;
 }
 
 void quic_send_frame::set_priority(std::uint8_t urgency, bool incremental) noexcept
 {
-    urgency_ = std::min<std::uint8_t>(urgency, 7U);
-    incremental_ = incremental;
+    const auto u = std::min<std::uint8_t>(urgency, 7U);
+    flags_ = static_cast<std::uint8_t>((flags_ & ~0x0FU) | u | (incremental ? 0x08U : 0U));
 }
 
 auto quic_send_frame::urgency() const noexcept -> std::uint8_t
 {
-    return urgency_;
+    return flags_ & 0x07U;
 }
 
 auto quic_send_frame::incremental() const noexcept -> bool
 {
-    return incremental_;
+    return (flags_ & 0x08U) != 0U;
 }
 
-void quic_send_frame::mark_early_data() noexcept { early_data_ = true; }
-auto quic_send_frame::is_early_data() const noexcept -> bool { return early_data_; }
+void quic_send_frame::mark_early_data() noexcept { flags_ |= 0x10U; }
+auto quic_send_frame::is_early_data() const noexcept -> bool { return (flags_ & 0x10U) != 0U; }
 
 auto quic_send_frame::is_connection_close() const noexcept -> bool
 {
@@ -259,8 +270,8 @@ void quic_send_frame::clear() noexcept
     stream_header_size_ = 0U;
     shared_offset_ = 0U;
     shared_size_ = 0U;
-    stream_.reset();
-    early_data_ = false;
+    stream_id_ = 0U;
+    flags_ &= ~0x30U;
 }
 
 auto operator==(const quic_send_frame& lhs,
@@ -271,7 +282,7 @@ auto operator==(const quic_send_frame& lhs,
             lhs.shared_bytes_ == rhs.shared_bytes_ &&
             lhs.shared_offset_ == rhs.shared_offset_ &&
             lhs.shared_size_ == rhs.shared_size_ &&
-            lhs.stream_ == rhs.stream_ &&
+            lhs.stream() == rhs.stream() &&
             lhs.stream_header_size_ == rhs.stream_header_size_ &&
             std::equal(lhs.stream_header_.begin(),
                 lhs.stream_header_.begin() + lhs.stream_header_size_,

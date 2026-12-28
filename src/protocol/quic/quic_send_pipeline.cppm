@@ -95,14 +95,12 @@ public:
 private:
     std::vector<std::byte> owned_bytes_;
     std::shared_ptr<const std::string> shared_bytes_;
+    std::uint64_t stream_id_{};
+    std::uint32_t shared_offset_{};
+    std::uint32_t shared_size_{};
+    std::uint16_t stream_header_size_{};
+    std::uint8_t flags_{3U}; // bits 0..2: urgency (default 3), bit 3: incremental, bit 4: early_data, bit 5: has_stream
     std::array<std::byte, inline_capacity> stream_header_{};
-    std::size_t stream_header_size_{};
-    std::size_t shared_offset_{};
-    std::size_t shared_size_{};
-    std::optional<std::uint64_t> stream_;
-    std::uint8_t urgency_{3U};
-    bool incremental_{};
-    bool early_data_{};
 };
 
 export struct scheduled_quic_frame

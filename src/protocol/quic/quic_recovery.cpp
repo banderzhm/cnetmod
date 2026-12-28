@@ -32,6 +32,12 @@ void retransmittable_frame_storage::push_back(quic_send_frame frame)
         additional_.push_back(std::move(frame));
 }
 
+void retransmittable_frame_storage::clear() noexcept
+{
+    first_.clear();
+    additional_.clear();
+}
+
 auto retransmittable_frame_storage::operator[](std::size_t index) -> quic_send_frame&
 {
     return index == 0U ? first_ : additional_[index - 1U];
@@ -220,21 +226,21 @@ auto quic_recovery_controller::on_ack_received(const ack_frame& frame,
     time_point received_at, pn_space space)
     -> std::expected<quic_recovery_update, std::error_code>
 {
-    auto acknowledged = detector_.on_ack_received(
-        frame, frame.largest_acked, received_at, space);
-    if (!acknowledged)
-        return std::unexpected(acknowledged.error());
+    auto ack_res = detector_.on_ack_received_into(
+        frame, frame.largest_acked, received_at, space, ack_scratch_);
+    if (!ack_res)
+        return std::unexpected(ack_res.error());
 
     auto& sent = sent_packets_[space_index(space)];
     auto& alias_count = alias_counts_[space_index(space)];
     const bool resolve_aliases = alias_count != 0U;
     std::vector<quic_send_frame> delivered_frames;
     if (resolve_aliases)
-        delivered_frames.reserve(acknowledged->size());
+        delivered_frames.reserve(ack_scratch_.size());
     bool acknowledged_alias{};
     quic_recovery_update update;
 
-    for (const auto packet_number : *acknowledged)
+    for (const auto packet_number : ack_scratch_)
     {
         auto* packet = sent.find(packet_number);
         if (packet == nullptr)
@@ -273,10 +279,10 @@ auto quic_recovery_controller::on_ack_received(const ack_frame& frame,
     }
     congestion_.update_rtt(detector_.rtt_estimate().smoothed_rtt_);
 
-    const auto lost = detector_.detect_lost_packets(received_at, space);
+    detector_.detect_lost_packets_into(received_at, space, lost_scratch_);
     std::uint64_t lost_bytes{};
     std::uint64_t lost_probe_bytes{};
-    for (const auto packet_number : lost)
+    for (const auto packet_number : lost_scratch_)
     {
         auto* packet = sent.find(packet_number);
         if (packet == nullptr)

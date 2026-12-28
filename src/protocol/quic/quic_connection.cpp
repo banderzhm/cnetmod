@@ -32,7 +32,10 @@ void retired_stream_history::insert(stream_id id, final_sizes sizes)
     {
         if (!recent_)
             recent_ = std::make_unique<std::array<final_size_slot, final_size_capacity>>();
-        auto& slot = (*recent_)[id % final_size_capacity];
+        static_assert((final_size_capacity & (final_size_capacity - 1U)) == 0U);
+        const auto slot_idx = static_cast<std::size_t>((id >> 2U) ^ (id & 3U)) &
+            (final_size_capacity - 1U);
+        auto& slot = (*recent_)[slot_idx];
         if (!slot.used)
         {
             slot.used = true;
@@ -124,7 +127,9 @@ auto retired_stream_history::find_final_sizes(stream_id id) const
 {
     if (!recent_)
         return std::nullopt;
-    const auto& slot = (*recent_)[id % final_size_capacity];
+    const auto slot_idx = static_cast<std::size_t>((id >> 2U) ^ (id & 3U)) &
+        (final_size_capacity - 1U);
+    const auto& slot = (*recent_)[slot_idx];
     return slot.used && slot.id == id ? std::optional{slot.sizes} : std::nullopt;
 }
 

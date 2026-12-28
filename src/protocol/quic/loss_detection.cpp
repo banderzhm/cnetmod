@@ -39,7 +39,9 @@ loss_detector::inflight_packet_store::inflight_packet_store(
     inflight_packet_store&& other) noexcept
     : slots_(std::move(other.slots_)),
       overflow_(std::move(other.overflow_)),
-      primary_size_(std::exchange(other.primary_size_, 0U))
+      primary_size_(std::exchange(other.primary_size_, 0U)),
+      min_pn_(std::exchange(other.min_pn_, std::numeric_limits<std::uint64_t>::max())),
+      max_pn_(std::exchange(other.max_pn_, 0U))
 {
     other.release();
 }
@@ -52,6 +54,8 @@ auto loss_detector::inflight_packet_store::operator=(
         slots_ = std::move(other.slots_);
         overflow_ = std::move(other.overflow_);
         primary_size_ = std::exchange(other.primary_size_, 0U);
+        min_pn_ = std::exchange(other.min_pn_, std::numeric_limits<std::uint64_t>::max());
+        max_pn_ = std::exchange(other.max_pn_, 0U);
         other.release();
     }
     return *this;
@@ -97,6 +101,10 @@ auto loss_detector::inflight_packet_store::insert(inflight_packet packet) -> voi
         *existing = packet;
         return;
     }
+    if (packet_number < min_pn_)
+        min_pn_ = packet_number;
+    if (packet_number > max_pn_)
+        max_pn_ = packet_number;
     if (!ensure_available(packet_number))
     {
         overflow_.emplace(packet_number, packet);
@@ -142,9 +150,19 @@ auto loss_detector::inflight_packet_store::erase(
     {
         slot.packet.reset();
         --primary_size_;
+        if (empty())
+        {
+            min_pn_ = std::numeric_limits<std::uint64_t>::max();
+            max_pn_ = 0U;
+        }
         return;
     }
     overflow_.erase(packet_number);
+    if (empty())
+    {
+        min_pn_ = std::numeric_limits<std::uint64_t>::max();
+        max_pn_ = 0U;
+    }
 }
 
 auto loss_detector::inflight_packet_store::release() noexcept -> void
@@ -152,6 +170,8 @@ auto loss_detector::inflight_packet_store::release() noexcept -> void
     std::vector<packet_slot>{}.swap(slots_);
     overflow_.clear();
     primary_size_ = 0U;
+    min_pn_ = std::numeric_limits<std::uint64_t>::max();
+    max_pn_ = 0U;
 }
 
 auto loss_detector::discard_packet_number_space(pn_space space) noexcept -> std::uint64_t

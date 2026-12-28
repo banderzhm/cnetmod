@@ -74,45 +74,35 @@ public:
         space_state.time_of_last_ack_eliciting_packet_ = send_time;
     }
 
-    /// ACK received notification
-    auto on_ack_received(
+    /// ACK received notification (reuses caller-supplied scratch buffer)
+    auto on_ack_received_into(
         const ack_frame& frame,
         std::uint64_t largest_acked_pn,
         time_point recv_time,
-        pn_space space) -> std::expected<std::vector<std::uint64_t>, std::error_code>
+        pn_space space,
+        std::vector<std::uint64_t>& newly_acked) -> std::expected<void, std::error_code>
     {
+        newly_acked.clear();
         auto& space_state = get_pn_space_state(space);
         if (!space_state.has_sent_packet_ ||
             largest_acked_pn > space_state.largest_sent_packet_number_)
             return std::unexpected(make_error_code(quic_errc::protocol_violation));
         if (frame.largest_acked != largest_acked_pn)
             return std::unexpected(make_error_code(quic_errc::frame_encoding_error));
-        // Reject the entire malformed ACK before changing RTT, largest ACK,
-        // flight accounting or node ownership. A later invalid range must not
-        // partially retire packets from the detector alone.
         if (!valid_ack_ranges(frame, largest_acked_pn))
             return std::unexpected(make_error_code(quic_errc::frame_encoding_error));
         if (space_state.largest_acked_pn_ == std::numeric_limits<std::uint64_t>::max() ||
             largest_acked_pn > space_state.largest_acked_pn_)
             space_state.largest_acked_pn_ = largest_acked_pn;
 
-        // Track largest acknowledged PN and its sent time
         const auto* largest_acked = space_state.in_flight_packets_.find(largest_acked_pn);
         if (largest_acked != nullptr)
         {
             space_state.largest_acked_pn_sent_time_ = largest_acked->sent_time;
-
-            // Calculate RTT sample
             auto rtt = recv_time - largest_acked->sent_time;
             update_rtt_estimate(rtt, static_cast<std::uint32_t>(frame.ack_delay));
         }
 
-        // Collect newly acked packets
-        std::vector<std::uint64_t> newly_acked;
-
-        // ACK ranges are descending.  first_ack_range describes the
-        // contiguous range ending at largest_acked; every subsequent gap is
-        // the number of missing packets minus one (RFC 9000 §19.3).
         auto range_high = largest_acked_pn;
         auto range_low = range_high - frame.first_ack_range;
         auto acknowledge_range = [&](std::uint64_t low, std::uint64_t high)
@@ -123,65 +113,56 @@ public:
         acknowledge_range(range_low, range_high);
         for (const auto& range : frame.ack_ranges)
         {
-            // The complete range sequence was validated before state changes.
             range_high = range_low - 2U - range.gap;
             range_low = range_high - range.ack_range_length;
             acknowledge_range(range_low, range_high);
         }
-        // Reset PTO countdown if new data acknowledged
         if (!newly_acked.empty())
-        {
-            // Any newly acknowledged ack-eliciting packet proves forward
-            // progress and resets PTO backoff (RFC 9002 §6.2.1).
             space_state.pto_count_ = 0;
-        }
+        return {};
+    }
 
+    /// ACK received notification
+    auto on_ack_received(
+        const ack_frame& frame,
+        std::uint64_t largest_acked_pn,
+        time_point recv_time,
+        pn_space space) -> std::expected<std::vector<std::uint64_t>, std::error_code>
+    {
+        std::vector<std::uint64_t> newly_acked;
+        auto res = on_ack_received_into(frame, largest_acked_pn, recv_time, space, newly_acked);
+        if (!res)
+            return std::unexpected(res.error());
         return newly_acked;
+    }
+
+    /// Detect lost packets into caller-supplied scratch buffer
+    auto detect_lost_packets_into(time_point now, pn_space space,
+        std::vector<std::uint64_t>& lost) -> void
+    {
+        lost.clear();
+        auto& space_state = get_pn_space_state(space);
+        if (space_state.largest_acked_pn_ == std::numeric_limits<std::uint64_t>::max())
+            return;
+        auto max_rtt = rtt_samples_.smoothed_rtt_;
+        if (max_rtt == duration_type{})
+            max_rtt = std::chrono::milliseconds(333);
+        if (rtt_samples_.latest_rtt_ > max_rtt)
+            max_rtt = rtt_samples_.latest_rtt_;
+
+        const auto loss_threshold = std::max(max_rtt + max_rtt / 8,
+            duration_type{std::chrono::milliseconds(1)});
+
+        space_state.in_flight_packets_.detect_lost(
+            space_state.largest_acked_pn_, now, loss_threshold,
+            lost, space_state.bytes_in_flight_);
     }
 
     /// Detect lost packets based on threshold and timers
     auto detect_lost_packets(time_point now, pn_space space) -> std::vector<std::uint64_t>
     {
-        auto& space_state = get_pn_space_state(space);
         std::vector<std::uint64_t> lost;
-
-        if (space_state.largest_acked_pn_ == std::numeric_limits<std::uint64_t>::max())
-            return lost;
-        auto max_rtt = rtt_samples_.smoothed_rtt_;
-        if (max_rtt == duration_type{})
-            max_rtt = std::chrono::milliseconds(333);
-        if (rtt_samples_.latest_rtt_ > max_rtt)
-        {
-            max_rtt = rtt_samples_.latest_rtt_;
-        }
-
-        const auto loss_threshold = std::max(max_rtt + max_rtt / 8,
-            duration_type{std::chrono::milliseconds(1)});
-
-        // Time-based and packet-threshold loss detection visits only live
-        // packets, so intentionally skipped packet numbers add no work.
-        space_state.in_flight_packets_.for_each(
-            [&](const inflight_packet& packet)
-            {
-                if (packet.pn > space_state.largest_acked_pn_)
-                    return;
-                const bool packet_threshold = packet.pn + 3 <=
-                    space_state.largest_acked_pn_;
-                const bool time_threshold = packet.sent_time + loss_threshold <= now;
-                if (packet_threshold || time_threshold)
-                    lost.push_back(packet.pn);
-            });
-        for (const auto packet_number : lost)
-        {
-            const auto* packet = space_state.in_flight_packets_.find(packet_number);
-            if (packet == nullptr)
-                continue;
-            space_state.bytes_in_flight_ -= packet->bytes;
-            space_state.in_flight_packets_.erase(packet_number);
-        }
-
-        // Threshold-based loss detection
-        // Packets with PN <= largest_acked_pn - kPacketThreshold (3) are lost
+        detect_lost_packets_into(now, space, lost);
         return lost;
     }
 
@@ -349,6 +330,15 @@ private:
                     if (pn == high)
                         break;
                 }
+                if (primary_size_ == 0U)
+                {
+                    min_pn_ = std::numeric_limits<std::uint64_t>::max();
+                    max_pn_ = 0U;
+                }
+                else if (low <= min_pn_ && high >= min_pn_)
+                {
+                    min_pn_ = high + 1U;
+                }
                 return;
             }
             for (auto& slot : slots_)
@@ -370,6 +360,84 @@ private:
                     acknowledged.push_back(it->first);
                     it = overflow_.erase(it);
                 }
+            }
+            if (empty())
+            {
+                min_pn_ = std::numeric_limits<std::uint64_t>::max();
+                max_pn_ = 0U;
+            }
+            else if (low <= min_pn_ && high >= min_pn_)
+            {
+                min_pn_ = high + 1U;
+            }
+        }
+
+        auto detect_lost(std::uint64_t largest_acked_pn, time_point now,
+            duration_type loss_threshold, std::vector<std::uint64_t>& lost,
+            std::uint64_t& bytes_in_flight) -> void
+        {
+            if (empty())
+                return;
+            const auto cap = slots_.size();
+            if (cap != 0U && overflow_.empty() &&
+                min_pn_ != std::numeric_limits<std::uint64_t>::max() &&
+                max_pn_ >= min_pn_ && (max_pn_ - min_pn_) < cap)
+            {
+                const auto mask = cap - 1U;
+                const auto upper = std::min(largest_acked_pn, max_pn_);
+                auto pn = min_pn_;
+                while (pn <= upper)
+                {
+                    auto& slot = slots_[static_cast<std::size_t>(pn) & mask];
+                    if (slot.packet && slot.packet_number == pn)
+                    {
+                        const bool packet_threshold = pn + 3U <= largest_acked_pn;
+                        const bool time_threshold = slot.packet->sent_time + loss_threshold <= now;
+                        if (packet_threshold || time_threshold)
+                        {
+                            bytes_in_flight -= slot.packet->bytes;
+                            lost.push_back(pn);
+                            slot.packet.reset();
+                            --primary_size_;
+                        }
+                        else
+                        {
+                            // Both packet numbers and send times are monotonic:
+                            // no higher packet can satisfy either threshold.
+                            min_pn_ = pn;
+                            return;
+                        }
+                    }
+                    ++pn;
+                }
+                if (primary_size_ == 0U)
+                {
+                    min_pn_ = std::numeric_limits<std::uint64_t>::max();
+                    max_pn_ = 0U;
+                }
+                else
+                {
+                    min_pn_ = pn;
+                }
+                return;
+            }
+            // Fallback when overflow_ is non-empty or span exceeds ring cap.
+            for_each([&](const inflight_packet& packet)
+                {
+                    if (packet.pn > largest_acked_pn)
+                        return;
+                    const bool packet_threshold = packet.pn + 3U <= largest_acked_pn;
+                    const bool time_threshold = packet.sent_time + loss_threshold <= now;
+                    if (packet_threshold || time_threshold)
+                        lost.push_back(packet.pn);
+                });
+            for (const auto packet_number : lost)
+            {
+                const auto* packet = find(packet_number);
+                if (packet == nullptr)
+                    continue;
+                bytes_in_flight -= packet->bytes;
+                erase(packet_number);
             }
         }
 
@@ -411,6 +479,8 @@ private:
         std::vector<packet_slot> slots_;
         std::map<std::uint64_t, inflight_packet> overflow_;
         std::size_t primary_size_{};
+        std::uint64_t min_pn_{std::numeric_limits<std::uint64_t>::max()};
+        std::uint64_t max_pn_{};
     };
 
     struct pn_space_state

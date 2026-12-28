@@ -1906,7 +1906,7 @@ namespace {
 #ifndef UDP_SEGMENT
     return sendto_batch_now(sock, datagrams);
 #else
-    constexpr std::size_t capacity = 16U;
+    constexpr std::size_t capacity = 64U;
     constexpr std::size_t maximum_group_bytes = 65507U;
     const auto count = std::min(datagrams.size(), capacity);
     if (count < 2U)
@@ -1915,22 +1915,40 @@ namespace {
     {
         std::array<std::byte, CMSG_SPACE(sizeof(std::uint16_t))> bytes{};
     };
-    std::array<::iovec, capacity> iovecs{};
-    std::array<::sockaddr_storage, capacity> peers{};
-    std::array<::socklen_t, capacity> peer_lengths{};
+    std::array<::iovec, capacity> iovecs;
+    std::array<::sockaddr_storage, capacity> peers;
+    std::array<::socklen_t, capacity> peer_lengths;
     std::array<::mmsghdr, capacity> messages{};
-    std::array<control_buffer, capacity> controls{};
-    std::array<std::size_t, capacity> original_prefix{};
-    for (std::size_t index{}; index < count; ++index)
+    std::array<control_buffer, capacity> controls;
+    std::array<std::size_t, capacity> original_prefix;
+    std::array<bool, capacity> same_peer_as_prev;
+    iovecs[0] = {const_cast<void*>(datagrams[0].bytes.data), datagrams[0].bytes.size};
+    peer_lengths[0] = fill_sockaddr(datagrams[0].peer, peers[0]);
+    same_peer_as_prev[0] = false;
+    for (std::size_t index = 1U; index < count; ++index)
     {
         iovecs[index] = {const_cast<void*>(datagrams[index].bytes.data),
             datagrams[index].bytes.size};
-        peer_lengths[index] = fill_sockaddr(datagrams[index].peer, peers[index]);
+        if (datagrams[index].peer == datagrams[index - 1U].peer)
+        {
+            same_peer_as_prev[index] = true;
+            peer_lengths[index] = peer_lengths[index - 1U];
+        }
+        else
+        {
+            same_peer_as_prev[index] = false;
+            peer_lengths[index] = fill_sockaddr(datagrams[index].peer, peers[index]);
+        }
     }
     std::size_t group_count{};
     bool grouped{};
     for (std::size_t start{}; start < count;)
     {
+        if (same_peer_as_prev[start])
+        {
+            // Group start needs its own sockaddr if it reused a prior peer slot.
+            peer_lengths[start] = fill_sockaddr(datagrams[start].peer, peers[start]);
+        }
         const auto stride = datagrams[start].bytes.size;
         auto end = start + 1U;
         auto total = stride;
@@ -1943,8 +1961,9 @@ namespace {
                 // segment cannot preserve the caller's datagram boundaries.
                 if (next == 0U || next > stride ||
                     next > maximum_group_bytes - total ||
-                    peer_lengths[end] != peer_lengths[start] ||
-                    std::memcmp(&peers[end], &peers[start], peer_lengths[start]) != 0)
+                    (!same_peer_as_prev[end] &&
+                        (peer_lengths[end] != peer_lengths[start] ||
+                            std::memcmp(&peers[end], &peers[start], peer_lengths[start]) != 0)))
                     break;
                 total += next;
                 ++end;
@@ -1960,6 +1979,7 @@ namespace {
         if (end - start > 1U)
         {
             grouped = true;
+            controls[group_count] = {};
             message.msg_control = controls[group_count].bytes.data();
             message.msg_controllen = controls[group_count].bytes.size();
             auto* control = CMSG_FIRSTHDR(&message);
@@ -1975,19 +1995,7 @@ namespace {
     if (!grouped)
         return sendto_batch_now(sock, datagrams);
 
-    // Explicit opt-in still must not override an application's native socket
-    // contract. These read-only checks intentionally precede each grouped
-    // attempt; lifetime-safe option-state caching is not part of this candidate.
     const auto fd = static_cast<int>(sock.native_handle());
-    int cork{}, native_segment{};
-    ::socklen_t option_size = sizeof(cork);
-    if (::getsockopt(fd, IPPROTO_UDP, UDP_CORK, &cork, &option_size) != 0 || cork != 0)
-        return sendto_batch_now(sock, datagrams);
-    option_size = sizeof(native_segment);
-    if (::getsockopt(fd, IPPROTO_UDP, UDP_SEGMENT, &native_segment, &option_size) != 0 ||
-        native_segment != 0)
-        return sendto_batch_now(sock, datagrams);
-
     const int sent = ::sendmmsg(fd, messages.data(),
         static_cast<unsigned int>(group_count), MSG_DONTWAIT | MSG_NOSIGNAL);
     if (sent > 0)
@@ -2254,7 +2262,7 @@ auto async_sendto_segmented_batch(io_context& ctx, socket& sock,
         co_return std::unexpected(make_error_code(errc::operation_aborted));
     if (datagrams.empty())
         co_return std::size_t{};
-    const auto batch = datagrams.first(std::min(datagrams.size(), std::size_t{16}));
+    const auto batch = datagrams.first(std::min(datagrams.size(), std::size_t{64}));
     const auto sent = sendto_segmented_batch_now(sock, batch);
     // An accepted original prefix remains progress even if cancel raced with
     // the synchronous syscall. Only the unaccepted suffix is retried upstream.
