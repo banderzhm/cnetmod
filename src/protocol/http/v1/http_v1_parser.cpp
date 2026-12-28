@@ -612,6 +612,25 @@ auto request_parser::consume(const char* data, std::size_t len)
         return std::size_t{0};
     if (len != 0 && headers_ready_ && !headers_preserved_)
         preserve_headers();
+    // Fast path for non-chunked Content-Length bodies: append directly into
+    // body_ instead of staging through buf_ first (eliminates an extra full
+    // memcpy on multi-chunk POST requests like /echo and /json).
+    if (state_ == state::body && !chunked_ && len != 0 &&
+        read_pos_ == buf_.size())
+    {
+        const auto take = std::min(len, body_bytes_remaining_);
+        body_.append(data, take);
+        body_bytes_received_ += take;
+        body_bytes_remaining_ -= take;
+        if (take < len)
+        {
+            compact_buffer();
+            buf_.append(data + take, len - take);
+        }
+        if (body_bytes_remaining_ == 0)
+            ready_ = true;
+        return len;
+    }
     compact_buffer();
     if (len != 0)
         buf_.append(data, len);

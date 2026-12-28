@@ -1406,6 +1406,29 @@ void server::dispatch_connection(socket client)
 // Connection Handling
 // =============================================================================
 
+#ifdef CNETMOD_HAS_SSL
+auto server::handle_tls_connection(socket& client, io_context& io,
+    cancel_token& cancellation, cancel_token& write_cancellation) -> task<void>
+{
+    ssl_stream ssl(*ssl_ctx_, io, client);
+    ssl.set_accept_state();
+    auto hr = co_await ssl.async_handshake(cancellation);
+    if (!hr)
+        co_return;
+
+    if (ssl.get_alpn_selected() == "h2")
+    {
+        (void)client.apply_options({.non_blocking = false, .no_delay = true});
+        co_await handle_h2_tls(client, io, ssl, cancellation,
+            write_cancellation);
+    }
+    else
+    {
+        co_await handle_h1_tls(client, io, ssl, cancellation);
+    }
+}
+#endif
+
 auto server::handle_connection(socket client, io_context& io,
     conn_count_guard /* ownership */) -> task<void>
 {
@@ -1424,26 +1447,12 @@ auto server::handle_connection(socket client, io_context& io,
 
 #ifdef CNETMOD_HAS_SSL
     // --- TLS path ---
+    // Kept in a separate coroutine so cleartext HTTP/1.1 connection frames do
+    // not reserve sizeof(ssl_stream) across 1M+ held connections.
     if (ssl_ctx_)
     {
-        ssl_stream ssl(*ssl_ctx_, io, client);
-        ssl.set_accept_state();
-        auto hr = co_await ssl.async_handshake(registration.cancellation);
-        if (!hr)
-        {
-            co_return;
-        }
-
-        if (ssl.get_alpn_selected() == "h2")
-        {
-            (void)client.apply_options({.non_blocking = false, .no_delay = true});
-            co_await handle_h2_tls(client, io, ssl, registration.cancellation,
-                registration.write_cancellation);
-        }
-        else
-        {
-            co_await handle_h1_tls(client, io, ssl, registration.cancellation);
-        }
+        co_await handle_tls_connection(client, io, registration.cancellation,
+            registration.write_cancellation);
         co_return;
     }
 #endif
@@ -1452,7 +1461,7 @@ auto server::handle_connection(socket client, io_context& io,
     // Read initial data and check for HTTP/2 client connection preface
     constexpr std::string_view h2_client_magic =
         "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-    auto peek_buf = std::make_unique<std::array<std::byte, 8192>>();
+    auto peek_buf = std::make_unique<std::array<std::byte, 2048>>();
     auto peek_rd = co_await async_read(
         io, client, mutable_buffer{peek_buf->data(), peek_buf->size()},
         registration.cancellation);
@@ -1997,7 +2006,7 @@ auto server::handle_h2(socket& client, io_context& io,
 // =============================================================================
 
 auto server::handle_h1_clear(socket& client, io_context& initial_io,
-    std::unique_ptr<std::array<std::byte, 8192>> initial_buffer,
+    std::unique_ptr<std::array<std::byte, 2048>> initial_buffer,
     std::size_t initial_len,
     cancel_token& cancellation)
     -> task<void>

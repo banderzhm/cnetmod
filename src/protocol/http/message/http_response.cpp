@@ -528,7 +528,7 @@ auto response::trailers() const noexcept -> const header_map&
 
 auto response::body() const noexcept -> std::string_view
 {
-    if (borrowed_lease_)
+    if (!borrowed_body_.empty() || borrowed_lease_)
         return borrowed_body_;
     return shared_body_ ? std::string_view{*shared_body_}
                         : std::string_view{body_};

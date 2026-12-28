@@ -191,9 +191,13 @@ private:
     auto run_accept_shard(tcp::acceptor& listener, io_context& owner,
         cancel_token& cancellation, async_wait_group& completed) -> task<void>;
     auto handle_connection(socket client, io_context& io, conn_count_guard ownership) -> task<void>;
+#ifdef CNETMOD_HAS_SSL
+    auto handle_tls_connection(socket& client, io_context& io,
+        cancel_token& cancellation, cancel_token& write_cancellation) -> task<void>;
+#endif
 
     auto handle_h1_clear(socket& client, io_context& io,
-        std::unique_ptr<std::array<std::byte, 8192>> initial_buffer,
+        std::unique_ptr<std::array<std::byte, 2048>> initial_buffer,
         std::size_t initial_len,
         cancel_token& cancellation) -> task<void>;
 
