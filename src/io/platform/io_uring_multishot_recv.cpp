@@ -123,7 +123,8 @@ io_uring_multishot_recv::io_uring_multishot_recv(
 
 void io_uring_multishot_recv::push_ready(ready_buffer item)
 {
-    if (overflow_ready_.empty() && inline_count_ < inline_ready_.size())
+    if ((!overflow_ready_ || overflow_ready_->empty()) &&
+        inline_count_ < inline_ready_.size())
     {
         const auto tail = static_cast<std::size_t>(
             (inline_head_ + inline_count_) & (inline_ready_.size() - 1U));
@@ -131,7 +132,9 @@ void io_uring_multishot_recv::push_ready(ready_buffer item)
         ++inline_count_;
         return;
     }
-    overflow_ready_.push_back(item);
+    if (!overflow_ready_)
+        overflow_ready_ = std::make_unique<std::deque<ready_buffer>>();
+    overflow_ready_->push_back(item);
 }
 
 auto io_uring_multishot_recv::pop_ready() noexcept -> ready_buffer
@@ -144,8 +147,8 @@ auto io_uring_multishot_recv::pop_ready() noexcept -> ready_buffer
         --inline_count_;
         return item;
     }
-    const auto item = overflow_ready_.front();
-    overflow_ready_.pop_front();
+    const auto item = overflow_ready_->front();
+    overflow_ready_->pop_front();
     return item;
 }
 
@@ -179,7 +182,7 @@ void io_uring_multishot_recv::handle_completion(int32_t result, std::uint32_t fl
         }
         else
         {
-            push_ready({buffer_id, static_cast<std::size_t>(result)});
+            push_ready({static_cast<std::uint32_t>(result), buffer_id});
         }
     }
     else if (result <= 0)

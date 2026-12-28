@@ -96,8 +96,8 @@ private:
 
     struct ready_buffer
     {
+        std::uint32_t size;
         std::uint16_t buffer_id;
-        std::size_t size;
     };
 
     static void on_completion(uring_overlapped&, int32_t, std::uint32_t);
@@ -108,7 +108,7 @@ private:
     void push_ready(ready_buffer item);
     [[nodiscard]] auto has_ready() const noexcept -> bool
     {
-        return inline_count_ != 0U || !overflow_ready_.empty();
+        return inline_count_ != 0U || (overflow_ready_ && !overflow_ready_->empty());
     }
     [[nodiscard]] auto pop_ready() noexcept -> ready_buffer;
 
@@ -119,7 +119,7 @@ private:
     std::array<ready_buffer, 4U> inline_ready_{};
     std::uint8_t inline_head_{0U};
     std::uint8_t inline_count_{0U};
-    std::deque<ready_buffer> overflow_ready_;
+    std::unique_ptr<std::deque<ready_buffer>> overflow_ready_;
     uring_overlapped* next_waiter_{};
     uring_overlapped* stop_waiter_{};
     int terminal_result_{};

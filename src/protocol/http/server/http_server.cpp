@@ -821,16 +821,27 @@ struct server::connection_registration
     cancel_token write_cancellation;
     connection_registration* previous{};
     connection_registration* next{};
+    std::uint8_t shard_index{};
+
+    static auto current_shard_index() noexcept -> std::uint8_t
+    {
+        static std::atomic<std::uint32_t> next_worker{0U};
+        thread_local const std::uint8_t idx = static_cast<std::uint8_t>(
+            next_worker.fetch_add(1U, std::memory_order_relaxed) &
+            (server::connection_shard_count - 1U));
+        return idx;
+    }
 
     connection_registration(server& server, socket& connection) noexcept
-        : owner(server), client(connection)
+        : owner(server), client(connection), shard_index(current_shard_index())
     {
-        concurrent_containers::exclusive_latch_guard lock{owner.connections_latch_};
-        next = owner.connections_;
+        auto& shard = owner.connection_shards_[shard_index];
+        concurrent_containers::exclusive_latch_guard lock{shard.latch};
+        next = shard.head;
         if (next)
             next->previous = this;
-        owner.connections_ = this;
-        if (owner.connections_aborted_)
+        shard.head = this;
+        if (shard.aborted)
         {
             cancellation.cancel();
             write_cancellation.cancel();
@@ -840,11 +851,12 @@ struct server::connection_registration
 
     ~connection_registration()
     {
-        concurrent_containers::exclusive_latch_guard lock{owner.connections_latch_};
+        auto& shard = owner.connection_shards_[shard_index];
+        concurrent_containers::exclusive_latch_guard lock{shard.latch};
         if (previous)
             previous->next = next;
         else
-            owner.connections_ = next;
+            shard.head = next;
         if (next)
             next->previous = previous;
     }
@@ -1158,20 +1170,23 @@ void server::stop()
 
 void server::abort_connections() noexcept
 {
-    concurrent_containers::exclusive_latch_guard lock{connections_latch_};
-    connections_aborted_ = true;
-    for (auto* connection = connections_; connection; connection = connection->next)
+    for (auto& shard : connection_shards_)
     {
-        // Cancellation adapters marshal kernel cancellation to the operation's
-        // owning io_context. shutdown() is deliberately issued as well: a
-        // persistent multishot receive is not the token's currently registered
-        // one-shot operation, so token cancellation alone cannot wake it. The
-        // descriptor remains owned by the connection coroutine and is closed
-        // there after the terminal receive completion; this avoids destroying a
-        // worker-loop registration from the control loop.
-        connection->cancellation.cancel();
-        connection->write_cancellation.cancel();
-        connection->client.shutdown_both();
+        concurrent_containers::exclusive_latch_guard lock{shard.latch};
+        shard.aborted = true;
+        for (auto* connection = shard.head; connection; connection = connection->next)
+        {
+            // Cancellation adapters marshal kernel cancellation to the operation's
+            // owning io_context. shutdown() is deliberately issued as well: a
+            // persistent multishot receive is not the token's currently registered
+            // one-shot operation, so token cancellation alone cannot wake it. The
+            // descriptor remains owned by the connection coroutine and is closed
+            // there after the terminal receive completion; this avoids destroying a
+            // worker-loop registration from the control loop.
+            connection->cancellation.cancel();
+            connection->write_cancellation.cancel();
+            connection->client.shutdown_both();
+        }
     }
 }
 
@@ -2279,14 +2294,15 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
     while (keep_alive)
     {
         thread_local std::string tl_out;
+        thread_local std::optional<request_context::connection_upgrade_state> tl_upgrade;
         tl_out.clear();
+        tl_upgrade.reset();
         std::uint64_t fast_delay_ns = 0U;
-        std::optional<request_context::connection_upgrade_state> fast_upgrade;
         bool fast_done = false;
         if (initial_data && initial_len > 0)
         {
             const auto st = run_sync_fast(initial_data, initial_len,
-                tl_out, fast_delay_ns, fast_upgrade);
+                tl_out, fast_delay_ns, tl_upgrade);
             if (st == fast_sync_status::parse_error)
                 break;
             if (st == fast_sync_status::handled)
@@ -2332,7 +2348,7 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                     rd->release();
                     const auto st2 = run_sync_fast(
                         combined.data(), combined.size(),
-                        tl_out, fast_delay_ns, fast_upgrade);
+                        tl_out, fast_delay_ns, tl_upgrade);
                     if (st2 == fast_sync_status::parse_error)
                     {
                         fatal = true;
@@ -2395,7 +2411,7 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
             auto data = rd->data();
             const auto st = run_sync_fast(
                 static_cast<const char*>(data.data), data.size,
-                tl_out, fast_delay_ns, fast_upgrade);
+                tl_out, fast_delay_ns, tl_upgrade);
             if (st == fast_sync_status::parse_error)
             {
                 rd->release();
@@ -2434,7 +2450,7 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                 rd2->release();
                 const auto st2 = run_sync_fast(
                     combined.data(), combined.size(),
-                    tl_out, fast_delay_ns, fast_upgrade);
+                    tl_out, fast_delay_ns, tl_upgrade);
                 if (st2 == fast_sync_status::parse_error)
                     break;
                 if (st2 == fast_sync_status::handled)
@@ -2475,8 +2491,10 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
 
         if (fast_done)
         {
-            if (fast_upgrade)
+            if (tl_upgrade)
             {
+                auto fast_upgrade = std::move(*tl_upgrade);
+                tl_upgrade.reset();
                 std::string received;
                 std::string upgrade_resp = std::move(tl_out);
                 tl_out.clear();
@@ -2515,8 +2533,8 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                     break;
 #endif
                 upgrade_resp.clear();
-                co_await fast_upgrade->handler(*cur_io, std::move(client),
-                    std::move(received), std::move(fast_upgrade->headers));
+                co_await fast_upgrade.handler(*cur_io, std::move(client),
+                    std::move(received), std::move(fast_upgrade.headers));
                 break;
             }
             if (fast_delay_ns > 0U)

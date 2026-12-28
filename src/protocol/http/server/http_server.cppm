@@ -269,9 +269,14 @@ private:
     cancel_token accept_cancellation_;
     std::size_t max_connections_ = 0;
     std::atomic<std::size_t> active_connections_{0};
-    concurrent_containers::atomic_rw_latch connections_latch_;
-    connection_registration* connections_{};
-    bool connections_aborted_{};
+    static constexpr std::size_t connection_shard_count = 64U;
+    struct alignas(64) connection_shard
+    {
+        concurrent_containers::atomic_rw_latch latch;
+        connection_registration* head{};
+        bool aborted{};
+    };
+    std::array<connection_shard, connection_shard_count> connection_shards_;
     date_cache date_cache_;
     response_header_options response_headers_;
 #ifdef CNETMOD_HAS_SSL
