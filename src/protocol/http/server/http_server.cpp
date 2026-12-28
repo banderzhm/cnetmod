@@ -2291,6 +2291,60 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                 initial_buffer.reset();
                 fast_done = true;
             }
+#if defined(CNETMOD_HAS_IO_URING) &&             \
+    defined(CNETMOD_HAS_IO_URING_BUFFER_RING) && \
+    defined(IORING_RECV_MULTISHOT) &&            \
+    defined(IORING_CQE_F_BUFFER) && defined(IORING_CQE_F_MORE)
+            else if (initial_len == initial_buffer->size() && ensure_recv_stream())
+            {
+                // First packet filled the 2 KiB peek buffer (e.g. 10 KiB POST
+                // /echo). Pull one 16 KiB provided-buffer chunk to complete
+                // the first request without permanently demoting the whole
+                // keep-alive connection to handle_h1_clear_slow.
+                auto rd = co_await recv_stream->async_next();
+                if (!rd)
+                {
+                    co_await stop_recv();
+                    recv_stream.reset();
+                    handoff_slow = true;
+                    break;
+                }
+                if (rd->size() == 0)
+                    break;
+                std::string combined;
+                combined.reserve(initial_len + rd->size());
+                combined.append(initial_data, initial_len);
+                auto d = rd->data();
+                combined.append(static_cast<const char*>(d.data), d.size);
+                rd->release();
+                const auto st2 = run_sync_fast(
+                    combined.data(), combined.size(),
+                    fast_delay_ns, fast_upgrade);
+                if (st2 == fast_sync_status::parse_error)
+                    break;
+                if (st2 == fast_sync_status::handled)
+                {
+                    initial_data = nullptr;
+                    initial_len = 0;
+                    initial_buffer.reset();
+                    fast_done = true;
+                }
+                else
+                {
+                    slow_parser = std::make_unique<request_parser>();
+                    slow_parser->reset();
+                    auto c = slow_parser->consume(combined.data(), combined.size());
+                    if (!c)
+                        break;
+                    initial_data = nullptr;
+                    initial_len = 0;
+                    initial_buffer.reset();
+                    slow_parser_fed = true;
+                    handoff_slow = true;
+                    break;
+                }
+            }
+#endif
             else
             {
                 handoff_slow = true;
@@ -2426,7 +2480,7 @@ auto server::handle_h1_clear(socket& client, io_context& initial_io,
                         break;
                 }
                 pending_responses.clear();
-                if (pending_responses.capacity() > 4096U)
+                if (pending_responses.capacity() > 16384U)
                     std::string{}.swap(pending_responses);
             }
 #if defined(CNETMOD_HAS_IO_URING) &&             \
