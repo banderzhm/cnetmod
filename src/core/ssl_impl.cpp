@@ -1529,7 +1529,13 @@ auto ssl_stream::try_read_direct(mutable_buffer buffer) noexcept
 #endif
 }
 
-auto ssl_stream::try_write_direct(const_buffer buffer) noexcept
+#if defined(__GNUC__) || defined(__clang__)
+    #define CNETMOD_SSL_HOT __attribute__((hot))
+#else
+    #define CNETMOD_SSL_HOT
+#endif
+
+CNETMOD_SSL_HOT auto ssl_stream::try_write_direct(const_buffer buffer) noexcept
     -> std::expected<direct_write_status, std::error_code>
 {
     if (buffer.size == 0)
@@ -1583,7 +1589,7 @@ auto ssl_stream::try_write_direct(const_buffer buffer) noexcept
 #endif
 }
 
-auto ssl_stream::try_write_gather_direct(
+CNETMOD_SSL_HOT auto ssl_stream::try_write_gather_direct(
     std::span<const const_buffer> buffers) noexcept
     -> std::expected<direct_write_status, std::error_code>
 {
@@ -1662,7 +1668,7 @@ auto ssl_stream::async_flush(cancel_token& token)
     co_return flushed;
 }
 
-auto ssl_stream::try_decrypt_or_prepare_raw_read(mutable_buffer out,
+CNETMOD_SSL_HOT auto ssl_stream::try_decrypt_or_prepare_raw_read(mutable_buffer out,
     std::size_t& out_len, mutable_buffer& raw_dst) noexcept
     -> std::expected<raw_read_prep, std::error_code>
 {
@@ -1701,7 +1707,7 @@ auto ssl_stream::try_decrypt_or_prepare_raw_read(mutable_buffer out,
 #endif
 }
 
-auto ssl_stream::commit_raw_read_and_decrypt(std::size_t raw_len,
+CNETMOD_SSL_HOT auto ssl_stream::commit_raw_read_and_decrypt(std::size_t raw_len,
     mutable_buffer out) noexcept
     -> std::expected<std::optional<std::size_t>, std::error_code>
 {

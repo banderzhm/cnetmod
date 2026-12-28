@@ -86,10 +86,13 @@ struct fast_ws_stream
 
 #if defined(_MSC_VER)
     #define CNETMOD_WS_NOINLINE __declspec(noinline)
+    #define CNETMOD_WS_HOT
 #elif defined(__GNUC__) || defined(__clang__)
     #define CNETMOD_WS_NOINLINE __attribute__((noinline))
+    #define CNETMOD_WS_HOT __attribute__((hot))
 #else
     #define CNETMOD_WS_NOINLINE
+    #define CNETMOD_WS_HOT
 #endif
 
     CNETMOD_WS_NOINLINE static auto invoke_handler_safe(
@@ -137,7 +140,7 @@ struct fast_ws_stream
 #endif
     }
 
-    static auto on_data(void* raw_state, int fd,
+    CNETMOD_WS_HOT static auto on_data(void* raw_state, int fd,
         std::span<std::byte> chunk) noexcept -> http::upgraded_stream_ops::action
     {
         using action = http::upgraded_stream_ops::action;

@@ -36,10 +36,13 @@ namespace cnetmod::http {
 
 #if defined(_MSC_VER)
     #define CNETMOD_HTTP_FAST_NOINLINE __declspec(noinline)
+    #define CNETMOD_HTTP_FAST_HOT
 #elif defined(__GNUC__) || defined(__clang__)
     #define CNETMOD_HTTP_FAST_NOINLINE __attribute__((noinline))
+    #define CNETMOD_HTTP_FAST_HOT __attribute__((hot))
 #else
     #define CNETMOD_HTTP_FAST_NOINLINE
+    #define CNETMOD_HTTP_FAST_HOT
 #endif
 
 // Coroutine-free cleartext HTTP/1.1 connection state machine (~192 B per
@@ -120,7 +123,7 @@ struct server::h1_fast_conn
             owner.active_connections_.fetch_sub(1, std::memory_order_release);
     }
 
-    auto arm_recv() noexcept -> bool
+    CNETMOD_HTTP_FAST_HOT auto arm_recv() noexcept -> bool
     {
         auto* sqe = uring.prepare_sqe();
         if (!sqe)
@@ -286,7 +289,7 @@ struct server::h1_fast_conn
         return true;
     }
 
-    static void on_delay_timer(uring_overlapped& op, int32_t /*result*/,
+    CNETMOD_HTTP_FAST_HOT static void on_delay_timer(uring_overlapped& op, int32_t /*result*/,
         std::uint32_t /*flags*/)
     {
         auto* self = static_cast<h1_fast_conn*>(op.completion_context);
@@ -498,7 +501,7 @@ struct server::h1_fast_conn
         self->begin_handoff({}, std::move(rem), std::move(upg));
     }
 
-    static void on_recv_completion(uring_overlapped& op, int32_t result,
+    CNETMOD_HTTP_FAST_HOT static void on_recv_completion(uring_overlapped& op, int32_t result,
         std::uint32_t flags)
     {
         auto* self = static_cast<h1_fast_conn*>(op.completion_context);
