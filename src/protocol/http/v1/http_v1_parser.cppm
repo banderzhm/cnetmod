@@ -17,6 +17,8 @@ public:
     explicit request_parser(std::size_t initial_capacity);
     [[nodiscard]] auto consume(const char*, std::size_t)
         -> std::expected<std::size_t, std::error_code>;
+    auto consume_borrowed(const char* data, std::size_t len)
+        -> std::expected<std::size_t, std::error_code>;
     [[nodiscard]] auto ready() const noexcept -> bool;
     [[nodiscard]] auto headers_ready() const noexcept -> bool;
     [[nodiscard]] auto method() const noexcept -> std::string_view;
@@ -96,7 +98,18 @@ private:
     static constexpr std::size_t missing_header =
         std::numeric_limits<std::size_t>::max();
 
+    [[nodiscard]] auto input_data() const noexcept -> const char*
+    {
+        return borrowed_input_.empty() ? buf_.data() : borrowed_input_.data();
+    }
+    [[nodiscard]] auto input_size() const noexcept -> std::size_t
+    {
+        return borrowed_input_.empty() ? buf_.size() : borrowed_input_.size();
+    }
+    void materialize_borrowed_input();
+
     std::string buf_, body_;
+    std::string_view borrowed_input_;
     std::string header_storage_;
     std::size_t method_offset_{}, method_size_{}, uri_offset_{}, uri_size_{};
     std::optional<http_method> method_enum_;

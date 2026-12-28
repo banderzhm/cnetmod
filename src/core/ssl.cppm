@@ -297,6 +297,27 @@ public:
     auto async_flush(cancel_token& token)
         -> task<std::expected<void, std::error_code>>;
 
+    enum class raw_read_prep : std::uint8_t
+    {
+        decrypted,  // plaintext written to out, size in out_len
+        eof,        // clean TLS EOF
+        need_recv,  // raw ciphertext should be recv'd into raw_dst
+        fallback,   // use async_read()
+    };
+
+    /// Zero-coroutine TLS read step 1: try decrypting pending rbio_ data, or
+    /// reserve a 16 KiB slice directly in rbio_ for a single io_uring_prep_recv.
+    auto try_decrypt_or_prepare_raw_read(mutable_buffer out,
+        std::size_t& out_len, mutable_buffer& raw_dst) noexcept
+        -> std::expected<raw_read_prep, std::error_code>;
+
+    /// Zero-coroutine TLS read step 2: commit raw ciphertext bytes read into
+    /// raw_dst and immediately attempt SSL_read into out. Returns >0 bytes,
+    /// 0 on clean TLS EOF, or std::nullopt if more ciphertext is needed.
+    auto commit_raw_read_and_decrypt(std::size_t raw_len,
+        mutable_buffer out) noexcept
+        -> std::expected<std::optional<std::size_t>, std::error_code>;
+
     /// Synchronous non-blocking fast path for reading decrypted bytes when
     /// ciphertext is already buffered in rbio_ or immediately readable from
     /// the socket. Returns >0 bytes, 0 on clean TLS EOF, or std::nullopt on

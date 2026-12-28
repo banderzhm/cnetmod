@@ -636,7 +636,7 @@ struct server::h1_fast_conn
         thread_local response tl_resp(status::ok);
         thread_local std::string tl_out;
         tl_parser.reset();
-        auto consumed = tl_parser.consume(raw_data, raw_len);
+        auto consumed = tl_parser.consume_borrowed(raw_data, raw_len);
         if (!consumed)
         {
             self->buffers.release(bid);

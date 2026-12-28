@@ -181,8 +181,8 @@ auto request_parser::headers_ready() const noexcept -> bool
 
 auto request_parser::method() const noexcept -> std::string_view
 {
-    const auto& storage = headers_preserved_ ? header_storage_ : buf_;
-    return {storage.data() + method_offset_, method_size_};
+    const auto* base = headers_preserved_ ? header_storage_.data() : input_data();
+    return {base + method_offset_, method_size_};
 }
 
 auto request_parser::method_enum() const noexcept -> std::optional<http_method>
@@ -192,8 +192,8 @@ auto request_parser::method_enum() const noexcept -> std::optional<http_method>
 
 auto request_parser::uri() const noexcept -> std::string_view
 {
-    const auto& storage = headers_preserved_ ? header_storage_ : buf_;
-    return {storage.data() + uri_offset_, uri_size_};
+    const auto* base = headers_preserved_ ? header_storage_.data() : input_data();
+    return {base + uri_offset_, uri_size_};
 }
 
 auto request_parser::version() const noexcept -> http_version
@@ -240,7 +240,7 @@ auto request_parser::take_header_snapshot() -> request_header_snapshot
 auto request_parser::body() const noexcept -> std::string_view
 {
     if (borrowed_body_size_ != 0U)
-        return {buf_.data() + borrowed_body_offset_, borrowed_body_size_};
+        return {input_data() + borrowed_body_offset_, borrowed_body_size_};
     return body_;
 }
 
@@ -248,7 +248,7 @@ auto request_parser::take_body_chunk() -> std::string
 {
     if (borrowed_body_size_ != 0U)
     {
-        std::string chunk(buf_.data() + borrowed_body_offset_, borrowed_body_size_);
+        std::string chunk(input_data() + borrowed_body_offset_, borrowed_body_size_);
         borrowed_body_offset_ = borrowed_body_size_ = 0;
         return chunk;
     }
@@ -279,6 +279,7 @@ auto request_parser::connection_header() const -> std::string_view
 
 void request_parser::reset() noexcept
 {
+    borrowed_input_ = {};
     buf_.clear();
     header_storage_.clear();
     // Header-only requests alternate ownership of the receive allocation.
@@ -312,7 +313,7 @@ void request_parser::reset_message_state() noexcept
 
 auto request_parser::has_buffered_data() const noexcept -> bool
 {
-    return read_pos_ < buf_.size();
+    return read_pos_ < input_size();
 }
 
 auto request_parser::reset_for_next_message() noexcept -> bool
@@ -349,7 +350,15 @@ auto request_parser::consume_buffered()
 
 auto request_parser::readable_buffer() const noexcept -> std::string_view
 {
-    return {buf_.data() + read_pos_, buf_.size() - read_pos_};
+    return {input_data() + read_pos_, input_size() - read_pos_};
+}
+
+void request_parser::materialize_borrowed_input()
+{
+    if (borrowed_input_.empty())
+        return;
+    buf_.assign(borrowed_input_.data(), borrowed_input_.size());
+    borrowed_input_ = {};
 }
 
 void request_parser::compact_buffer()
@@ -375,7 +384,7 @@ auto request_parser::parse_request_line(std::string_view l) -> std::expected<voi
     auto a = l.find(' ');
     if (a == std::string_view::npos)
         return std::unexpected(make_error_code(http_errc::invalid_method));
-    const auto* base = buf_.data();
+    const auto* base = input_data();
     method_offset_ = static_cast<std::size_t>(l.data() - base);
     method_size_ = a;
     method_enum_ = string_to_method(l.substr(0, a));
@@ -401,7 +410,7 @@ auto request_parser::parse_header_line(std::string_view l) -> std::expected<void
     auto v = detail::trim(l.substr(c + 1));
     if (k.empty())
         return std::unexpected(make_error_code(http_errc::invalid_header));
-    const auto* base = buf_.data();
+    const auto* base = input_data();
     header_fields_.push_back({
         .name_offset = static_cast<std::size_t>(k.data() - base),
         .name_size = k.size(),
@@ -415,16 +424,16 @@ auto request_parser::header_name(std::size_t index) const noexcept
     -> std::string_view
 {
     const auto& field = header_fields_[index];
-    const auto& storage = headers_preserved_ ? header_storage_ : buf_;
-    return {storage.data() + field.name_offset, field.name_size};
+    const auto* base = headers_preserved_ ? header_storage_.data() : input_data();
+    return {base + field.name_offset, field.name_size};
 }
 
 auto request_parser::header_value(std::size_t index) const noexcept
     -> std::string_view
 {
     const auto& field = header_fields_[index];
-    const auto& storage = headers_preserved_ ? header_storage_ : buf_;
-    return {storage.data() + field.value_offset, field.value_size};
+    const auto* base = headers_preserved_ ? header_storage_.data() : input_data();
+    return {base + field.value_offset, field.value_size};
 }
 
 void request_parser::preserve_headers()
@@ -433,7 +442,7 @@ void request_parser::preserve_headers()
         return;
 
     header_storage_.assign(
-        buf_.data() + message_start_, header_end_ - message_start_);
+        input_data() + message_start_, header_end_ - message_start_);
     method_offset_ -= message_start_;
     uri_offset_ -= message_start_;
     for (auto& field : header_fields_)
@@ -613,9 +622,35 @@ auto request_parser::process_chunked_body() -> std::expected<bool, std::error_co
     }
 }
 
+auto request_parser::consume_borrowed(const char* data, std::size_t len)
+    -> std::expected<std::size_t, std::error_code>
+{
+    if (ready_)
+        return std::size_t{0};
+    if (!buf_.empty() || !borrowed_input_.empty() || read_pos_ != 0U ||
+        state_ != state::request_line || len == 0U)
+        return consume(data, len);
+
+    borrowed_input_ = std::string_view{data, len};
+    auto r = consume_buffered();
+    if (!r)
+    {
+        borrowed_input_ = {};
+        return std::unexpected(r.error());
+    }
+    // Keep zero-copy borrowed view ONLY when the entire single message is
+    // complete and has no trailing pipelined bytes; otherwise copy into buf_
+    // so subsequent consume() / reset_for_next_message() calls own the bytes.
+    if (!ready_ || read_pos_ < borrowed_input_.size())
+        materialize_borrowed_input();
+    return len;
+}
+
 auto request_parser::consume(const char* data, std::size_t len)
     -> std::expected<std::size_t, std::error_code>
 {
+    if (!borrowed_input_.empty())
+        materialize_borrowed_input();
     if (ready_)
         return std::size_t{0};
     if (len != 0 && headers_ready_ && !headers_preserved_)

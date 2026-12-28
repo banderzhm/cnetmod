@@ -3563,6 +3563,59 @@ auto server::handle_h1_tls(socket& client, io_context& io, ssl_stream& ssl,
     // single decrypted record (e.g. 10 KiB POST /echo) finishes in one read.
     std::array<std::byte, 16384> buf;
     bool parse_buffered_request = false;
+#if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING)
+    auto* const uring_ptr = dynamic_cast<io_uring_context*>(&io);
+    const int client_fd = static_cast<int>(client.native_handle());
+    struct tls_uring_recv_awaitable
+    {
+        io_uring_context& uring;
+        int fd;
+        void* data;
+        std::size_t size;
+        uring_overlapped ov{};
+        std::error_code immediate_err{};
+        bool ready{false};
+
+        auto await_ready() noexcept -> bool
+        {
+            auto* sqe = uring.prepare_sqe();
+            if (!sqe)
+            {
+                (void)uring.submit();
+                sqe = uring.prepare_sqe();
+            }
+            if (!sqe)
+            {
+                immediate_err = std::make_error_code(std::errc::no_buffer_space);
+                ready = true;
+                return true;
+            }
+            ::io_uring_prep_recv(sqe, fd, data, size, 0);
+            ::io_uring_sqe_set_data(sqe, &ov);
+            if (auto r = uring.flush(); !r)
+            {
+                immediate_err = r.error();
+                ready = true;
+                return true;
+            }
+            return false;
+        }
+        void await_suspend(std::coroutine_handle<> h) noexcept
+        {
+            ov.coroutine = h;
+        }
+        auto await_resume() const noexcept
+            -> std::expected<std::size_t, std::error_code>
+        {
+            if (ready)
+                return std::unexpected(immediate_err);
+            if (ov.result < 0)
+                return std::unexpected(std::error_code(
+                    -ov.result, std::generic_category()));
+            return static_cast<std::size_t>(ov.result);
+        }
+    };
+#endif
     const router::route_entry* cached_route = nullptr;
     const endpoint* cached_matched = nullptr;
     std::optional<http_method> cached_method;
@@ -3638,11 +3691,62 @@ auto server::handle_h1_tls(socket& client, io_context& io, ssl_stream& ssl,
 
         while (!parser.headers_ready())
         {
-            auto rd = co_await ssl.async_read(
-                mutable_buffer{buf.data(), buf.size()}, cancellation);
-            if (!rd || *rd == 0)
-                co_return;
-            if (!parser.consume(reinterpret_cast<const char*>(buf.data()), *rd))
+            std::size_t nread = 0U;
+#if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING)
+            if (uring_ptr != nullptr && !cancellation.is_cancelled())
+            {
+                mutable_buffer raw_dst{};
+                const auto prep = ssl.try_decrypt_or_prepare_raw_read(
+                    mutable_buffer{buf.data(), buf.size()}, nread, raw_dst);
+                if (!prep)
+                    co_return;
+                if (*prep == ssl_stream::raw_read_prep::eof)
+                    co_return;
+                if (*prep == ssl_stream::raw_read_prep::need_recv)
+                {
+                    auto raw_rd = co_await tls_uring_recv_awaitable{
+                        *uring_ptr, client_fd, raw_dst.data, raw_dst.size};
+                    if (!raw_rd || *raw_rd == 0U)
+                        co_return;
+                    auto dec = ssl.commit_raw_read_and_decrypt(
+                        *raw_rd, mutable_buffer{buf.data(), buf.size()});
+                    if (!dec)
+                        co_return;
+                    if (*dec)
+                    {
+                        nread = **dec;
+                        if (nread == 0U)
+                            co_return;
+                    }
+                    else
+                    {
+                        auto rd = co_await ssl.async_read(
+                            mutable_buffer{buf.data(), buf.size()}, cancellation);
+                        if (!rd || *rd == 0U)
+                            co_return;
+                        nread = *rd;
+                    }
+                }
+                else if (*prep == ssl_stream::raw_read_prep::fallback)
+                {
+                    auto rd = co_await ssl.async_read(
+                        mutable_buffer{buf.data(), buf.size()}, cancellation);
+                    if (!rd || *rd == 0U)
+                        co_return;
+                    nread = *rd;
+                }
+            }
+            else
+#endif
+            {
+                auto rd = co_await ssl.async_read(
+                    mutable_buffer{buf.data(), buf.size()}, cancellation);
+                if (!rd || *rd == 0U)
+                    co_return;
+                nread = *rd;
+            }
+            if (!parser.consume_borrowed(
+                    reinterpret_cast<const char*>(buf.data()), nread))
                 co_return;
         }
 

@@ -305,27 +305,36 @@ namespace {
         if (queue->direct_socket != nullptr && count >= direct_send_threshold &&
             queue->direct_socket->is_open())
         {
-            // Records queued ahead of this one (typically a small HTTP/2
-            // HEADERS record) go out in the same call, in order, followed by
-            // this record straight from the caller's buffer.
             const auto queued = queue->readable();
-            iovec vectors[2];
-            vectors[0] = {const_cast<std::byte*>(queued.data()), queued.size()};
-            vectors[1] = {const_cast<std::byte*>(bytes), count};
-            msghdr message{};
-            message.msg_iov = vectors;
-            message.msg_iovlen = 2;
-            const auto sent = ::sendmsg(
-                static_cast<int>(queue->direct_socket->native_handle()), &message,
-                MSG_DONTWAIT | MSG_NOSIGNAL);
-            if (sent > 0)
+            const int fd = static_cast<int>(queue->direct_socket->native_handle());
+            ssize_t sent = 0;
+            if (queued.empty())
             {
-                auto remaining = static_cast<std::size_t>(sent);
-                const auto from_queue = std::min(remaining, queued.size());
-                queue->consume(from_queue);
-                remaining -= from_queue;
-                bytes += remaining;
-                count -= remaining;
+                sent = ::send(fd, bytes, count, MSG_DONTWAIT | MSG_NOSIGNAL);
+                if (sent > 0)
+                {
+                    bytes += static_cast<std::size_t>(sent);
+                    count -= static_cast<std::size_t>(sent);
+                }
+            }
+            else
+            {
+                iovec vectors[2];
+                vectors[0] = {const_cast<std::byte*>(queued.data()), queued.size()};
+                vectors[1] = {const_cast<std::byte*>(bytes), count};
+                msghdr message{};
+                message.msg_iov = vectors;
+                message.msg_iovlen = 2;
+                sent = ::sendmsg(fd, &message, MSG_DONTWAIT | MSG_NOSIGNAL);
+                if (sent > 0)
+                {
+                    auto remaining = static_cast<std::size_t>(sent);
+                    const auto from_queue = std::min(remaining, queued.size());
+                    queue->consume(from_queue);
+                    remaining -= from_queue;
+                    bytes += remaining;
+                    count -= remaining;
+                }
             }
             // EAGAIN or an error: queue the record; the asynchronous write
             // that follows reports a real socket failure.
@@ -1651,6 +1660,74 @@ auto ssl_stream::async_flush(cancel_token& token)
     auto flushed = co_await flush_wbio(token);
     engine_mutex_.unlock();
     co_return flushed;
+}
+
+auto ssl_stream::try_decrypt_or_prepare_raw_read(mutable_buffer out,
+    std::size_t& out_len, mutable_buffer& raw_dst) noexcept
+    -> std::expected<raw_read_prep, std::error_code>
+{
+#if defined(CNETMOD_PLATFORM_LINUX)
+    if (direct_socket_bio_ || !is_queue_bio(rbio_) || !is_queue_bio(wbio_) ||
+        out.size == 0 || !sock_.is_open())
+        return raw_read_prep::fallback;
+    if (!engine_mutex_.try_lock())
+        return raw_read_prep::fallback;
+    struct unlock_guard
+    {
+        async_mutex& m;
+        ~unlock_guard() noexcept { m.unlock(); }
+    } guard{engine_mutex_};
+
+    const int ret = SSL_read(ssl_, out.data, static_cast<int>(out.size));
+    if (ret > 0)
+    {
+        out_len = static_cast<std::size_t>(ret);
+        return raw_read_prep::decrypted;
+    }
+    const int err = SSL_get_error(ssl_, ret);
+    if (err == SSL_ERROR_ZERO_RETURN)
+        return raw_read_prep::eof;
+    if (err != SSL_ERROR_WANT_READ || !queue_of(wbio_)->readable().empty())
+        return raw_read_prep::fallback;
+    raw_dst = queue_of(rbio_)->prepare_write(16384U);
+    if (raw_dst.data == nullptr)
+        return raw_read_prep::fallback;
+    return raw_read_prep::need_recv;
+#else
+    (void)out;
+    (void)out_len;
+    (void)raw_dst;
+    return raw_read_prep::fallback;
+#endif
+}
+
+auto ssl_stream::commit_raw_read_and_decrypt(std::size_t raw_len,
+    mutable_buffer out) noexcept
+    -> std::expected<std::optional<std::size_t>, std::error_code>
+{
+#if defined(CNETMOD_PLATFORM_LINUX)
+    if (!engine_mutex_.try_lock())
+        return std::optional<std::size_t>{std::nullopt};
+    struct unlock_guard
+    {
+        async_mutex& m;
+        ~unlock_guard() noexcept { m.unlock(); }
+    } guard{engine_mutex_};
+    queue_of(rbio_)->commit_write(raw_len);
+    const int ret = SSL_read(ssl_, out.data, static_cast<int>(out.size));
+    if (ret > 0)
+        return std::optional<std::size_t>{static_cast<std::size_t>(ret)};
+    const int err = SSL_get_error(ssl_, ret);
+    if (err == SSL_ERROR_ZERO_RETURN)
+        return std::optional<std::size_t>{std::size_t{0}};
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
+        return std::optional<std::size_t>{std::nullopt};
+    return std::unexpected(make_ssl_error(err));
+#else
+    (void)raw_len;
+    (void)out;
+    return std::optional<std::size_t>{std::nullopt};
+#endif
 }
 
 auto ssl_stream::async_write_gather(std::span<const const_buffer> buffers,
