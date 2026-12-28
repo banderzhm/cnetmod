@@ -1906,7 +1906,7 @@ namespace {
 #ifndef UDP_SEGMENT
     return sendto_batch_now(sock, datagrams);
 #else
-    constexpr std::size_t capacity = 64U;
+    constexpr std::size_t capacity = 16U;
     constexpr std::size_t maximum_group_bytes = 65507U;
     const auto count = std::min(datagrams.size(), capacity);
     if (count < 2U)
@@ -1996,6 +1996,15 @@ namespace {
         return sendto_batch_now(sock, datagrams);
 
     const auto fd = static_cast<int>(sock.native_handle());
+    int cork{}, native_segment{};
+    ::socklen_t option_size = sizeof(cork);
+    if (::getsockopt(fd, IPPROTO_UDP, UDP_CORK, &cork, &option_size) != 0 || cork != 0)
+        return sendto_batch_now(sock, datagrams);
+    option_size = sizeof(native_segment);
+    if (::getsockopt(fd, IPPROTO_UDP, UDP_SEGMENT, &native_segment, &option_size) != 0 ||
+        native_segment != 0)
+        return sendto_batch_now(sock, datagrams);
+
     const int sent = ::sendmmsg(fd, messages.data(),
         static_cast<unsigned int>(group_count), MSG_DONTWAIT | MSG_NOSIGNAL);
     if (sent > 0)
@@ -2262,7 +2271,7 @@ auto async_sendto_segmented_batch(io_context& ctx, socket& sock,
         co_return std::unexpected(make_error_code(errc::operation_aborted));
     if (datagrams.empty())
         co_return std::size_t{};
-    const auto batch = datagrams.first(std::min(datagrams.size(), std::size_t{64}));
+    const auto batch = datagrams.first(std::min(datagrams.size(), std::size_t{16}));
     const auto sent = sendto_segmented_batch_now(sock, batch);
     // An accepted original prefix remains progress even if cancel raced with
     // the synchronous syscall. Only the unaccepted suffix is retried upstream.
