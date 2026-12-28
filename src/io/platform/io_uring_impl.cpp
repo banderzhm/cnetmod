@@ -463,10 +463,27 @@ void io_uring_context::schedule_timer(std::uint64_t deadline_ns,
     // when an earlier deadline arrives out of order.
     if (fifo_timers_.empty() || deadline_ns >= fifo_timers_.back().deadline_ns)
     {
-        fifo_timers_.push_back({deadline_ns, handle});
+        fifo_timers_.push_back({deadline_ns, handle, nullptr, nullptr});
         return;
     }
-    timers_.push_back({deadline_ns, handle});
+    timers_.push_back({deadline_ns, handle, nullptr, nullptr});
+    std::push_heap(timers_.begin(), timers_.end(),
+        [](const uring_timer_entry& a, const uring_timer_entry& b) noexcept
+        {
+            return a.deadline_ns > b.deadline_ns;
+        });
+}
+
+void io_uring_context::schedule_timer_callback(std::uint64_t deadline_ns,
+    void (*callback)(void*) noexcept, void* context)
+{
+    has_timers_ = true;
+    if (fifo_timers_.empty() || deadline_ns >= fifo_timers_.back().deadline_ns)
+    {
+        fifo_timers_.push_back({deadline_ns, {}, callback, context});
+        return;
+    }
+    timers_.push_back({deadline_ns, {}, callback, context});
     std::push_heap(timers_.begin(), timers_.end(),
         [](const uring_timer_entry& a, const uring_timer_entry& b) noexcept
         {
@@ -515,10 +532,12 @@ auto io_uring_context::drain_expired_timers() noexcept -> std::size_t
     std::size_t count = 0;
     while (!fifo_timers_.empty() && fifo_timers_.front().deadline_ns <= now)
     {
-        const auto h = fifo_timers_.front().handle;
+        const auto entry = fifo_timers_.front();
         fifo_timers_.pop_front();
-        if (h)
-            h.resume();
+        if (entry.callback)
+            entry.callback(entry.context);
+        else if (entry.handle)
+            entry.handle.resume();
         ++count;
     }
     if (!timers_.empty())
@@ -530,10 +549,12 @@ auto io_uring_context::drain_expired_timers() noexcept -> std::size_t
         while (!timers_.empty() && timers_.front().deadline_ns <= now)
         {
             std::pop_heap(timers_.begin(), timers_.end(), cmp);
-            const auto h = timers_.back().handle;
+            const auto entry = timers_.back();
             timers_.pop_back();
-            if (h)
-                h.resume();
+            if (entry.callback)
+                entry.callback(entry.context);
+            else if (entry.handle)
+                entry.handle.resume();
             ++count;
         }
     }

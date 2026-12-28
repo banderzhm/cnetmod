@@ -82,6 +82,8 @@ public:
     /// Schedule a userspace timer on this owning io_uring worker loop without
     /// submitting a kernel IORING_OP_TIMEOUT SQE/CQE. Owner-thread only.
     void schedule_timer(std::uint64_t deadline_ns, std::coroutine_handle<> handle);
+    void schedule_timer_callback(std::uint64_t deadline_ns,
+        void (*callback)(void*) noexcept, void* context);
     auto try_schedule_local_timer(std::uint64_t delay_ns,
         std::coroutine_handle<> handle,
         void* inline_storage, std::size_t storage_size) -> bool override;
@@ -115,6 +117,8 @@ private:
     {
         std::uint64_t deadline_ns{};
         std::coroutine_handle<> handle{};
+        void (*callback)(void*) noexcept{};
+        void* context{};
     };
     [[nodiscard]] auto has_timers() const noexcept -> bool
     {

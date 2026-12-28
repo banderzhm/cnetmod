@@ -48,6 +48,14 @@ struct server::h1_fast_conn
         std::optional<request_context::connection_upgrade_state> upgrade;
     };
 
+    struct delay_state
+    {
+        std::string pending_reply;
+        std::string queued_input;
+        bool keep_alive{true};
+        bool timer_active{false};
+    };
+
     server& owner;
     io_uring_context& uring;
     io_uring_buffer_ring& buffers;
@@ -59,6 +67,7 @@ struct server::h1_fast_conn
     h1_fast_conn* next{};
     upgraded_stream_ops upgraded_stream{};
     std::unique_ptr<handoff_state> handoff;
+    std::unique_ptr<delay_state> delay;
     std::array<char, 16> cached_path{};
     std::uint8_t cached_path_len{};
     std::uint8_t cached_method{0xffU};
@@ -188,10 +197,15 @@ struct server::h1_fast_conn
             st ? std::move(st->upgrade) : std::nullopt);
     }
 
+    [[nodiscard]] auto has_active_timer() const noexcept -> bool
+    {
+        return delay && delay->timer_active;
+    }
+
     void begin_close() noexcept
     {
         closing.store(true, std::memory_order_release);
-        if (!recv_active)
+        if (!recv_active && !has_active_timer())
         {
             delete this;
             return;
@@ -205,12 +219,94 @@ struct server::h1_fast_conn
         handed_off = true;
         handoff = std::make_unique<handoff_state>(handoff_state{
             std::move(initial), std::move(pending_send), std::move(upg)});
-        if (!recv_active)
+        if (!recv_active && !has_active_timer())
         {
             finish_handoff();
             return;
         }
         cancel_recv();
+    }
+
+    auto arm_delay_timer(std::uint64_t delay_ns, std::string_view reply,
+        bool keep_alive) -> bool
+    {
+        if (!delay)
+            delay = std::make_unique<delay_state>();
+        delay->pending_reply.assign(reply.data(), reply.size());
+        delay->queued_input.clear();
+        delay->keep_alive = keep_alive;
+        delay->timer_active = true;
+        uring.schedule_timer_callback(
+            io_uring_context::monotonic_now_ns() + delay_ns,
+            &on_delay_timer, this);
+        return true;
+    }
+
+    static void on_delay_timer(void* raw_self) noexcept
+    {
+        auto* self = static_cast<h1_fast_conn*>(raw_self);
+        auto& d = *self->delay;
+        d.timer_active = false;
+
+        if (self->closing.load(std::memory_order_acquire))
+        {
+            if (!self->recv_active)
+                delete self;
+            return;
+        }
+        if (self->handed_off)
+        {
+            if (!self->recv_active)
+                self->finish_handoff();
+            return;
+        }
+
+        const int fd = static_cast<int>(self->client.native_handle());
+        std::size_t sent_now = 0U;
+        if (!d.pending_reply.empty())
+        {
+            for (;;)
+            {
+                const ssize_t n = ::send(fd, d.pending_reply.data(),
+                    d.pending_reply.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+                if (n >= 0)
+                {
+                    sent_now = static_cast<std::size_t>(n);
+                    break;
+                }
+                if (errno == EINTR)
+                    continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                    break;
+                self->begin_close();
+                return;
+            }
+        }
+        if (sent_now < d.pending_reply.size())
+        {
+            std::string rem(d.pending_reply.data() + sent_now,
+                d.pending_reply.size() - sent_now);
+            std::string queued = std::move(d.queued_input);
+            d.pending_reply.clear();
+            d.queued_input.clear();
+            self->begin_handoff(std::move(queued), std::move(rem));
+            return;
+        }
+        d.pending_reply.clear();
+        if (!d.keep_alive)
+        {
+            self->begin_close();
+            return;
+        }
+        if (!d.queued_input.empty())
+        {
+            std::string queued = std::move(d.queued_input);
+            d.queued_input.clear();
+            self->begin_handoff(std::move(queued));
+            return;
+        }
+        if (!self->recv_active && !self->arm_recv())
+            self->begin_handoff({});
     }
 
     static void on_recv_completion(uring_overlapped& op, int32_t result,
@@ -224,7 +320,7 @@ struct server::h1_fast_conn
         {
             if (result > 0 && (flags & IORING_CQE_F_BUFFER) != 0)
                 self->buffers.release(static_cast<std::uint16_t>(flags >> IORING_CQE_BUFFER_SHIFT));
-            if (!more)
+            if (!more && !self->has_active_timer())
                 delete self;
             return;
         }
@@ -240,7 +336,7 @@ struct server::h1_fast_conn
                         static_cast<std::size_t>(result));
                 self->buffers.release(bid);
             }
-            if (!more)
+            if (!more && !self->has_active_timer())
                 self->finish_handoff();
             return;
         }
@@ -276,6 +372,17 @@ struct server::h1_fast_conn
         auto* raw_bytes = static_cast<std::byte*>(view.data);
         const auto* raw_data = static_cast<const char*>(view.data);
         const auto raw_len = static_cast<std::size_t>(result);
+
+        // If a delayed response timer is still pending (pipelined client),
+        // queue incoming bytes until the timer fires and sends the prior reply.
+        if (self->has_active_timer())
+        {
+            self->delay->queued_input.append(raw_data, raw_len);
+            self->buffers.release(bid);
+            if (!more)
+                (void)self->arm_recv();
+            return;
+        }
 
         if (self->upgraded_stream.vtable)
         {
@@ -545,8 +652,7 @@ struct server::h1_fast_conn
 
         if (tl_resp.body_source() || tl_resp.is_streamed() ||
             (!tl_resp.has_content_length() && !tl_resp.body().empty() &&
-             tl_parser.version() == http_version::http_1_1) ||
-            tl_resp.response_delay_ns() > 0U)
+             tl_parser.version() == http_version::http_1_1))
         {
             std::string copy(raw_data, raw_len);
             self->buffers.release(bid);
@@ -556,8 +662,27 @@ struct server::h1_fast_conn
 
         const bool keep_alive = (tl_parser.version() == http_version::http_1_1) &&
             (tl_parser.connection_header() != "close");
+        const auto delay_ns = tl_resp.response_delay_ns();
         tl_out.clear();
         tl_resp.append_serialized_to(tl_out);
+
+        if (delay_ns > 0U)
+        {
+            if (self->arm_delay_timer(delay_ns, tl_out, keep_alive))
+            {
+                self->buffers.release(bid);
+                tl_out.clear();
+                if (!more)
+                    (void)self->arm_recv();
+                return;
+            }
+            // Fallback if SQ is completely full.
+            std::string copy(raw_data, raw_len);
+            self->buffers.release(bid);
+            tl_out.clear();
+            self->begin_handoff(std::move(copy));
+            return;
+        }
         self->buffers.release(bid);
 
         if (!tl_out.empty())
