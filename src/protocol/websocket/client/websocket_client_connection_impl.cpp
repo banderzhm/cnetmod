@@ -35,10 +35,29 @@ namespace {
         std::size_t size;
         uring_overlapped ov{};
         std::error_code immediate_err{};
+        std::size_t immediate_sent{};
         bool ready{false};
 
         auto await_ready() noexcept -> bool
         {
+            for (;;)
+            {
+                const ssize_t n = ::send(fd, data, size, MSG_DONTWAIT | MSG_NOSIGNAL);
+                if (n >= 0)
+                {
+                    immediate_sent = static_cast<std::size_t>(n);
+                    ready = true;
+                    return true;
+                }
+                const int err = errno;
+                if (err == EINTR)
+                    continue;
+                if (err == EAGAIN || err == EWOULDBLOCK)
+                    break;
+                immediate_err = std::error_code(err, std::generic_category());
+                ready = true;
+                return true;
+            }
             auto* sqe = uring.prepare_sqe();
             if (!sqe)
             {
@@ -64,7 +83,11 @@ namespace {
             -> std::expected<std::size_t, std::error_code>
         {
             if (ready)
-                return std::unexpected(immediate_err);
+            {
+                if (immediate_err)
+                    return std::unexpected(immediate_err);
+                return immediate_sent;
+            }
             if (ov.result < 0)
                 return std::unexpected(std::error_code(
                     -ov.result, std::generic_category()));

@@ -1507,12 +1507,48 @@ auto ssl_stream::async_write_gather(std::span<const const_buffer> buffers,
     // for a 30-byte frame header. Thread-local scratch is never held across
     // any suspension point.
     constexpr std::size_t tls_record_max = 16384U;
+    constexpr std::size_t wbio_flush_watermark = 65536U;
     static thread_local std::array<std::byte, tls_record_max> coalesce_buf;
     std::size_t staged = 0;
     std::size_t index = 0;
     std::size_t offset = 0;
     bool ssl_failed = false;
     int ssl_err = 0;
+    std::error_code io_err{};
+
+    auto drain_wbio_nonblocking = [&]() noexcept -> bool
+    {
+#if defined(CNETMOD_PLATFORM_LINUX)
+        for (;;)
+        {
+            const auto pending = pending_output(wbio_);
+            if (pending.empty())
+                return true;
+            const ssize_t n = ::send(static_cast<int>(sock_.native_handle()),
+                pending.data(), pending.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (n > 0)
+            {
+                if (!consume_output(wbio_, static_cast<std::size_t>(n)))
+                {
+                    ssl_failed = true;
+                    ssl_err = SSL_ERROR_SSL;
+                    return true;
+                }
+                if (static_cast<std::size_t>(n) < pending.size())
+                    return false;
+                continue;
+            }
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                return false;
+            io_err = std::error_code(errno, std::generic_category());
+            return true;
+        }
+#else
+        return pending_output(wbio_).empty();
+#endif
+    };
 
     auto seal_chunk = [&](const std::byte* ptr, std::size_t len) noexcept -> bool
     {
@@ -1533,7 +1569,7 @@ auto ssl_stream::async_write_gather(std::span<const const_buffer> buffers,
         return true;
     };
 
-    while (index < buffers.size() && !ssl_failed)
+    while (index < buffers.size() && !ssl_failed && !io_err)
     {
         const auto& buffer = buffers[index];
         const auto remaining = buffer.size - offset;
@@ -1546,10 +1582,25 @@ auto ssl_stream::async_write_gather(std::span<const const_buffer> buffers,
         const auto* ptr = static_cast<const std::byte*>(buffer.data) + offset;
         if (staged == 0 && remaining >= tls_record_max)
         {
-            const auto whole = (remaining / tls_record_max) * tls_record_max;
-            if (!seal_chunk(ptr, whole))
+            // Seal up to 4 records (64 KiB) per burst so wbio_ stays within
+            // its 64 KiB retained capacity and hot in L2 cache.
+            const auto chunk_limit = std::min<std::size_t>(
+                (remaining / tls_record_max) * tls_record_max, wbio_flush_watermark);
+            if (!seal_chunk(ptr, chunk_limit))
                 break;
-            offset += whole;
+            offset += chunk_limit;
+            if (pending_output(wbio_).size() >= wbio_flush_watermark)
+            {
+                if (!drain_wbio_nonblocking())
+                {
+                    auto flushed = co_await flush_wbio(token);
+                    if (!flushed)
+                    {
+                        io_err = flushed.error();
+                        break;
+                    }
+                }
+            }
             continue;
         }
         const auto take = std::min(remaining, tls_record_max - staged);
@@ -1561,15 +1612,32 @@ auto ssl_stream::async_write_gather(std::span<const const_buffer> buffers,
             if (!seal_chunk(coalesce_buf.data(), tls_record_max))
                 break;
             staged = 0;
+            if (pending_output(wbio_).size() >= wbio_flush_watermark)
+            {
+                if (!drain_wbio_nonblocking())
+                {
+                    auto flushed = co_await flush_wbio(token);
+                    if (!flushed)
+                    {
+                        io_err = flushed.error();
+                        break;
+                    }
+                }
+            }
         }
     }
-    if (!ssl_failed && staged > 0)
+    if (!ssl_failed && !io_err && staged > 0)
         (void)seal_chunk(coalesce_buf.data(), staged);
 
-    auto flushed = co_await flush_wbio(token);
+    if (!io_err && !drain_wbio_nonblocking())
+    {
+        auto flushed = co_await flush_wbio(token);
+        if (!flushed)
+            io_err = flushed.error();
+    }
     engine_mutex_.unlock();
-    if (!flushed)
-        co_return std::unexpected(flushed.error());
+    if (io_err)
+        co_return std::unexpected(io_err);
     if (ssl_failed)
         co_return std::unexpected(make_ssl_error(ssl_err));
     co_return std::expected<void, std::error_code>{};

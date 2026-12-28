@@ -159,7 +159,7 @@ private:
     bool connected_ = false;
     bool close_sent_ = false;
     bool close_received_ = false;
-    dynamic_buffer recv_buf_{1024};
+    dynamic_buffer recv_buf_{0};
     std::vector<std::byte> send_buf_;
     cancel_token* cancel_token_{nullptr};
     std::string handshake_path_;
