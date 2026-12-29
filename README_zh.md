@@ -1,8 +1,12 @@
-# cnetmod
+# cnetmod — 支持 HTTP/3、WebSocket 和 gRPC 的 C++23 网络框架
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**cnetmod** 是一个面向生产环境的高性能跨平台 **C++23 模块（Modules）** 异步网络引擎与全栈协议库，基于 C++ 原生无栈协程与各平台原生异步 I/O 后端（`io_uring`、`IOCP`、`kqueue`、`epoll`）构建。**2026 年在独立基准平台 [HttpArena（PR #2117）](https://github.com/http-arena/HttpArena/pull/2117) 拿下全部 7 大协议赛道大满贯第 1**，在同一套 Shared-Nothing 运行时之上原生统一了 **HTTP/1.1、HTTP/2、HTTP/3 (QUIC)、WebSocket、gRPC**，以及 **PostgreSQL、MySQL、Redis、MongoDB、ClickHouse、Kafka、MQTT、AMQP、Raft** 等全栈异步协议。
+cnetmod 是一个面向 HTTP 服务器、API 网关和实时通信的 C++23 网络框架。HTTP/1.1、HTTP/2、HTTP/3（QUIC）、WebSocket 和 gRPC 共用一套协程运行时。
+
+在 [2026 年 12 月 29 日的 HttpArena 测试结果](https://github.com/http-arena/HttpArena/pull/2117#issuecomment-8169158692)中，cnetmod 在 [PR #2117](https://github.com/http-arena/HttpArena/pull/2117) 默认复合榜的七个赛道均排名第一。
+
+[快速开始](#快速开始) · [性能基准测试](#性能基准测试) · [中文文档](docs/zh/README.md)
 
 <p>
   <a href="https://github.com/banderzhm/cnetmod/actions/workflows/linux-clang.yml"><img src="https://img.shields.io/github/actions/workflow/status/banderzhm/cnetmod/linux-clang.yml?label=Linux" alt="Linux"></a>
@@ -18,17 +22,19 @@
 ## 核心优势
 
 - **原生 C++23 模块与协程**：从零基于 `import cnetmod.*;` 与 C++23 无栈协程设计，告别传统头文件宏泥潭与回调嵌套，提供清晰的结构化并发模型。
-- **Shared-Nothing 多核架构**：每个工作线程绑定独立 CPU 核心并运行各自的原生事件循环（`io_uring` / `IOCP` / `kqueue` / `epoll`），在热路径上彻底消除跨线程锁竞争。
+- **线程模型**　每个工作线程使用独立的事件循环。CPU 绑核默认关闭，可按需开启。
 - **统一运行时，全栈协议内置**：一套依赖即可覆盖 Web 服务、API 网关、RPC 后端、物联网 Broker 与分布式服务，无需拼装多套互不兼容的网络库。
-- **开箱即用的生产级交付**：持续通过 Linux、Windows、macOS 三平台 Debug 与 Release CI 验证，提供版本化预编译 SDK（支持 CMake `find_package` 按组件引入）以及面向 AI 编码助手的 [`skill/`](skill/) 规范文档。
+- **集成方式**　用 CMake 选择协议组件，按[开发指南](skill/SKILL.md)接入。
 
 ---
 
 ## 性能基准测试
 
-### 1. 2026 HttpArena — 全部 7 大协议赛道大满贯第 1（[HttpArena](https://http-arena.com/compare/cpp/)）
+### 1. HttpArena PR #2117 复合榜
 
-来自第三方独立基准测试平台（64 核 / 128 线程 **AMD Ryzen Threadripper PRO 3995WX**，[PR #2117](https://github.com/http-arena/HttpArena/pull/2117)）—— **2026 全 7 赛道横扫第 1**：
+下表汇总了 AMD Ryzen Threadripper PRO 3995WX（64 核）上的多轮测试。吞吐量对应各自的测试负载，排名以该次 PR 快照为准，公开榜单会随时间变化。
+
+[HTTP/1.1](https://github.com/http-arena/HttpArena/pull/2117#issuecomment-8169158692) · [async](https://github.com/http-arena/HttpArena/pull/2117#issuecomment-8154277972) · [HTTP/3](https://github.com/http-arena/HttpArena/pull/2117#issuecomment-8143324206) · [WebSocket](https://github.com/http-arena/HttpArena/pull/2117#issuecomment-8148082215) · [gRPC](https://github.com/http-arena/HttpArena/pull/2117#issuecomment-8004152051) · [1M connections](https://github.com/http-arena/HttpArena/pull/2117#issuecomment-8152526781)
 
 | 赛道 / 协议家族 | 排名 | 总分 | 官方实测亮点 |
 |---|---:|---:|---|
@@ -36,7 +42,7 @@
 | **HTTP/2** | **#1 / 23** | **2949.0** | `baseline-h2c` / `baseline-h2` / `static-h2` 全原生 HTTP/2 栈 |
 | **HTTP/3 (QUIC)** | **#1 / 12** | **2000.0** | `baseline-h3-64`: **932 万 req/s** · `static-h3-64`: **106 万 req/s** |
 | **WebSocket** | **#1 / 24** | **3000.0** | `echo-ws-4096`: **451 万 msg/s** · `echo-ws-pipeline-4096`: **6,852 万 msg/s** |
-| **gRPC** | **#1 / 8** | **2000.0** | `unary-grpc-tls-256`: **735 万 req/s**（全站总榜第 1） |
+| **gRPC** | **#1 / 8** | **2000.0** | `unary-grpc-tls-256`: **734.39 万 req/s** |
 | **Gateway** | **#1 / 5** | **3000.0** | 反向代理与 API 网关综合场景 |
 | **Database** | **#1 / 8** | **2000.0** | 原生异步数据库驱动综合场景 |
 
@@ -61,7 +67,7 @@
 
 | 领域 | 支持协议与版本 | 核心生产能力 |
 |---|---|---|
-| **Web 与 RPC** | `HTTP/1.1` · `HTTP/2` · `HTTP/3 (QUIC)` · `WebTransport` · `WebSocket` · `gRPC` | TLS 1.3（OpenSSL / BoringSSL）、类型注入提取器、路由与中间件、静态文件服务、Gzip / Brotli |
+| **Web 与 RPC** | `HTTP/1.1` · `HTTP/2` · `HTTP/3 (QUIC)` · `WebTransport` · `WebSocket` · `gRPC` | TLS 1.3（BoringSSL）、类型注入提取器、路由与中间件、静态文件服务、Gzip / Brotli |
 | **数据库与 ORM** | `PostgreSQL` · `MySQL` · `Redis` · `MongoDB` · `ClickHouse` | 强类型实体 ORM、MyBatis 风格 XML Mapper、分库分表、XA 事务、RESP3 与集群 |
 | **消息与流处理** | `Kafka` · `MQTT v3.1.1 / v5.0` · `AMQP 0-9-1` · `AMQP 1.0` | Broker 与客户端、消费者组、事务消息、兼容 RabbitMQ 与 ActiveMQ Artemis |
 | **分布式共识** | `Raft` | 选主、日志复制、快照压缩、成员变更（Joint Consensus）、TLS / mTLS 传输 |
@@ -71,13 +77,13 @@
 
 ## 平台与工具链支持
 
-三大主流平台均持续覆盖 Debug 与 Release 构建测试，并同步发布预编译 SDK（[分发与集成指南](skill/infra/distribution.md)）：
+CI 覆盖 Linux、Windows 和 macOS。每次运行的测试范围取决于触发方式。
 
 | 平台 | 原生异步 I/O 引擎 | 工具链 | 支持状态 |
 |---|---|---|---|
-| **Linux** | `io_uring` / `epoll` | Clang 22 / 23 + `libc++` | 完整支持并持续验证 |
-| **Windows** | `IOCP`（可选 `RIO`） | Visual Studio 2026 (MSVC) | 完整支持并持续验证 |
-| **macOS** | `kqueue` | Clang 22 + `libc++` | 完整支持并持续验证 |
+| **Linux** | `io_uring` / `epoll` | Clang 22 / 23 + `libc++` | 支持 |
+| **Windows** | `IOCP`（可选 `RIO`） | Visual Studio 2026 (MSVC) | 支持 |
+| **macOS** | `kqueue` | Clang 21 + `libc++` | 支持 |
 
 ---
 
@@ -269,7 +275,7 @@ cmake --build build-full --target cnetmod_build_all
 
 <br>
 
-- **预编译 SDK**：从 [GitHub Releases](https://github.com/banderzhm/cnetmod/releases) 下载对应平台（Linux / Windows / macOS）的预编译压缩包，通过 `find_package(cnetmod CONFIG REQUIRED COMPONENTS ...)` 直接引入。详见 [`skill/infra/distribution.md`](skill/infra/distribution.md)。
+- **预编译 SDK**　从 [GitHub Releases](https://github.com/banderzhm/cnetmod/releases) 选择与编译器、标准库和目标平台匹配的压缩包。按[分发指南](skill/infra/distribution.md)核对 ABI 清单。
 - **vcpkg manifest（`vcpkg.json`）**：
   ```bash
   cmake -B build-vcpkg \
@@ -326,11 +332,14 @@ cmake --build build-full --target cnetmod_build_all
 
 ## 常见问题（FAQ）
 
+**cnetmod 能替代 Boost.Asio 或 Boost.Beast 吗？**
+新建 HTTP 服务时，可以先对照[服务端示例](examples/http/http_demo.cpp)评估接口。迁移已有 Asio 项目时，需要逐项确认执行器归属、取消行为和缓冲区生命周期。
+
 **`cnetmod` 最适合哪些业务场景？**
 适合需要极致吞吐与低尾延迟的生产级 C++23 后端服务、API 网关、实时 WebSocket / gRPC 服务、物联网 Broker（MQTT / Modbus / CoAP）以及分布式共识系统（Raft），希望用一套统一运行时和协议栈替代多套拼装网络库的团队。
 
 **`cnetmod` 只支持 Linux `io_uring` 吗？Windows 和 macOS 表现如何？**
-Linux（`io_uring` / `epoll` + Clang 22/23 `libc++`）、Windows（`IOCP` / 可选 `RIO` + Visual Studio 2026 MSVC）与 macOS（`kqueue` + Clang 22 `libc++`）均为一等支持平台，三端均持续通过 Debug 与 Release CI 验证。
+Linux 使用 io_uring 或 epoll，Windows 使用 IOCP，macOS 使用 kqueue。比较性能时，请在目标系统上使用相同负载。
 
 **如果只用 HTTP 或 gRPC，需要编译全部协议吗？**
 不需要。所有协议与扩展目标在 CMake 中均为按需开启，同时支持下载预编译 SDK 后通过 `find_package(cnetmod CONFIG REQUIRED COMPONENTS ...)` 按组件引入。

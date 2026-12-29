@@ -22,7 +22,7 @@
 | `main` | 随时可发布的稳定主线 | 受保护合并，禁止直接推送 |
 | `v2.1.0` | 不可变正式发布身份 | 版本契约、三平台 SDK、干净消费项目、校验和、SBOM、构建证明 |
 | `v2.2.3` | 最近的不可变正式发布身份 | 版本契约、三平台 SDK、干净消费项目、校验和、SBOM、构建证明 |
-| `v2.2.4` | 当前待发布版本 | 合并 `main` 并通过三平台门禁后创建不可变标签 |
+| `v2.2.6` | 源码版本 | 以根目录 `VERSION` 为准，发布标签采用 `v<版本号>` |
 
 分支保护的具体策略维护在 `.github/BRANCHING.md`。版本标签必须从对应的
 `release/<major>.<minor>` 合并到 `main` 后创建。
@@ -51,7 +51,7 @@ share/cnetmod/licenses/LICENSE
 
 ```powershell
 cmake `
-  -DCNETMOD_VERSION=2.2.4 `
+  -DCNETMOD_VERSION=2.2.6 `
   -DCNETMOD_TARGET=windows-x86_64-msvc-v145-md-release `
   -DCNETMOD_PREFIX="$PWD/3rdparty/cnetmod" `
   -P cmake/cnetmod-fetch.cmake

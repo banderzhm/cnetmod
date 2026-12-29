@@ -1,8 +1,12 @@
-# cnetmod
+# cnetmod — C++23 networking framework for HTTP/3, WebSocket and gRPC
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**cnetmod** is a high-performance, cross-platform **C++23 Modules** asynchronous networking engine and full-stack protocol library, built on native stackless coroutines and platform-native I/O backends (`io_uring`, `IOCP`, `kqueue`, `epoll`). Ranked **#1 across all 7 tracks on [HttpArena (2026, PR #2117)](https://github.com/http-arena/HttpArena/pull/2117)**, it unifies **HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSocket, and gRPC** alongside native async drivers for **PostgreSQL, MySQL, Redis, MongoDB, ClickHouse, Kafka, MQTT, AMQP, and Raft** on a single shared-nothing runtime.
+cnetmod is a C++23 networking framework for HTTP servers, API gateways and real-time services. It runs HTTP/1.1, HTTP/2, HTTP/3 over QUIC, WebSocket and gRPC on a shared coroutine runtime.
+
+In the [December 29, 2026 HttpArena results](https://github.com/http-arena/HttpArena/pull/2117#issuecomment-8169158692), cnetmod ranked first in all seven protocol families in the default composite view of [PR #2117](https://github.com/http-arena/HttpArena/pull/2117).
+
+[Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Documentation](docs/en/README.md)
 
 <p>
   <a href="https://github.com/banderzhm/cnetmod/actions/workflows/linux-clang.yml"><img src="https://img.shields.io/github/actions/workflow/status/banderzhm/cnetmod/linux-clang.yml?label=Linux" alt="Linux"></a>
@@ -18,17 +22,19 @@ English | [简体中文](README_zh.md) | [llms.txt](llms.txt)
 ## Why cnetmod
 
 - **Native C++23 Modules & Coroutines**: Built from the ground up with `import cnetmod.*;` and C++23 stackless coroutines—no legacy macro boilerplate, no callback pyramids, and clean structured concurrency.
-- **Shared-Nothing Multi-Core Architecture**: Each worker runs an independent event loop bound to its CPU core over native `io_uring`, `IOCP`, `kqueue`, or `epoll`, eliminating cross-thread lock contention on the hot path.
+- **Worker model** — Each worker has its own event loop. CPU affinity is optional and off by default.
 - **One Runtime, Full Protocol Stack**: Build web services, API gateways, RPC backends, IoT brokers, and distributed services with one cohesive dependency instead of stitching together incompatible networking libraries.
-- **Production-Ready Distribution**: Continuously verified in Debug and Release across Linux, Windows, and macOS, with versioned prebuilt SDKs (`find_package` + CMake components) and AI coding-agent documentation under [`skill/`](skill/).
+- **Integration** — Use CMake components and the [coding guides](skill/SKILL.md) for the protocols you need.
 
 ---
 
 ## Benchmarks
 
-### 1. 2026 HttpArena — #1 Across All 7 Tracks ([HttpArena](https://http-arena.com/compare/cpp/))
+### 1. HttpArena composite scores for PR #2117
 
-Verified on [HttpArena](https://http-arena.com/compare/cpp/) (64-core / 128-thread **AMD Ryzen Threadripper PRO 3995WX**, [PR #2117](https://github.com/http-arena/HttpArena/pull/2117)) — **2026 7/7 All-Track #1 Grand Slam**:
+The table combines multiple runs on a 64-core AMD Ryzen Threadripper PRO 3995WX. Each throughput figure applies to its named workload. The rankings reflect the PR snapshot and can change as the public board updates.
+
+[HTTP/1.1](https://github.com/http-arena/HttpArena/pull/2117#issuecomment-8169158692) · [async](https://github.com/http-arena/HttpArena/pull/2117#issuecomment-8154277972) · [HTTP/3](https://github.com/http-arena/HttpArena/pull/2117#issuecomment-8143324206) · [WebSocket](https://github.com/http-arena/HttpArena/pull/2117#issuecomment-8148082215) · [gRPC](https://github.com/http-arena/HttpArena/pull/2117#issuecomment-8004152051) · [1M connections](https://github.com/http-arena/HttpArena/pull/2117#issuecomment-8152526781)
 
 | Track / Protocol Family | Rank | Score | Verified Highlights |
 |---|---:|---:|---|
@@ -36,7 +42,7 @@ Verified on [HttpArena](https://http-arena.com/compare/cpp/) (64-core / 128-thre
 | **HTTP/2** | **#1 / 23** | **2949.0** | `baseline-h2c` / `baseline-h2` / `static-h2` full-stack native H2 |
 | **HTTP/3 (QUIC)** | **#1 / 12** | **2000.0** | `baseline-h3-64`: **9.32M req/s** · `static-h3-64`: **1.06M req/s** |
 | **WebSocket** | **#1 / 24** | **3000.0** | `echo-ws-4096`: **4.51M msg/s** · `echo-ws-pipeline-4096`: **68.5M msg/s** |
-| **gRPC** | **#1 / 8** | **2000.0** | `unary-grpc-tls-256`: **7.35M req/s** (#1 Overall) |
+| **gRPC** | **#1 / 8** | **2000.0** | `unary-grpc-tls-256`: **7,343,896 req/s** |
 | **Gateway** | **#1 / 5** | **3000.0** | Reverse-proxy & gateway workloads |
 | **Database** | **#1 / 8** | **2000.0** | Native async database driver workloads |
 
@@ -61,7 +67,7 @@ Same-machine, same-config (`oha`, 256 connections / 16×16 H2 streams, 3-run mea
 
 | Domain | Protocols | Production Capabilities |
 |---|---|---|
-| **Web & RPC** | `HTTP/1.1` · `HTTP/2` · `HTTP/3 (QUIC)` · `WebTransport` · `WebSocket` · `gRPC` | TLS 1.3 (OpenSSL / BoringSSL), typed extractors, router & middleware, static files, Gzip / Brotli |
+| **Web & RPC** | `HTTP/1.1` · `HTTP/2` · `HTTP/3 (QUIC)` · `WebTransport` · `WebSocket` · `gRPC` | TLS 1.3 (BoringSSL), typed extractors, router & middleware, static files, Gzip / Brotli |
 | **Databases & ORM** | `PostgreSQL` · `MySQL` · `Redis` · `MongoDB` · `ClickHouse` | Type-safe Entity ORM, MyBatis-style XML mappers, sharding, XA, RESP3 & Cluster |
 | **Messaging & Streaming** | `Kafka` · `MQTT v3.1.1 / v5.0` · `AMQP 0-9-1` · `AMQP 1.0` | Broker & client, consumer groups, transactions, RabbitMQ & Artemis compatible |
 | **Distributed Systems** | `Raft` | Leader election, log replication, snapshots, joint consensus, TLS / mTLS transport |
@@ -71,13 +77,13 @@ Same-machine, same-config (`oha`, 256 connections / 16×16 H2 streams, 3-run mea
 
 ## Supported Platforms & Toolchains
 
-Every platform is continuously built and tested in both Debug and Release configurations, with prebuilt SDK packages available on GitHub Releases ([distribution guide](skill/infra/distribution.md)):
+CI builds run on Linux, Windows and macOS. Test scope depends on the workflow trigger.
 
 | Platform | Native I/O Backend | Toolchain | Status |
 |---|---|---|---|
-| **Linux** | `io_uring` / `epoll` | Clang 22 / 23 + `libc++` | Supported & Verified |
-| **Windows** | `IOCP` (optional `RIO`) | Visual Studio 2026 (MSVC) | Supported & Verified |
-| **macOS** | `kqueue` | Clang 22 + `libc++` | Supported & Verified |
+| **Linux** | `io_uring` / `epoll` | Clang 22 / 23 + `libc++` | Supported |
+| **Windows** | `IOCP` (optional `RIO`) | Visual Studio 2026 (MSVC) | Supported |
+| **macOS** | `kqueue` | Clang 21 + `libc++` | Supported |
 
 ---
 
@@ -269,7 +275,7 @@ cmake --build build-full --target cnetmod_build_all
 
 <br>
 
-- **Prebuilt SDKs**: Download exact-target archives for Linux, Windows, and macOS from [GitHub Releases](https://github.com/banderzhm/cnetmod/releases) and consume via `find_package(cnetmod CONFIG REQUIRED COMPONENTS ...)`. See [`skill/infra/distribution.md`](skill/infra/distribution.md).
+- **Prebuilt SDKs** — Select an archive matching your compiler, standard library and target platform from [GitHub Releases](https://github.com/banderzhm/cnetmod/releases). Check the ABI manifest against the [distribution guide](skill/infra/distribution.md).
 - **vcpkg manifest (`vcpkg.json`)**:
   ```bash
   cmake -B build-vcpkg \
@@ -326,17 +332,20 @@ Objective architectural overview against commonly evaluated C++ networking libra
 
 ## Frequently Asked Questions (FAQ)
 
+**Can cnetmod replace Boost.Asio or Boost.Beast?**
+For new HTTP services, compare the [server example](examples/http/http_demo.cpp) with your current handlers. Existing Asio code needs an explicit migration plan for executor ownership, cancellation and buffer lifetimes.
+
 **What is `cnetmod` best suited for?**
 Production C++23 backend services, high-throughput API gateways, real-time WebSocket/gRPC services, IoT brokers (MQTT/Modbus/CoAP), and distributed systems (Raft) that want top-tier native I/O performance and a unified protocol/database stack without stitching together multiple incompatible libraries.
 
 **Does `cnetmod` support Windows and macOS, or only Linux `io_uring`?**
-All three platforms are first-class targets continuously verified in Debug and Release CI: Linux (`io_uring` / `epoll` with Clang 22/23 + `libc++`), Windows (`IOCP` / optional `RIO` with Visual Studio 2026 MSVC), and macOS (`kqueue` with Clang 22 + `libc++`).
+Linux uses io_uring or epoll, Windows uses IOCP, and macOS uses kqueue. Measure the same workload on your deployment platform before comparing backends.
 
 **Do I need to compile every protocol if I only want HTTP or gRPC?**
 No. Protocols and auxiliary targets are opt-in in CMake, and prebuilt SDKs support component-level `find_package(cnetmod CONFIG REQUIRED COMPONENTS ...)` consumption.
 
 **How can AI coding agents (Claude Code, Cursor, Codex, Antigravity) use `cnetmod` accurately?**
-Point your agent to [`llms.txt`](llms.txt) for a concise authoritative index and [`skill/SKILL.md`](skill/SKILL.md) for verified module import rules, coroutine patterns, typed HTTP extractors, and ORM/sharding recipes.
+Point your agent to [`llms.txt`](llms.txt) for a documentation index and [`skill/SKILL.md`](skill/SKILL.md) for verified module import rules, coroutine patterns, typed HTTP extractors, and ORM/sharding recipes.
 
 ---
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import argparse
 import json
 import pathlib
 import re
@@ -17,6 +18,20 @@ def fail(message: str) -> None:
 version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
 if not re.fullmatch(r"\d+\.\d+\.\d+", version):
     fail(f"VERSION is not semantic: {version!r}")
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--tag", help="Check the release tag against VERSION")
+args = parser.parse_args()
+if args.tag is not None and args.tag != f"v{version}":
+    fail(f"tag {args.tag!r} does not match v{version}")
+
+for filename, marker in [
+    ("CITATION.cff", f'version: "{version}"'),
+    ("llms.txt", f"- **Source version**: `{version}`"),
+    ("bindings/rust/cnetmod/Cargo.lock", f'name = "cnetmod"\nversion = "{version}"'),
+]:
+    if marker not in (ROOT / filename).read_text(encoding="utf-8"):
+        fail(f"{filename} does not match VERSION {version}")
 
 vcpkg = json.loads((ROOT / "vcpkg.json").read_text(encoding="utf-8"))
 if vcpkg.get("version") != version:

@@ -8,7 +8,6 @@ on:
       tag:
         description: Existing immutable version tag
         required: true
-        default: v2.2.4
 
 permissions:
   contents: read
@@ -35,9 +34,9 @@ jobs:
         name: Validate immutable version identity
         shell: bash
         run: |
-          python3 tools/release/check_version.py
+          python3 tools/release/check_version.py --tag "$RELEASE_TAG"
           version="$(tr -d '\r\n' < VERSION)"
-          test "${RELEASE_TAG}" = "v${version}"
+          python3 tools/generate_agents.py --check
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
   windows-sdk:
@@ -196,7 +195,7 @@ jobs:
 
   macos-sdk:
     needs: validate
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
@@ -249,8 +248,8 @@ jobs:
             -DCNETMOD_BUILD_C_API=ON \
             -DCNETMOD_BUILD_PYTHON_BINDINGS=OFF \
             -DCNETMOD_DISTRIBUTION_CONFIGURATION=Release \
-            -DCNETMOD_DISTRIBUTION_PLATFORM_BASELINE=macos14 \
-            -DCNETMOD_DISTRIBUTION_TARGET_ID=macos-arm64-clang21-libcxx-macos14-release
+            -DCNETMOD_DISTRIBUTION_PLATFORM_BASELINE=macos15 \
+            -DCNETMOD_DISTRIBUTION_TARGET_ID=macos-arm64-clang21-libcxx-macos15-release
 
       - name: Build and install SDK
         run: |
@@ -272,7 +271,7 @@ jobs:
       - name: Archive SDK
         shell: bash
         run: |
-          asset="cnetmod-sdk-${{ needs.validate.outputs.version }}-macos-arm64-clang21-libcxx-macos14-release.zip"
+          asset="cnetmod-sdk-${{ needs.validate.outputs.version }}-macos-arm64-clang21-libcxx-macos15-release.zip"
           (cd package && cmake -E tar cf "../${asset}" --format=zip -- .)
 
       - uses: actions/upload-artifact@v4
