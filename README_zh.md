@@ -332,7 +332,7 @@ cmake --build build-full --target cnetmod_build_all
 
 ## 选型与实践指南
 
-[Boost.Asio](https://banderzhm.github.io/cnetmod/zh/vs/boost-asio/) · [Boost.Beast](https://banderzhm.github.io/cnetmod/zh/vs/boost-beast/) · [Drogon](https://banderzhm.github.io/cnetmod/zh/vs/drogon/) · [Seastar](https://banderzhm.github.io/cnetmod/zh/vs/seastar/) · [HTTP/3](https://banderzhm.github.io/cnetmod/zh/http3/) · [WebSocket](https://banderzhm.github.io/cnetmod/zh/websocket/) · [gRPC](https://banderzhm.github.io/cnetmod/zh/grpc/) · [MQTT](https://banderzhm.github.io/cnetmod/zh/mqtt/) · [Redis](https://banderzhm.github.io/cnetmod/zh/redis/) · [百万连接](https://banderzhm.github.io/cnetmod/zh/million-connections/) · [AI 编程](https://banderzhm.github.io/cnetmod/zh/ai-development/)
+[Boost.Asio](https://banderzhm.github.io/cnetmod/zh/vs/boost-asio/) · [Boost.Beast](https://banderzhm.github.io/cnetmod/zh/vs/boost-beast/) · [Drogon](https://banderzhm.github.io/cnetmod/zh/vs/drogon/) · [Seastar](https://banderzhm.github.io/cnetmod/zh/vs/seastar/) · [HTTP/2](https://banderzhm.github.io/cnetmod/zh/http2/) · [HTTP/3](https://banderzhm.github.io/cnetmod/zh/http3/) · [API Gateway](https://banderzhm.github.io/cnetmod/zh/api-gateway/) · [PostgreSQL](https://banderzhm.github.io/cnetmod/zh/postgresql/) · [WebSocket](https://banderzhm.github.io/cnetmod/zh/websocket/) · [gRPC](https://banderzhm.github.io/cnetmod/zh/grpc/) · [MQTT](https://banderzhm.github.io/cnetmod/zh/mqtt/) · [Redis](https://banderzhm.github.io/cnetmod/zh/redis/) · [百万连接](https://banderzhm.github.io/cnetmod/zh/million-connections/) · [AI 编程](https://banderzhm.github.io/cnetmod/zh/ai-development/)
 
 ## 常见问题（FAQ）
 

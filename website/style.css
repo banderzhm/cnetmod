@@ -49,3 +49,5 @@ html[lang=zh-Hans] h1{letter-spacing:-.025em;line-height:1.22;font-size:clamp(33
 html[lang=zh-Hans] h2{letter-spacing:0;line-height:1.38}
 html[lang=zh-Hans] .copy p{line-height:1.72}
 @media(max-width:400px){html[lang=zh-Hans] nav{font-size:13px;gap:6px}}
+.runs{font-size:15px;overflow-wrap:anywhere}.runs th,.runs td{padding:10px 5px}.runs td:nth-child(2){white-space:nowrap}@media(max-width:480px){.runs th,.runs td{font-size:13px}.runs td:last-child{width:32%}}
+.crumb{color:#c3d9ee;font-size:15px;margin-bottom:18px}.crumb a{color:#7bf1d0}a:focus-visible{outline:3px solid #ec9e24;outline-offset:4px}

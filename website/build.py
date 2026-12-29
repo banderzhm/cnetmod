@@ -1,6 +1,7 @@
 """Generate the public project site with only the Python standard library."""
 from pathlib import Path
 from chinese import translated
+from measurements import export, workload_table
 from html import escape
 from string import Template
 import json
@@ -125,7 +126,7 @@ def protocol(slug, switches, target, example, doc, en, cn):
     for library, text, language in [(pages, en, "en"), (zh, cn, "zh")]:
         title, intro, first, second, details = text
         cn_page = language == "zh"
-        refs = [source(example, "示例代码" if cn_page else "Working example"),
+        refs = [source(example, "实现与示例" if cn_page else "Implementation notes" if not example.startswith("examples/") else "Working example"),
                 source(doc.format(lang=language), "接口指南" if cn_page else "API guide"),
                 source(f"testing/tests/{target}.cpp", "测试源码" if cn_page else "Test source")]
         library[slug] = guide(title, intro, section(first, second), command,
@@ -170,12 +171,50 @@ protocol("redis", "REDIS", "test_redis", "examples/redis/redis_pool.cpp",
           "先构建 Redis 测试，再阅读连接池示例。本地练习使用独立 Redis 实例，默认地址为 127.0.0.1:6379。保持池大小不变，逐步增大并发任务数。",
           "分别记录借用连接的等待时间和 Redis 响应时间。取消一个正在等待的任务，再确认下一个任务仍然能获得连接。写入测试请使用独立测试库。"))
 
+protocol("http2", "HTTP", "test_http2_stream", "examples/http/http2_demo.cpp",
+         "docs/{lang}/protocols/http.md",
+         ("HTTP/2 servers in C++23 with TLS and h2c",
+          "Compare encrypted HTTP/2 with cleartext h2c, then test flow control and stream cancellation.",
+          "Choose the connection mode",
+          "The HTTP/2 example negotiates a protocol through ALPN with a certificate and private key. For an internal cleartext benchmark use a compatible h2c client. Keep the number of streams per connection fixed when comparing the two modes.",
+          f'The {link(PR+"8139002152","256-connection run")} recorded 16,607,629 requests/s on baseline-h2 and 16,977,587 on baseline-h2c. Test a stalled reader alongside a fast reader. Check stream and connection windows before increasing queue sizes.'),
+         ("C++23 HTTP/2 服务器与 h2c 性能",
+          "对照 TLS 和明文 HTTP/2 的吞吐量，测试流量控制、慢客户端与并发请求取消。",
+          "如何选择连接模式？",
+          "下方示例使用证书和私钥，通过 ALPN 协商协议。评估内部明文通信时，使用支持 h2c 的客户端。比较两种模式时应保持每条连接上的并发流数量相同。",
+          f'在{link(PR+"8139002152","同轮 256 连接测试")}中，baseline-h2 每秒处理 16,607,629 次请求，baseline-h2c 每秒处理 16,977,587 次。加入慢客户端后，先检查单条流和整条连接的发送窗口，再考虑增加队列长度。'))
+protocol("api-gateway", "HTTP", "test_http_reverse_proxy", "src/protocol/http/extension/reverse_proxy.cppm",
+         "skill/http/http-server.md",
+         ("C++ API gateway and HTTP reverse proxy",
+          "Size upstream connection pools, forward requests and check deadlines in a cnetmod reverse proxy.",
+          "Budget connections per worker",
+          "Create a reverse_proxy per worker and upstream. With eight workers and a pool limit of 128 clients per worker, one upstream can see up to 1,024 clients. Set a bounded waiter count and distinguish the pool acquire timeout from the request timeout.",
+          f'Check overload, upstream connection failure and timeouts against 503, 502 and 504 respectively. The {link(PR+"8004152051","HttpArena gateway-h3 workload")} reached 393,832 requests/s at 64 connections. This measures the benchmark deployment as a whole. Test your own upstream latency and cancellation behavior.'),
+         ("C++ API 网关与 HTTP 反向代理",
+          "为 cnetmod 反向代理配置上游连接池，分清排队超时、连接失败与请求超时。",
+          "连接池容量怎样算？",
+          "每个工作线程对每个上游创建一个 reverse_proxy 实例。若有 8 个线程，每个池允许 128 个客户端，则单个上游最多可能收到 1,024 个客户端连接。应限制等待者数量，并分别配置借用连接和执行请求的超时。",
+          f'分别验证上游过载、连接失败和请求超时能否返回 503、502 和 504。{link(PR+"8004152051","HttpArena 的 gateway-h3 负载")}在 64 个连接下达到每秒 393,832 次请求。该结果覆盖整套参测部署，实际接入还要按上游延迟与取消行为复测。'))
+protocol("postgresql", "POSTGRESQL", "test_postgresql_pipeline", "skill/database/postgresql.md",
+         "docs/{lang}/protocols/postgresql.md",
+         ("Async PostgreSQL in C++23",
+          "Compare PostgreSQL pipelining and serial pool execution, including query ordering and recovery after a failed statement.",
+          "Keep query results comparable",
+          "Use parameterized queries with identical row counts and payloads. Start with a single connection and vary the number of independent requests in flight. Check the returned rows before comparing elapsed time.",
+          f'The {link(PR+"8015630798","HttpArena fortunes test")} reported 234,290 requests/s at 1,024 connections. The HTTP workload includes application work, so it cannot predict raw SQL throughput. Measure connection waits, database time and response encoding separately.'),
+         ("C++23 异步 PostgreSQL 与查询流水线",
+          "比较串行连接池和流水线查询，检查结果顺序、出错恢复以及数据库与 HTTP 开销。",
+          "怎样避免测到不同的工作量？",
+          "使用参数化查询，固定返回行数和数据大小。从单连接开始，逐渐增加可以独立执行的在途请求。先对比返回数据是否一致，再比较总耗时。",
+          f'{link(PR+"8015630798","HttpArena 的 fortunes 测试")}在 1,024 个连接下记录了每秒 234,290 次请求。该结果包含应用处理时间。评估数据库驱动时应分开记录等待连接、执行 SQL 和编码响应的时间。'))
+
 template = Template((HERE / "page.html").read_text(encoding="utf8"))
 OUT.mkdir(parents=True, exist_ok=True)
 if pages.keys() != zh.keys():
     raise ValueError("Language editions must cover the same pages")
+export(OUT, PR)
 urls = {}
-groups = [("Guides", "开发指南", ["benchmarks", "http3", "websocket", "grpc", "mqtt", "redis",
+groups = [("Guides", "开发指南", ["benchmarks", "http2", "http3", "websocket", "grpc", "api-gateway", "mqtt", "redis", "postgresql",
                               "million-connections", "ai-development"]),
           ("Comparisons", "框架对比", [k for k in pages if k.startswith("vs/")])]
 
@@ -189,6 +228,8 @@ def render(slug, library, chinese):
         return cn if chinese else en
 
     title, description, content = library[slug]
+    if slug == "benchmarks":
+        content += workload_table(PR, chinese)
     path = route(slug, chinese)
     prefix = "../" * len(Path(path).parts) or "./"
     dest = OUT / path
@@ -207,6 +248,21 @@ def render(slug, library, chinese):
                       "name": "cnetmod", "codeRepository": REPO,
                       "programmingLanguage": "C++23", "license": "https://opensource.org/license/mit",
                       "version": VERSION}}
+    crumb = ""
+    if slug:
+        home_link = link(prefix + route("", chinese), "cnetmod")
+        crumb = f'<div class="crumb">{home_link} / {escape(title)}</div>'
+        meta["breadcrumb"] = {"@type": "BreadcrumbList", "itemListElement": [
+            {"@type": "ListItem", "position": 1, "name": "cnetmod", "item": BASE + route("", chinese)},
+            {"@type": "ListItem", "position": 2, "name": title, "item": url}]}
+    if slug == "benchmarks":
+        meta["mainEntity"] = {
+            "@type": "Dataset", "name": title, "description": description,
+            "url": url, "isBasedOn": RESULT.split("#")[0],
+            "variableMeasured": ["connections", "throughput"],
+            "distribution": [{"@type": "DataDownload", "encodingFormat": mime,
+                              "contentUrl": BASE + "benchmarks/runs." + ext}
+                             for ext, mime in [("csv", "text/csv"), ("json", "application/json")]]}
     menu = ""
     for en, cn, group in groups:
         menu += f'<div><h3>{tr(en, cn)}</h3>'
@@ -216,7 +272,7 @@ def render(slug, library, chinese):
                 label = pages[key][0].removeprefix("cnetmod vs ")
             menu += link(prefix + route(key, chinese), label) if key != slug else f'<strong>{label}</strong>'
         menu += '</div>'
-    html = template.substitute(
+    html = template.substitute(crumb=crumb,
         title=escape(title), description=escape(description), url=url, data=json.dumps(meta),
         prefix=prefix, menu=menu, content=content, lang=lang, alternates=alternates,
         ogtype="article" if slug else "website", locale=tr("en_US", "zh_CN"),
@@ -238,5 +294,6 @@ for asset in ["style.css", "streams.svg", "mark.svg"]:
 (OUT / "robots.txt").write_text(f"User-agent: *\nAllow: /\n\nSitemap: {BASE}sitemap.xml\n")
 (OUT / "sitemap.xml").write_text('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
     + "".join(f'<url><loc>{url}</loc></url>\n' for url in urls) + "</urlset>\n")
-(OUT / "llms.txt").write_text((ROOT / "llms.txt").read_text(encoding="utf8") + "\n## Guides and comparisons\n"
+(OUT / "llms.txt").write_text((ROOT / "llms.txt").read_text(encoding="utf8") + "\n## Benchmark data\n\n"
+    + f"- [HttpArena workload results and source links]({BASE}benchmarks/runs.json)\n\n## Guides and comparisons\n"
     + "".join(f'- [{title}]({url})\n' for url, title in urls.items()), encoding="utf8")
