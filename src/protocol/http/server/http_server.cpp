@@ -3559,9 +3559,12 @@ auto server::handle_h1_tls(socket& client, io_context& io, ssl_stream& ssl,
     response resp(status::ok);
     std::string pending_responses;
     request_parser parser;
-    // Match the RFC 8446 maximum TLS record plaintext size (16 KiB) so a
-    // single decrypted record (e.g. 10 KiB POST /echo) finishes in one read.
-    std::array<std::byte, 16384> buf;
+    // Match the RFC 8446 maximum TLS record plaintext size (16 KiB) with a
+    // 256-byte leading headroom so large borrowed echo bodies can prepend
+    // response headers in place and seal via a single zero-copy SSL_write.
+    constexpr std::size_t tls_buf_headroom = 256U;
+    std::array<std::byte, tls_buf_headroom + 16384U> buf_storage;
+    auto buf = std::span<std::byte>{buf_storage}.subspan(tls_buf_headroom);
     bool parse_buffered_request = false;
 #if defined(CNETMOD_HAS_IO_URING) && defined(CNETMOD_HAS_IO_URING_BUFFER_RING)
     auto* const uring_ptr = dynamic_cast<io_uring_context*>(&io);
@@ -3903,6 +3906,8 @@ auto server::handle_h1_tls(socket& client, io_context& io, ssl_stream& ssl,
                 }
             }
         }
+        const bool next_keep_alive = (parser.version() == http_version::http_1_1) &&
+            (parser.connection_header() != "close");
         const bool has_body_source = static_cast<bool>(resp.body_source());
         if (has_body_source)
         {
@@ -3947,30 +3952,68 @@ auto server::handle_h1_tls(socket& client, io_context& io, ssl_stream& ssl,
             }
             else if (const auto body = resp.body(); body.size() >= tls_gather_body_threshold)
             {
-                // Seal a large body straight from response storage (often the
-                // shared static-file cache) instead of copying it behind the
-                // header block; queued pipelined responses go out first in
-                // the same flush.
+                // Seal a large body straight from response storage instead of
+                // copying it behind the header block. When the body is borrowed
+                // from our own receive buffer (e.g. POST /echo) and fits within
+                // one 16 KiB TLS record, prepend the response headers right in
+                // front of the body for a 100% zero-body-copy SSL_write.
                 resp.append_serialized_headers_to(pending_responses);
-                const std::array<const_buffer, 2> parts{
-                    const_buffer{pending_responses.data(), pending_responses.size()},
-                    const_buffer{body.data(), body.size()}};
-                const auto direct = ssl.try_write_gather_direct(parts);
-                if (!direct)
-                    co_return;
-                if (*direct == ssl_stream::direct_write_status::needs_flush)
+                const auto* const body_bytes =
+                    reinterpret_cast<const std::byte*>(body.data());
+                const auto* const storage_begin = buf_storage.data();
+                const auto* const storage_end = buf_storage.data() + buf_storage.size();
+                if (body_bytes >= storage_begin &&
+                    body_bytes + body.size() <= storage_end &&
+                    pending_responses.size() <=
+                        static_cast<std::size_t>(body_bytes - storage_begin) &&
+                    pending_responses.size() + body.size() <= 16384U)
                 {
-                    auto flushed = co_await ssl.async_flush(cancellation);
-                    if (!flushed)
+                    auto* const frame_start =
+                        const_cast<std::byte*>(body_bytes) - pending_responses.size();
+                    std::memcpy(frame_start, pending_responses.data(),
+                        pending_responses.size());
+                    const auto total_len = pending_responses.size() + body.size();
+                    const auto direct = ssl.try_write_direct(
+                        const_buffer{frame_start, total_len});
+                    if (!direct)
                         co_return;
+                    if (*direct == ssl_stream::direct_write_status::needs_flush)
+                    {
+                        auto flushed = co_await ssl.async_flush(cancellation);
+                        if (!flushed)
+                            co_return;
+                    }
+                    else if (*direct == ssl_stream::direct_write_status::fallback)
+                    {
+                        auto written = co_await ssl.async_write_all(
+                            const_buffer{frame_start, total_len}, cancellation);
+                        if (!written)
+                            co_return;
+                    }
+                    pending_responses.clear();
                 }
-                else if (*direct == ssl_stream::direct_write_status::fallback)
+                else
                 {
-                    auto written = co_await ssl.async_write_gather(parts, cancellation);
-                    if (!written)
+                    const std::array<const_buffer, 2> parts{
+                        const_buffer{pending_responses.data(), pending_responses.size()},
+                        const_buffer{body.data(), body.size()}};
+                    const auto direct = ssl.try_write_gather_direct(parts);
+                    if (!direct)
                         co_return;
+                    if (*direct == ssl_stream::direct_write_status::needs_flush)
+                    {
+                        auto flushed = co_await ssl.async_flush(cancellation);
+                        if (!flushed)
+                            co_return;
+                    }
+                    else if (*direct == ssl_stream::direct_write_status::fallback)
+                    {
+                        auto written = co_await ssl.async_write_gather(parts, cancellation);
+                        if (!written)
+                            co_return;
+                    }
+                    pending_responses.clear();
                 }
-                pending_responses.clear();
             }
             else
             {
@@ -3978,15 +4021,7 @@ auto server::handle_h1_tls(socket& client, io_context& io, ssl_stream& ssl,
             }
         }
 
-        auto conn_hdr = parser.connection_header();
-        if (parser.version() == http_version::http_1_1)
-        {
-            keep_alive = (conn_hdr != "close");
-        }
-        else
-        {
-            keep_alive = false;
-        }
+        keep_alive = next_keep_alive;
 
         if (keep_alive && parser.has_buffered_data())
         {

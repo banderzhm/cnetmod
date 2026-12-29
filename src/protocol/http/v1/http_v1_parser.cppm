@@ -100,16 +100,23 @@ private:
 
     [[nodiscard]] auto input_data() const noexcept -> const char*
     {
-        return borrowed_input_.empty() ? buf_.data() : borrowed_input_.data();
+        return input_ptr_;
     }
     [[nodiscard]] auto input_size() const noexcept -> std::size_t
     {
-        return borrowed_input_.empty() ? buf_.size() : borrowed_input_.size();
+        return input_len_;
+    }
+    void sync_input_from_buf() noexcept
+    {
+        input_ptr_ = buf_.data();
+        input_len_ = buf_.size();
     }
     void materialize_borrowed_input();
 
     std::string buf_, body_;
-    std::string_view borrowed_input_;
+    const char* input_ptr_ = nullptr;
+    std::size_t input_len_ = 0;
+    bool using_borrowed_input_ = false;
     std::string header_storage_;
     std::size_t method_offset_{}, method_size_{}, uri_offset_{}, uri_size_{};
     std::optional<http_method> method_enum_;

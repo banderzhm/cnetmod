@@ -167,6 +167,7 @@ request_parser::request_parser(std::size_t initial_capacity)
     buf_.reserve(std::min(initial_capacity, max_header_size));
     header_fields_.reserve(8);
     common_headers_mask_ = 0U;
+    sync_input_from_buf();
 }
 
 auto request_parser::ready() const noexcept -> bool
@@ -279,7 +280,7 @@ auto request_parser::connection_header() const -> std::string_view
 
 void request_parser::reset() noexcept
 {
-    borrowed_input_ = {};
+    using_borrowed_input_ = false;
     buf_.clear();
     header_storage_.clear();
     // Header-only requests alternate ownership of the receive allocation.
@@ -287,6 +288,7 @@ void request_parser::reset() noexcept
     // next keep-alive request, avoiding a new allocation per request.
     if (buf_.capacity() < header_storage_.capacity())
         buf_.swap(header_storage_);
+    sync_input_from_buf();
     read_pos_ = 0;
     message_start_ = 0;
     reset_message_state();
@@ -323,6 +325,8 @@ auto request_parser::reset_for_next_message() noexcept -> bool
     // request made a batch of N requests cost O(N^2) byte moves; compact only
     // once the consumed prefix is large, so the buffer stays bounded.
     constexpr std::size_t compaction_threshold = 16U * 1024U;
+    if (using_borrowed_input_)
+        materialize_borrowed_input();
     if (read_pos_ == buf_.size())
     {
         buf_.clear();
@@ -333,6 +337,7 @@ auto request_parser::reset_for_next_message() noexcept -> bool
         buf_.erase(0, read_pos_);
         read_pos_ = 0;
     }
+    sync_input_from_buf();
     message_start_ = read_pos_;
     header_storage_.clear();
     reset_message_state();
@@ -355,10 +360,11 @@ auto request_parser::readable_buffer() const noexcept -> std::string_view
 
 void request_parser::materialize_borrowed_input()
 {
-    if (borrowed_input_.empty())
+    if (!using_borrowed_input_)
         return;
-    buf_.assign(borrowed_input_.data(), borrowed_input_.size());
-    borrowed_input_ = {};
+    buf_.assign(input_ptr_, input_len_);
+    using_borrowed_input_ = false;
+    sync_input_from_buf();
 }
 
 void request_parser::compact_buffer()
@@ -366,6 +372,8 @@ void request_parser::compact_buffer()
     // Header offsets are recorded while fragmented input arrives. Keep the
     // bounded header block stable until finalize_headers() moves it into its
     // request-lifetime backing store.
+    if (using_borrowed_input_)
+        return;
     if (!headers_ready_)
         return;
     if (read_pos_ == 0)
@@ -377,6 +385,7 @@ void request_parser::compact_buffer()
     else
         return;
     read_pos_ = 0;
+    sync_input_from_buf();
 }
 
 auto request_parser::parse_request_line(std::string_view l) -> std::expected<void, std::error_code>
@@ -627,21 +636,24 @@ auto request_parser::consume_borrowed(const char* data, std::size_t len)
 {
     if (ready_)
         return std::size_t{0};
-    if (!buf_.empty() || !borrowed_input_.empty() || read_pos_ != 0U ||
+    if (!buf_.empty() || using_borrowed_input_ || read_pos_ != 0U ||
         state_ != state::request_line || len == 0U)
         return consume(data, len);
 
-    borrowed_input_ = std::string_view{data, len};
+    input_ptr_ = data;
+    input_len_ = len;
+    using_borrowed_input_ = true;
     auto r = consume_buffered();
     if (!r)
     {
-        borrowed_input_ = {};
+        using_borrowed_input_ = false;
+        sync_input_from_buf();
         return std::unexpected(r.error());
     }
     // Keep zero-copy borrowed view ONLY when the entire single message is
     // complete and has no trailing pipelined bytes; otherwise copy into buf_
     // so subsequent consume() / reset_for_next_message() calls own the bytes.
-    if (!ready_ || read_pos_ < borrowed_input_.size())
+    if (!ready_ || read_pos_ < input_len_)
         materialize_borrowed_input();
     return len;
 }
@@ -649,7 +661,7 @@ auto request_parser::consume_borrowed(const char* data, std::size_t len)
 auto request_parser::consume(const char* data, std::size_t len)
     -> std::expected<std::size_t, std::error_code>
 {
-    if (!borrowed_input_.empty())
+    if (len != 0 && using_borrowed_input_)
         materialize_borrowed_input();
     if (ready_)
         return std::size_t{0};
@@ -671,6 +683,7 @@ auto request_parser::consume(const char* data, std::size_t len)
         {
             compact_buffer();
             buf_.append(data + take, len - take);
+            sync_input_from_buf();
         }
         if (body_bytes_remaining_ == 0)
             ready_ = true;
@@ -678,7 +691,10 @@ auto request_parser::consume(const char* data, std::size_t len)
     }
     compact_buffer();
     if (len != 0)
+    {
         buf_.append(data, len);
+        sync_input_from_buf();
+    }
     const std::size_t total_consumed = len;
     while (!ready_)
     {
