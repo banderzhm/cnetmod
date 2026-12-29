@@ -38,13 +38,13 @@ The table combines multiple runs on a 64-core AMD Ryzen Threadripper PRO 3995WX.
 
 | Track / Protocol Family | Rank | Score | Verified Highlights |
 |---|---:|---:|---|
-| **HTTP/1.1** | **#1 / 55** | **6788.8** | `baseline-4096`: **4.32M req/s** · `async-32000`: **2.91M req/s** · `json-tls-4096`: **1.88M req/s** · `connections-1m`: **69 μs P99** |
-| **HTTP/2** | **#1 / 23** | **2949.0** | `baseline-h2c` / `baseline-h2` / `static-h2` full-stack native H2 |
-| **HTTP/3 (QUIC)** | **#1 / 12** | **2000.0** | `baseline-h3-64`: **9.32M req/s** · `static-h3-64`: **1.06M req/s** |
-| **WebSocket** | **#1 / 24** | **3000.0** | `echo-ws-4096`: **4.51M msg/s** · `echo-ws-pipeline-4096`: **68.5M msg/s** |
-| **gRPC** | **#1 / 8** | **2000.0** | `unary-grpc-tls-256`: **7,343,896 req/s** |
-| **Gateway** | **#1 / 5** | **3000.0** | Reverse-proxy & gateway workloads |
-| **Database** | **#1 / 8** | **2000.0** | Native async database driver workloads |
+| **HTTP/1.1** | **#1&nbsp;/&nbsp;55** | **6788.8** | `baseline-4096`: **4.32M req/s** · `async-32000`: **2.91M req/s** · `json-tls-4096`: **1.88M req/s** · `connections-1m`: **69 μs P99** |
+| **HTTP/2** | **#1&nbsp;/&nbsp;23** | **2949.0** | `baseline-h2c` / `baseline-h2` / `static-h2` full-stack native H2 |
+| **HTTP/3&nbsp;(QUIC)** | **#1&nbsp;/&nbsp;12** | **2000.0** | `baseline-h3-64`: **9.32M req/s** · `static-h3-64`: **1.06M req/s** |
+| **WebSocket** | **#1&nbsp;/&nbsp;24** | **3000.0** | `echo-ws-4096`: **4.51M msg/s** · `echo-ws-pipeline-4096`: **68.5M msg/s** |
+| **gRPC** | **#1&nbsp;/&nbsp;8** | **2000.0** | `unary-grpc-tls-256`: **7,343,896 req/s** |
+| **Gateway** | **#1&nbsp;/&nbsp;5** | **3000.0** | Reverse-proxy & gateway workloads |
+| **Database** | **#1&nbsp;/&nbsp;8** | **2000.0** | Native async database driver workloads |
 
 ### 2. Local Dual-Platform Benchmarks (Intel Core i9-14900K)
 

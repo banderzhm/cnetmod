@@ -38,13 +38,13 @@ cnetmod 是一个面向 HTTP 服务器、API 网关和实时通信的 C++23 网�
 
 | 赛道 / 协议家族 | 排名 | 总分 | 官方实测亮点 |
 |---|---:|---:|---|
-| **HTTP/1.1** | **#1 / 55** | **6788.8** | `baseline-4096`: **432 万 req/s** · `async-32000`: **291 万 req/s** · `json-tls-4096`: **188 万 req/s** · `connections-1m`: **69 μs P99** |
-| **HTTP/2** | **#1 / 23** | **2949.0** | `baseline-h2c` / `baseline-h2` / `static-h2` 全原生 HTTP/2 栈 |
-| **HTTP/3 (QUIC)** | **#1 / 12** | **2000.0** | `baseline-h3-64`: **932 万 req/s** · `static-h3-64`: **106 万 req/s** |
-| **WebSocket** | **#1 / 24** | **3000.0** | `echo-ws-4096`: **451 万 msg/s** · `echo-ws-pipeline-4096`: **6,852 万 msg/s** |
-| **gRPC** | **#1 / 8** | **2000.0** | `unary-grpc-tls-256`: **734.39 万 req/s** |
-| **Gateway** | **#1 / 5** | **3000.0** | 反向代理与 API 网关综合场景 |
-| **Database** | **#1 / 8** | **2000.0** | 原生异步数据库驱动综合场景 |
+| **HTTP/1.1** | **#1&nbsp;/&nbsp;55** | **6788.8** | `baseline-4096`: **432 万 req/s** · `async-32000`: **291 万 req/s** · `json-tls-4096`: **188 万 req/s** · `connections-1m`: **69 μs P99** |
+| **HTTP/2** | **#1&nbsp;/&nbsp;23** | **2949.0** | `baseline-h2c` / `baseline-h2` / `static-h2` 全原生 HTTP/2 栈 |
+| **HTTP/3&nbsp;(QUIC)** | **#1&nbsp;/&nbsp;12** | **2000.0** | `baseline-h3-64`: **932 万 req/s** · `static-h3-64`: **106 万 req/s** |
+| **WebSocket** | **#1&nbsp;/&nbsp;24** | **3000.0** | `echo-ws-4096`: **451 万 msg/s** · `echo-ws-pipeline-4096`: **6,852 万 msg/s** |
+| **gRPC** | **#1&nbsp;/&nbsp;8** | **2000.0** | `unary-grpc-tls-256`: **734.39 万 req/s** |
+| **Gateway** | **#1&nbsp;/&nbsp;5** | **3000.0** | 反向代理与 API 网关综合场景 |
+| **Database** | **#1&nbsp;/&nbsp;8** | **2000.0** | 原生异步数据库驱动综合场景 |
 
 ### 2. 本机双平台同等配置实测（Intel Core i9-14900K）
 
