@@ -16,8 +16,8 @@ env:
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   validate:
@@ -93,6 +93,20 @@ jobs:
         run: |
           cmake --build build --target cnetmod_core cnetmod_c --config Release -- /m:1
           cmake --install build --config Release --prefix package
+
+      # Keep the tagged sources immutable. Supply the bundled zstd public
+      # headers and teach this version's package config its MSVC archive name.
+      - name: Complete the Windows zstd package for v2.2.6
+        if: env.RELEASE_TAG == 'v2.2.6'
+        shell: pwsh
+        run: |
+          foreach ($header in 'zstd.h', 'zstd_errors.h', 'zdict.h') {
+            Copy-Item -LiteralPath "3rdparty/zstd/lib/$header" -Destination package/include
+          }
+          $config = 'package/lib/cmake/cnetmod/cnetmodConfig.cmake'
+          $text = Get-Content -LiteralPath $config -Raw
+          $text.Replace('NAMES zstd libzstd)', 'NAMES zstd_static zstd libzstd)') |
+            Set-Content -LiteralPath $config -Encoding utf8 -NoNewline
 
       - name: Clean consumer gate
         shell: pwsh

@@ -990,6 +990,11 @@ if(CNETMOD_HAS_ZSTD AND CNETMOD_ZSTD_TARGET STREQUAL "libzstd_static")
     install(TARGETS libzstd_static
         EXPORT cnetmodTargets
         ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+    install(FILES
+        "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/zstd/lib/zstd.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/zstd/lib/zstd_errors.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/zstd/lib/zdict.h"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
     install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/zstd/LICENSE"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/cnetmod/zstd")
 endif()
