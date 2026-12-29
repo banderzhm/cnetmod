@@ -15,7 +15,7 @@ In the [December 29, 2026 HttpArena results](https://github.com/http-arena/HttpA
   <a href="https://github.com/banderzhm/cnetmod/actions/workflows/develop.yml"><img src="https://img.shields.io/github/actions/workflow/status/banderzhm/cnetmod/develop.yml?branch=develop&label=Develop%20CI" alt="Develop CI"></a>
 </p>
 
-English | [简体中文](README_zh.md) | [llms.txt](llms.txt)
+English | [简体中文](README_zh.md) | [llms.txt](llms.txt) | [Website](https://banderzhm.github.io/cnetmod/)
 
 ---
 
@@ -244,7 +244,7 @@ sudo ./llvm.sh 22 all
 sudo apt install libc++-22-dev libc++abi-22-dev liburing-dev
 ```
 
-**macOS**: Homebrew LLVM 22+ (system clang does not support C++23 modules).
+**macOS**: Homebrew LLVM 21+ (system clang does not support C++23 modules).
 ```bash
 brew install llvm ninja cmake
 export PATH="/opt/homebrew/opt/llvm/bin:$PATH"  # Apple Silicon

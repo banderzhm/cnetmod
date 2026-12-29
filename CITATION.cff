@@ -5,7 +5,7 @@ type: software
 authors:
   - alias: banderzhm
 repository-code: "https://github.com/banderzhm/cnetmod"
-url: "https://github.com/banderzhm/cnetmod"
+url: "https://banderzhm.github.io/cnetmod/"
 license: MIT
 version: "2.2.6"
 keywords:

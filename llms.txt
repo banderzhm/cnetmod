@@ -5,6 +5,7 @@
 ## Canonical Entity & Quick Facts
 
 - **Name**: `cnetmod`
+- **Website**: https://banderzhm.github.io/cnetmod/
 - **Repository**: https://github.com/banderzhm/cnetmod
 - **Benchmark snapshot**: https://github.com/http-arena/HttpArena/pull/2117#issuecomment-8169158692
 - **License**: MIT

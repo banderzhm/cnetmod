@@ -15,7 +15,7 @@ cnetmod 是一个面向 HTTP 服务器、API 网关和实时通信的 C++23 网�
   <a href="https://github.com/banderzhm/cnetmod/actions/workflows/develop.yml"><img src="https://img.shields.io/github/actions/workflow/status/banderzhm/cnetmod/develop.yml?branch=develop&label=Develop%20CI" alt="Develop CI"></a>
 </p>
 
-[English](README.md) | 简体中文 | [llms.txt](llms.txt)
+[English](README.md) | 简体中文 | [llms.txt](llms.txt) | [官网](https://banderzhm.github.io/cnetmod/)
 
 ---
 
@@ -244,7 +244,7 @@ sudo ./llvm.sh 22 all
 sudo apt install libc++-22-dev libc++abi-22-dev liburing-dev
 ```
 
-**macOS**: Homebrew LLVM 22+（系统 clang 不支持 C++23 模块）。
+**macOS**: Homebrew LLVM 21+（系统 clang 不支持 C++23 模块）。
 ```bash
 brew install llvm ninja cmake
 export PATH="/opt/homebrew/opt/llvm/bin:$PATH"  # Apple Silicon

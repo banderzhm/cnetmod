@@ -1,0 +1,46 @@
+*{box-sizing:border-box}
+body{margin:0;color:#122e46;font:17px/1.62 "Segoe UI",Arial,sans-serif;background:#fcfdff}
+a{color:#005aa9;text-underline-offset:.21em;text-decoration-thickness:1px}
+a:hover{color:#007162;text-decoration:underline}
+.wrap,nav{width:min(1140px,89%);margin:auto}
+header,.hero{background:#0b2b51;color:white}
+nav,.brand,.actions,footer{display:flex;align-items:center;gap:clamp(14px,2.6vw,40px)}
+nav{padding:21px 0;font-size:16px;border-bottom:1px solid #ffffff2b}
+nav a,.actions a{color:#fff;text-decoration:none;font-weight:600}
+nav a:hover,.actions a:hover{color:#87ffdc}
+.brand{font-size:26px;letter-spacing:-1px;gap:9px;margin-right:auto}
+.brand svg{color:#74efd1}
+.home .hero .wrap{background:url(streams.svg) no-repeat right center/46% auto}
+.copy{padding:clamp(44px,6vw,84px) 0;max-width:810px}
+.home .copy{max-width:54%}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(40px,4.6vw,68px);line-height:1.04;letter-spacing:-.046em;text-wrap:balance}
+.copy p{font-size:clamp(18px,1.5vw,22px);color:#d0e3fa;max-width:49ch;margin-top:23px;line-height:1.45}
+.actions{margin-top:32px}
+.actions a:first-child{background:#7bf1d0;padding:12px 23px;border-radius:6px;color:#0b2b51}
+.actions a:first-child:hover{background:#c1fff0}
+.inside .actions{display:none}
+.layout{display:grid;grid-template-columns:minmax(0,2.4fr) minmax(210px,1fr);gap:8%;padding:55px 0 84px}
+h2{font-size:clamp(26px,2.2vw,34px);letter-spacing:-.036em;line-height:1.17;margin:44px 0 16px;text-wrap:balance}
+h2:first-child{margin-top:0}
+article p{margin:0 0 20px}
+aside{padding-left:26px;border-left:2px solid #d8e6f4}
+aside a,aside strong{display:block;font-size:16px;margin:9px 0;text-decoration:none;line-height:1.4}
+aside div+div{margin-top:30px}
+h3{font-size:19px;letter-spacing:-.02em}
+table{width:100%;border-spacing:0;font-variant-numeric:tabular-nums;text-align:right;margin:25px 0 16px}
+th,td{padding:11px 14px;border-bottom:1px solid #dce7f1}
+thead{background:#e6f0fc}
+th:first-child{text-align:left}
+td:last-child{color:#016951;font-weight:650}
+pre{background:#e8f3fa;border-left:4px solid #1676ae;font-size:14px;padding:18px;white-space:pre-wrap;overflow-wrap:anywhere}
+footer{flex-wrap:wrap;padding:24px 0;border-top:1px solid #d8e6f4;font-size:15px}
+@media(max-width:800px){
+.layout{display:block;padding:34px 0}
+aside{margin-top:42px}
+.home .copy{max-width:100%;padding-bottom:175px}
+.home .hero .wrap{background-size:310px;background-position:center bottom}
+nav{flex-wrap:wrap;justify-content:space-between;font-size:14px;gap:10px}
+.brand{flex-basis:100%}
+th,td{padding:9px 5px;font-size:15px}
+}
