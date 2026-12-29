@@ -30,16 +30,17 @@ English | [简体中文](README_zh.md) | [llms.txt](llms.txt)
 
 ### 1. Third-Party Independent Benchmark ([HttpArena](https://http-arena.com/compare/cpp/))
 
-Verified on the independent 128-thread bare-metal benchmark suite (**AMD Ryzen Threadripper PRO 3995WX**, Docker):
+Verified on HttpArena's official 64-core / 128-thread bare-metal runner (**AMD Ryzen Threadripper PRO 3995WX**, Docker, [PR #2117](https://github.com/http-arena/HttpArena/pull/2117), `cnetmod @ a842cb87`, awaiting merge into `main`) — **#1 across all 7 benchmark families**:
 
-| Benchmark | Standing | Throughput |
-|---|---|---|
-| **C++ HTTP Engines** | **#1 C++ Engine** | Top-ranked in the C++ HTTP Engines league |
-| **gRPC Unary TLS** | **#1 Overall** | **7.35M req/s** |
-| **HTTP/2 (`h2c`)** | **Top Tier** | **14.0M req/s** |
-| **HTTP/3 (QUIC)** | **Full Native H3** | **7.17M req/s** |
-| **WebSocket Pipeline** | **Top Tier** | **62.9M msg/s** |
-| **HTTP/1.1 (`baseline-4096`)** | **Top Tier** | **3.94M+ req/s** |
+| Track / Protocol Family | Rank | Score | Verified Highlights |
+|---|---:|---:|---|
+| **HTTP/1.1** | **#1 / 55** | **6788.8** | `baseline-4096`: **4.32M req/s** · `async-32000`: **2.91M req/s** · `json-tls-4096`: **1.88M req/s** · `connections-1m`: **69 μs P99** |
+| **HTTP/2** | **#1 / 23** | **2949.0** | `baseline-h2c` / `baseline-h2` / `static-h2` full-stack native H2 |
+| **HTTP/3 (QUIC)** | **#1 / 12** | **2000.0** | `baseline-h3-64`: **9.32M req/s** · `static-h3-64`: **1.06M req/s** |
+| **WebSocket** | **#1 / 24** | **3000.0** | `echo-ws-4096`: **4.51M msg/s** · `echo-ws-pipeline-4096`: **68.5M msg/s** |
+| **gRPC** | **#1 / 8** | **2000.0** | `unary-grpc-tls-256`: **7.35M req/s** (#1 Overall) |
+| **Gateway** | **#1 / 5** | **3000.0** | Reverse-proxy & gateway workloads |
+| **Database** | **#1 / 8** | **2000.0** | Native async database driver workloads |
 
 ### 2. Local Dual-Platform Benchmarks (Intel Core i9-14900K)
 
@@ -311,10 +312,40 @@ Pure C++23 module interfaces (`.cppm`) with platform-specific I/O implementation
 
 ---
 
+## How cnetmod Compares
+
+Objective architectural overview against commonly evaluated C++ networking libraries:
+
+| Capability | **cnetmod** | Boost.Asio / Beast | Drogon | Seastar | uWebSockets |
+|---|---|---|---|---|---|
+| **C++ Standard & Modules** | Pure **C++23 Modules** (`.cppm`) + native coroutines | Header-based C++11–20 | Header-based C++17/20 | C++20/23 futures/coroutines | Header-based C++17/20 |
+| **Native I/O Backends** | `io_uring`, `IOCP` (`RIO`), `kqueue`, `epoll` | `epoll`, `IOCP`, `kqueue`, `io_uring` | `epoll`, `kqueue`, `IOCP` | Linux (`io_uring` / DPDK / `aio`) | `epoll`, `kqueue`, `libuv` (`io_uring` opt.) |
+| **Cross-Platform CI** | Linux + Windows + macOS (Debug & Release) | Cross-platform | Cross-platform | Linux-focused | Cross-platform |
+| **Web & RPC Protocols** | **HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSocket, gRPC** | HTTP/1.1, WebSocket (via Beast) | HTTP/1.1, WebSocket | HTTP/1.1 | HTTP/1.1, HTTP/3 (opt.), WebSocket |
+| **Built-in Data & Distributed Stack** | PostgreSQL, MySQL, Redis, MongoDB, ClickHouse, ORM/XML, Sharding, Kafka, MQTT, AMQP, **Raft** | Transport layer only | PostgreSQL, MySQL, SQLite, Redis, ORM | Custom storage/RPC apps | HTTP / WebSocket focused |
+
+---
+
+## Frequently Asked Questions (FAQ)
+
+**What is `cnetmod` best suited for?**
+Production C++23 backend services, high-throughput API gateways, real-time WebSocket/gRPC services, IoT brokers (MQTT/Modbus/CoAP), and distributed systems (Raft) that want top-tier native I/O performance and a unified protocol/database stack without stitching together multiple incompatible libraries.
+
+**Does `cnetmod` support Windows and macOS, or only Linux `io_uring`?**
+All three platforms are first-class targets continuously verified in Debug and Release CI: Linux (`io_uring` / `epoll` with Clang 22/23 + `libc++`), Windows (`IOCP` / optional `RIO` with Visual Studio 2026 MSVC), and macOS (`kqueue` with Clang 22 + `libc++`).
+
+**Do I need to compile every protocol if I only want HTTP or gRPC?**
+No. Protocols and auxiliary targets are opt-in in CMake, and prebuilt SDKs support component-level `find_package(cnetmod CONFIG REQUIRED COMPONENTS ...)` consumption.
+
+**How can AI coding agents (Claude Code, Cursor, Codex, Antigravity) use `cnetmod` accurately?**
+Point your agent to [`llms.txt`](llms.txt) for a concise authoritative index and [`skill/SKILL.md`](skill/SKILL.md) for verified module import rules, coroutine patterns, typed HTTP extractors, and ORM/sharding recipes.
+
+---
+
 ## Documentation & Ecosystem
 
 - **Guides**: [Getting Started](docs/en/getting-started.md) · [Architecture](docs/en/architecture.md) · [HTTP & Typed Extractors](docs/en/protocols/http.md) · [ORM & Sharding](docs/en/advanced/orm-guide.md) · [Raft](docs/en/protocols/raft.md)
-- **AI Coding Agents**: [`skill/SKILL.md`](skill/SKILL.md) · [`llms.txt`](llms.txt)
+- **AI Coding Agents**: [`skill/SKILL.md`](skill/SKILL.md) · [`llms.txt`](llms.txt) · [`CITATION.cff`](CITATION.cff)
 - **App Starter Template**: [cnetBoot](https://github.com/banderzhm/cnetBoot)
 
 ## License

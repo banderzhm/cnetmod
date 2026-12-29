@@ -1,0 +1,31 @@
+cff-version: 1.2.0
+title: "cnetmod: Cross-Platform C++23 Modules Asynchronous Networking Engine & Full-Stack Protocol Library"
+message: "If you use or reference cnetmod in benchmarks, papers, or production architectures, please cite it using these metadata."
+type: software
+authors:
+  - alias: banderzhm
+repository-code: "https://github.com/banderzhm/cnetmod"
+url: "https://http-arena.com/compare/cpp/"
+license: MIT
+version: "2.2.4"
+keywords:
+  - cpp23
+  - cpp23-modules
+  - coroutines
+  - io-uring
+  - iocp
+  - kqueue
+  - http3
+  - quic
+  - grpc
+  - websocket
+  - orm
+  - raft
+  - networking
+abstract: >-
+  cnetmod is a cross-platform C++23 Modules asynchronous networking engine and
+  full-stack protocol library built on native stackless coroutines and platform-native
+  I/O backends (io_uring, IOCP, kqueue, epoll), unifying HTTP/1.1, HTTP/2, HTTP/3 (QUIC),
+  WebSocket, gRPC, async database drivers (PostgreSQL, MySQL, Redis, MongoDB, ClickHouse),
+  Entity ORM/XML mappers, declarative sharding, Kafka, MQTT, AMQP, and Raft consensus
+  on a single shared-nothing runtime.

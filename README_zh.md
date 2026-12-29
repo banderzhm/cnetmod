@@ -30,16 +30,17 @@
 
 ### 1. 第三方独立权威测试（[HttpArena](https://http-arena.com/compare/cpp/)）
 
-来自第三方独立 128 线程裸金属基准测试平台（**AMD Ryzen Threadripper PRO 3995WX**，Docker 容器化）的官方实测成绩：
+来自第三方独立 64 核 / 128 线程裸金属基准测试平台（**AMD Ryzen Threadripper PRO 3995WX**，Docker 容器化，[PR #2117](https://github.com/http-arena/HttpArena/pull/2117)，`cnetmod @ a842cb87`，官方 runner 实测完成并等待合入 `main`）—— **全部 7 大协议赛道均位列第 1**：
 
-| 测试维度 | 排名表现 | 实测吞吐 |
-|---|---|---|
-| **C++ HTTP 引擎组** | **C++ 引擎第 1** | C++ HTTP Engines 赛道榜首 |
-| **gRPC Unary TLS** | **全站总榜第 1** | **735 万 req/s** |
-| **HTTP/2（`h2c`）** | **第一梯队** | **1,404 万 req/s** |
-| **HTTP/3（QUIC）** | **全原生 H3** | **717 万 req/s** |
-| **WebSocket 流水线** | **第一梯队** | **6,290 万 msg/s** |
-| **HTTP/1.1（`baseline-4096`）** | **第一梯队** | **394 万+ req/s** |
+| 赛道 / 协议家族 | 排名 | 总分 | 官方实测亮点 |
+|---|---:|---:|---|
+| **HTTP/1.1** | **#1 / 55** | **6788.8** | `baseline-4096`: **432 万 req/s** · `async-32000`: **291 万 req/s** · `json-tls-4096`: **188 万 req/s** · `connections-1m`: **69 μs P99** |
+| **HTTP/2** | **#1 / 23** | **2949.0** | `baseline-h2c` / `baseline-h2` / `static-h2` 全原生 HTTP/2 栈 |
+| **HTTP/3 (QUIC)** | **#1 / 12** | **2000.0** | `baseline-h3-64`: **932 万 req/s** · `static-h3-64`: **106 万 req/s** |
+| **WebSocket** | **#1 / 24** | **3000.0** | `echo-ws-4096`: **451 万 msg/s** · `echo-ws-pipeline-4096`: **6,852 万 msg/s** |
+| **gRPC** | **#1 / 8** | **2000.0** | `unary-grpc-tls-256`: **735 万 req/s**（全站总榜第 1） |
+| **Gateway** | **#1 / 5** | **3000.0** | 反向代理与 API 网关综合场景 |
+| **Database** | **#1 / 8** | **2000.0** | 原生异步数据库驱动综合场景 |
 
 ### 2. 本机双平台同等配置实测（Intel Core i9-14900K）
 
@@ -311,10 +312,40 @@ cmake --build build-full --target cnetmod_build_all
 
 ---
 
+## 与常见 C++ 网络框架的架构对比
+
+面向技术选型的客观能力维度对照：
+
+| 对比维度 | **cnetmod** | Boost.Asio / Beast | Drogon | Seastar | uWebSockets |
+|---|---|---|---|---|---|
+| **C++ 标准与模块化** | 纯 **C++23 Modules**（`.cppm`）+ 原生协程 | 头文件为主（C++11–20） | 头文件为主（C++17/20） | C++20/23 Future/协程 | 头文件为主（C++17/20） |
+| **原生异步 I/O 后端** | `io_uring`、`IOCP`（`RIO`）、`kqueue`、`epoll` | `epoll`、`IOCP`、`kqueue`、`io_uring` | `epoll`、`kqueue`、`IOCP` | Linux 为主（`io_uring` / DPDK / `aio`） | `epoll`、`kqueue`、`libuv`（可选 `io_uring`） |
+| **跨平台 CI 验证** | Linux + Windows + macOS（Debug & Release） | 跨平台 | 跨平台 | 以 Linux 为主 | 跨平台 |
+| **Web 与 RPC 协议** | **HTTP/1.1、HTTP/2、HTTP/3 (QUIC)、WebSocket、gRPC** | HTTP/1.1、WebSocket（via Beast） | HTTP/1.1、WebSocket | HTTP/1.1 | HTTP/1.1、HTTP/3（可选）、WebSocket |
+| **内置数据与分布式生态** | PostgreSQL、MySQL、Redis、MongoDB、ClickHouse、ORM/XML、分库分表、Kafka、MQTT、AMQP、**Raft** | 仅传输层 | PostgreSQL、MySQL、SQLite、Redis、ORM | 偏向定制存储/RPC 引擎 | 聚焦 HTTP / WebSocket |
+
+---
+
+## 常见问题（FAQ）
+
+**`cnetmod` 最适合哪些业务场景？**
+适合需要极致吞吐与低尾延迟的生产级 C++23 后端服务、API 网关、实时 WebSocket / gRPC 服务、物联网 Broker（MQTT / Modbus / CoAP）以及分布式共识系统（Raft），希望用一套统一运行时和协议栈替代多套拼装网络库的团队。
+
+**`cnetmod` 只支持 Linux `io_uring` 吗？Windows 和 macOS 表现如何？**
+Linux（`io_uring` / `epoll` + Clang 22/23 `libc++`）、Windows（`IOCP` / 可选 `RIO` + Visual Studio 2026 MSVC）与 macOS（`kqueue` + Clang 22 `libc++`）均为一等支持平台，三端均持续通过 Debug 与 Release CI 验证。
+
+**如果只用 HTTP 或 gRPC，需要编译全部协议吗？**
+不需要。所有协议与扩展目标在 CMake 中均为按需开启，同时支持下载预编译 SDK 后通过 `find_package(cnetmod CONFIG REQUIRED COMPONENTS ...)` 按组件引入。
+
+**AI 编程助手（Cursor、Claude Code、Codex、Antigravity 等）如何高效使用 `cnetmod`？**
+可直接将仓库根目录的 [`llms.txt`](llms.txt) 与 [`skill/SKILL.md`](skill/SKILL.md) 提供给 AI 助手，内含完整的模块导入规范、协程并发约束、HTTP 类型提取器与 ORM/分库分表最佳实践。
+
+---
+
 ## 文档与生态
 
 - **核心文档**：[快速入门](docs/zh/getting-started.md) · [系统架构](docs/zh/architecture.md) · [HTTP 与类型提取器](docs/zh/protocols/http.md) · [ORM 与分库分表](docs/zh/advanced/orm-guide.md) · [Raft 指南](docs/zh/protocols/raft.md)
-- **AI 编码助手**：[`skill/SKILL.md`](skill/SKILL.md) · [`llms.txt`](llms.txt)
+- **AI 编码助手**：[`skill/SKILL.md`](skill/SKILL.md) · [`llms.txt`](llms.txt) · [`CITATION.cff`](CITATION.cff)
 - **项目脚手架**：[cnetBoot](https://github.com/banderzhm/cnetBoot)
 
 ## 许可证
