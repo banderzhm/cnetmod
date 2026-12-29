@@ -330,6 +330,10 @@ Objective architectural overview against commonly evaluated C++ networking libra
 
 ---
 
+## Framework comparisons and guides
+
+[Boost.Asio](https://banderzhm.github.io/cnetmod/vs/boost-asio/) · [Boost.Beast](https://banderzhm.github.io/cnetmod/vs/boost-beast/) · [Drogon](https://banderzhm.github.io/cnetmod/vs/drogon/) · [Seastar](https://banderzhm.github.io/cnetmod/vs/seastar/) · [HTTP/3](https://banderzhm.github.io/cnetmod/http3/) · [WebSocket](https://banderzhm.github.io/cnetmod/websocket/) · [gRPC](https://banderzhm.github.io/cnetmod/grpc/) · [MQTT](https://banderzhm.github.io/cnetmod/mqtt/) · [Redis](https://banderzhm.github.io/cnetmod/redis/) · [One million connections](https://banderzhm.github.io/cnetmod/million-connections/) · [AI coding](https://banderzhm.github.io/cnetmod/ai-development/)
+
 ## Frequently Asked Questions (FAQ)
 
 **Can cnetmod replace Boost.Asio or Boost.Beast?**

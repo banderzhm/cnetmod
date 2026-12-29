@@ -1,5 +1,6 @@
 """Generate the public project site with only the Python standard library."""
 from pathlib import Path
+from chinese import translated
 from html import escape
 from string import Template
 import json
@@ -110,36 +111,132 @@ pages.update({
 home = guide("C++23 networking for servers and gateways",
              "Build HTTP/3, WebSocket and gRPC services on one coroutine runtime for Linux, Windows and macOS.",
              f'<h2>Seven protocol families. Seven first places.</h2><p>{snapshot}</p>',
-             table, '<p>'+link("benchmarks/index.html","Explore the benchmark results")+'</p>',
+             table, '<p>'+link("benchmarks/","Explore the benchmark results")+'</p>',
              section("Start with HTTP", f'Install a {link(REPO+"#quick-start","supported compiler and CMake")}, then build the parser and routing tests. Follow the {http} for a complete request and response.'), sample(build))
 pages[""] = home
+zh = translated(guide, section, source, link, sample, PR, RESULT, table, build)
+
+
+def protocol(slug, switches, target, example, doc, en, cn):
+    flags = " ".join(f"-DCNETMOD_ENABLE_{x}=ON" for x in switches.split())
+    command = sample(f"cmake -S . -B build-{slug} {flags} -DCNETMOD_BUILD_TESTS=ON\n"
+                     f"cmake --build build-{slug} --target {target}\n"
+                     f"ctest --test-dir build-{slug} -R '^{target}$' --output-on-failure")
+    for library, text, language in [(pages, en, "en"), (zh, cn, "zh")]:
+        title, intro, first, second, details = text
+        cn_page = language == "zh"
+        refs = [source(example, "示例代码" if cn_page else "Working example"),
+                source(doc.format(lang=language), "接口指南" if cn_page else "API guide"),
+                source(f"testing/tests/{target}.cpp", "测试源码" if cn_page else "Test source")]
+        library[slug] = guide(title, intro, section(first, second), command,
+                              section("验收要点" if cn_page else "What to verify", details),
+                              '<p>' + ' · '.join(refs) + '</p>')
+
+
+protocol("grpc", "HTTP GRPC", "test_grpc", "examples/grpc/security_interceptor.cpp",
+         "skill/protocols/grpc.md",
+         ("C++23 gRPC services over HTTP/2",
+          "Build a gRPC service with cnetmod and test authentication, unary requests and stream cancellation.",
+          "Enable both HTTP and gRPC",
+          "The gRPC module uses the HTTP/2 transport. Enable both components in the same build tree, then import cnetmod.protocol.grpc in the service. The interceptor example shows where authentication runs.",
+          f'Use a deadline and cancel an active stream. Confirm that the handler stops and releases its resources. The {link(PR+"8004152051","unary TLS run")} reached 7,343,896 requests/s at 256 connections. Measure streaming separately with realistic message sizes.'),
+         ("C++23 gRPC 服务与 HTTP/2",
+          "配置 cnetmod 的 gRPC 模块，验证认证拦截器、一元调用和流式请求取消。",
+          "为什么要同时启用 HTTP？",
+          "gRPC 模块使用 HTTP/2 传输，因此同一构建目录需要同时启用 HTTP 和 gRPC。服务中导入 cnetmod.protocol.grpc，认证入口可参考下方拦截器示例。",
+          f'配置截止时间并取消正在传输的请求，确认处理函数退出并释放资源。{link(PR+"8004152051","一元 TLS 测试")}在 256 个连接下每秒处理 7,343,896 次请求。评估流式调用时请使用业务消息大小单独压测。'))
+protocol("mqtt", "HTTP WEBSOCKET MQTT", "test_mqtt", "examples/mqtt/mqtt_demo.cpp",
+         "docs/{lang}/protocols/mqtt.md",
+         ("MQTT broker and client in C++23",
+          "Build MQTT 3.1.1 and 5.0 components for device messaging and test subscription recovery.",
+          "Configure the broker",
+          "The MQTT component depends on HTTP and WebSocket in this build. Enable all three even when the first clients use TCP. Begin with one publisher and one subscriber on a dedicated topic.",
+          "Publish a retained value before the subscriber connects. Check that it receives the latest value. Disconnect during QoS 1 delivery and verify that consumers tolerate duplicates. Record fan-out, payload bytes and QoS with every throughput figure."),
+         ("C++23 MQTT Broker 与客户端",
+          "构建 MQTT 3.1.1 和 5.0 组件，为物联网设备验证订阅恢复、保留消息与重复投递。",
+          "构建 MQTT 需要哪些组件？",
+          "当前构建配置中 MQTT 依赖 HTTP 和 WebSocket，即使设备通过 TCP 接入也要启用三项。先用一个发布端和一个订阅端测试独立主题。",
+          "在订阅端连接前发布一条保留消息，确认新订阅端能收到最近的值。再在 QoS 1 投递期间断开连接，验证消费者可处理重复消息。对比吞吐量时同时记录订阅者数量、消息大小和 QoS。"))
+protocol("redis", "REDIS", "test_redis", "examples/redis/redis_pool.cpp",
+         "docs/{lang}/protocols/redis.md",
+         ("Async Redis connection pools in C++23",
+          "Connect a coroutine-based C++ service to Redis and separate pool wait time from command latency.",
+          "Start with a small pool",
+          "Build the Redis tests and inspect the connection pool example. For a local exercise, start a dedicated Redis instance on localhost port 6379. Keep pool size fixed while increasing concurrent tasks.",
+          "Record how long a task waits for a connection and how long Redis takes to answer. Cancel a waiting task, then check that the next task can borrow a connection. Use a separate test database for write tests."),
+         ("C++23 异步 Redis 连接池",
+          "在协程服务中接入 Redis，分别测量等待连接和执行命令的耗时。",
+          "从小连接池开始",
+          "先构建 Redis 测试，再阅读连接池示例。本地练习使用独立 Redis 实例，默认地址为 127.0.0.1:6379。保持池大小不变，逐步增大并发任务数。",
+          "分别记录借用连接的等待时间和 Redis 响应时间。取消一个正在等待的任务，再确认下一个任务仍然能获得连接。写入测试请使用独立测试库。"))
+
 template = Template((HERE / "page.html").read_text(encoding="utf8"))
 OUT.mkdir(parents=True, exist_ok=True)
-for slug, (title, description, content) in pages.items():
-    prefix = "../" * len(Path(slug).parts)
-    dest = OUT / slug
+if pages.keys() != zh.keys():
+    raise ValueError("Language editions must cover the same pages")
+urls = {}
+groups = [("Guides", "开发指南", ["benchmarks", "http3", "websocket", "grpc", "mqtt", "redis",
+                              "million-connections", "ai-development"]),
+          ("Comparisons", "框架对比", [k for k in pages if k.startswith("vs/")])]
+
+
+def route(slug, chinese):
+    return ("zh/" if chinese else "") + (slug + "/" if slug else "")
+
+
+def render(slug, library, chinese):
+    def tr(en, cn):
+        return cn if chinese else en
+
+    title, description, content = library[slug]
+    path = route(slug, chinese)
+    prefix = "../" * len(Path(path).parts) or "./"
+    dest = OUT / path
     dest.mkdir(parents=True, exist_ok=True)
-    url = BASE + (slug + "/" if slug else "")
+    url = BASE + path
+    urls[url] = title
+    lang = tr("en", "zh-Hans")
+    alts = {"en": BASE + route(slug, False), "zh-Hans": BASE + route(slug, True),
+            "x-default": BASE + route(slug, False)}
+    alternates = "\n".join(f'<link rel="alternate" hreflang="{key}" href="{href}">'
+                           for key, href in alts.items())
     meta = {"@context": "https://schema.org", "@type": "WebPage", "name": title,
-            "url": url, "description": description, "about": {
-                "@type": "SoftwareSourceCode", "name": "cnetmod", "codeRepository": REPO,
-                "programmingLanguage": "C++23", "license": "https://opensource.org/license/mit",
-                "version": VERSION}}
+            "url": url, "description": description, "inLanguage": lang,
+            "isPartOf": {"@type": "WebSite", "name": "cnetmod", "url": BASE},
+            "about": {"@type": "SoftwareSourceCode", "@id": BASE + "#project",
+                      "name": "cnetmod", "codeRepository": REPO,
+                      "programmingLanguage": "C++23", "license": "https://opensource.org/license/mit",
+                      "version": VERSION}}
     menu = ""
-    for heading, group in [("Guides", list(pages)[:5]), ("Comparisons", list(pages)[5:9])]:
-        menu += f'<div><h3>{heading}</h3>'
+    for en, cn, group in groups:
+        menu += f'<div><h3>{tr(en, cn)}</h3>'
         for key in group:
-            label = pages[key][0].removeprefix("cnetmod vs ")
-            menu += link(prefix + key + "/index.html", label) if key != slug else f'<strong>{label}</strong>'
+            label = library[key][0].removeprefix("cnetmod vs ")
+            if key.startswith("vs/"):
+                label = pages[key][0].removeprefix("cnetmod vs ")
+            menu += link(prefix + route(key, chinese), label) if key != slug else f'<strong>{label}</strong>'
         menu += '</div>'
-    html = template.substitute(title=escape(title), description=escape(description), url=url,
-                               data=json.dumps(meta), prefix=prefix, menu=menu, content=content,
-                               version=VERSION, mode="inside" if slug else "home", repo=REPO)
+    html = template.substitute(
+        title=escape(title), description=escape(description), url=url, data=json.dumps(meta),
+        prefix=prefix, menu=menu, content=content, lang=lang, alternates=alternates,
+        ogtype="article" if slug else "website", locale=tr("en_US", "zh_CN"),
+        home=prefix + route("", chinese), bench=prefix + route("benchmarks", chinese),
+        other=prefix + route(slug, not chinese), otherlang=tr("zh-Hans", "en"),
+        switch=tr("中文", "English"), guides=tr("Guides", "开发指南"),
+        benchlabel=tr("Benchmarks", "性能测试"), start=tr(REPO+"#quick-start", SOURCE+"README_zh.md#快速开始"),
+        go=tr("Get started", "快速开始"), release=tr("Releases", "版本下载"),
+        license=tr("MIT License", "MIT 许可证"), cite=tr("Cite this project", "引用项目"),
+        version=VERSION, mode="inside" if slug else "home", repo=REPO)
     (dest / "index.html").write_text(html, encoding="utf8")
-for asset in ["style.css", "streams.svg"]:
+
+
+for slug in pages:
+    render(slug, pages, False)
+    render(slug, zh, True)
+for asset in ["style.css", "streams.svg", "mark.svg"]:
     (OUT / asset).write_bytes((HERE / asset).read_bytes())
 (OUT / "robots.txt").write_text(f"User-agent: *\nAllow: /\n\nSitemap: {BASE}sitemap.xml\n")
 (OUT / "sitemap.xml").write_text('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
-    + "".join(f'<url><loc>{BASE}{key + "/" if key else ""}</loc></url>\n' for key in pages) + "</urlset>\n")
+    + "".join(f'<url><loc>{url}</loc></url>\n' for url in urls) + "</urlset>\n")
 (OUT / "llms.txt").write_text((ROOT / "llms.txt").read_text(encoding="utf8") + "\n## Guides and comparisons\n"
-    + "".join(f'- [{value[0]}]({BASE}{key}/)\n' for key, value in pages.items() if key), encoding="utf8")
+    + "".join(f'- [{title}]({url})\n' for url, title in urls.items()), encoding="utf8")

@@ -1,28 +1,32 @@
 <!doctype html>
-<html lang="en">
+<html lang="$lang">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>$title | cnetmod</title>
 <meta name="description" content="$description">
 <link rel="canonical" href="$url">
+$alternates
 <meta property="og:title" content="$title | cnetmod">
 <meta property="og:description" content="$description">
 <meta property="og:url" content="$url">
-<meta property="og:type" content="website">
+<meta property="og:type" content="$ogtype">
+<meta property="og:locale" content="$locale">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="${prefix}mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="${prefix}style.css">
 <script type="application/ld+json">$data</script>
 </head>
 <body class="$mode">
-<header><nav><a class="brand" href="${prefix}index.html"><svg viewBox="0 0 36 36" width="32" height="32" aria-hidden="true"><path d="M31 6H16a12 12 0 0 0 0 24h15M31 12H16a6 6 0 0 0 0 12h15M16 18H31" stroke="currentColor" fill="none" stroke-width="4"/></svg>cnetmod</a>
-<a href="${prefix}benchmarks/index.html">Benchmarks</a><a href="#guides">Guides</a><a href="$repo/blob/main/README_zh.md" lang="zh">中文</a><a href="$repo">GitHub</a></nav></header>
+<header><nav><a class="brand" href="$home"><svg viewBox="0 0 36 36" width="32" height="32" aria-hidden="true"><path d="M31 6H16a12 12 0 0 0 0 24h15M31 12H16a6 6 0 0 0 0 12h15M16 18H31" stroke="currentColor" fill="none" stroke-width="4"/></svg>cnetmod</a>
+<a href="$bench">$benchlabel</a><a href="#guides">$guides</a><a href="$other" lang="$otherlang">$switch</a><a href="$repo">GitHub</a></nav></header>
 <main>
 <div class="hero"><div class="wrap"><div class="copy">
 <h1>$title</h1><p>$description</p>
-<div class="actions"><a href="$repo#quick-start">Get started</a><a href="$repo/releases">Releases</a></div>
+<div class="actions"><a href="$start">$go</a><a href="$repo/releases">$release</a></div>
 </div></div></div>
 <div class="layout wrap"><article>$content</article>
 <aside id="guides">$menu</aside></div>
 </main>
-<footer class="wrap"><a href="$repo">cnetmod $version</a><a href="$repo/blob/main/LICENSE">MIT License</a><a href="${prefix}llms.txt">llms.txt</a><a href="$repo/blob/main/CITATION.cff">Cite this project</a></footer>
+<footer class="wrap"><a href="$repo">cnetmod $version</a><a href="$repo/blob/main/LICENSE">$license</a><a href="${prefix}llms.txt">llms.txt</a><a href="$repo/blob/main/CITATION.cff">$cite</a></footer>
 </body></html>

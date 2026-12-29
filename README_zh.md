@@ -15,7 +15,7 @@ cnetmod 是一个面向 HTTP 服务器、API 网关和实时通信的 C++23 网�
   <a href="https://github.com/banderzhm/cnetmod/actions/workflows/develop.yml"><img src="https://img.shields.io/github/actions/workflow/status/banderzhm/cnetmod/develop.yml?branch=develop&label=Develop%20CI" alt="Develop CI"></a>
 </p>
 
-[English](README.md) | 简体中文 | [llms.txt](llms.txt) | [官网](https://banderzhm.github.io/cnetmod/)
+[English](README.md) | 简体中文 | [llms.txt](llms.txt) | [中文官网](https://banderzhm.github.io/cnetmod/zh/)
 
 ---
 
@@ -329,6 +329,10 @@ cmake --build build-full --target cnetmod_build_all
 | **内置数据与分布式生态** | PostgreSQL、MySQL、Redis、MongoDB、ClickHouse、ORM/XML、分库分表、Kafka、MQTT、AMQP、**Raft** | 仅传输层 | PostgreSQL、MySQL、SQLite、Redis、ORM | 偏向定制存储/RPC 引擎 | 聚焦 HTTP / WebSocket |
 
 ---
+
+## 选型与实践指南
+
+[Boost.Asio](https://banderzhm.github.io/cnetmod/zh/vs/boost-asio/) · [Boost.Beast](https://banderzhm.github.io/cnetmod/zh/vs/boost-beast/) · [Drogon](https://banderzhm.github.io/cnetmod/zh/vs/drogon/) · [Seastar](https://banderzhm.github.io/cnetmod/zh/vs/seastar/) · [HTTP/3](https://banderzhm.github.io/cnetmod/zh/http3/) · [WebSocket](https://banderzhm.github.io/cnetmod/zh/websocket/) · [gRPC](https://banderzhm.github.io/cnetmod/zh/grpc/) · [MQTT](https://banderzhm.github.io/cnetmod/zh/mqtt/) · [Redis](https://banderzhm.github.io/cnetmod/zh/redis/) · [百万连接](https://banderzhm.github.io/cnetmod/zh/million-connections/) · [AI 编程](https://banderzhm.github.io/cnetmod/zh/ai-development/)
 
 ## 常见问题（FAQ）
 

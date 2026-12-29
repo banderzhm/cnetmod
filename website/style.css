@@ -44,3 +44,8 @@ nav{flex-wrap:wrap;justify-content:space-between;font-size:14px;gap:10px}
 .brand{flex-basis:100%}
 th,td{padding:9px 5px;font-size:15px}
 }
+:lang(zh-Hans) body{font-family:"Microsoft YaHei","PingFang SC",sans-serif;line-height:1.8}
+html[lang=zh-Hans] h1{letter-spacing:-.025em;line-height:1.22;font-size:clamp(33px,4vw,59px)}
+html[lang=zh-Hans] h2{letter-spacing:0;line-height:1.38}
+html[lang=zh-Hans] .copy p{line-height:1.72}
+@media(max-width:400px){html[lang=zh-Hans] nav{font-size:13px;gap:6px}}
