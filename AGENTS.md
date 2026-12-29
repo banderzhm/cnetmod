@@ -7686,7 +7686,7 @@ while (auto push = co_await stream.next()) { /* 处理 *push */ }
 - 我要管理 Cookie → [看这里](#cookie--cookie-管理)
 - 我要复用连接（连接池）→ [看这里](#client_pool--连接池)
 - 我要发送并发 HTTP/2 请求 → [看这里](#send_batch--http2-并发)
-- 我要升级为 WebSocket → [参见 websocket.md](websocket.md)
+- 我要升级为 WebSocket → [参见 websocket.md](../protocols/websocket.md)
 
 ## API 参考
 
@@ -8082,7 +8082,7 @@ auto pool_demo(client_pool& pool) -> task<void> {
 **签名**: `[[nodiscard]] auto release_connection() -> std::optional<socket>`
 **说明**: 释放底层 socket 用于 WebSocket 升级，之后 client 不可再使用。
 
-详见 [websocket.md](websocket.md)。
+详见 [websocket.md](../protocols/websocket.md)。
 
 ---
 
@@ -9157,7 +9157,7 @@ ignored and never changes the database or Redis operation outcome.
 - 我要设置 Cookie → [看这里](#cookie-处理)
 - 我要启用 HTTP/2 → [看这里](#http2-支持)
 - 我要启用 HTTP/3 / QUIC → [看这里](#http3--quic-支持)
-- 我要升级为 WebSocket → [参见 websocket.md](websocket.md)
+- 我要升级为 WebSocket → [参见 websocket.md](../protocols/websocket.md)
 
 ## API 参考
 

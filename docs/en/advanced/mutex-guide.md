@@ -557,5 +557,5 @@ public:
 
 - **[Synchronization Primitives](../core/sync-primitives.md)** - Overview of all primitives
 - **[Coroutines](../core/coroutines.md)** - Understand async/await
-- **[Channel Guide](channel-guide.md)** - Alternative to mutex + queue
-- **[Performance](performance.md)** - Optimize lock usage
+- **[Channel Guide](../../../examples/concurrency/channel_demo.cpp)** - Alternative to mutex + queue
+- **[Performance](#performance-optimization)** - Optimize lock usage

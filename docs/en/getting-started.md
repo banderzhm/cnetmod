@@ -1,191 +1,41 @@
-# Getting Started with cnetmod
+# Build your first cnetmod HTTP server and client
 
-This guide will help you get up and running with cnetmod quickly.
+Start with a loopback HTTP exchange. The example starts its own client and server on port 18080 and exits after completing the request.
 
-## Prerequisites
+Install the [platform toolchain](installation.md) first. On Linux use Clang with matching libc++ and clang-scan-deps. On macOS select Homebrew LLVM. On Windows use a Visual Studio 2026 developer shell.
 
-- **C++23 compiler**: Latest Visual Studio 2026 (MSVC), clang-21+, or GCC 14+ (with module support)
-- **CMake 4.0+**: Required for C++23 module build support
-- **Platform-specific dependencies**:
-  - Windows: Latest Visual Studio 2026 with C++23 modules
-  - Linux: liburing-dev (for io_uring support)
-  - macOS: Homebrew LLVM
-
-## Installation
-
-### 1. Clone the Repository
-
-```bash
-git clone https://github.com/banderzhm/cnetmod.git
+```sh
+git clone --recursive https://github.com/banderzhm/cnetmod.git
 cd cnetmod
-git submodule update --init --recursive
 ```
 
-### 2. Platform-Specific Setup
+## Linux and macOS with Ninja
 
-#### Windows (MSVC)
-
-```bash
-# Open Visual Studio 2026 Developer Command Prompt
-cmake -B build -G "Visual Studio 18 2026" -DCNETMOD_BUILD_EXAMPLES=ON
-cmake --build build --config Release
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCNETMOD_ENABLE_HTTP=ON -DCNETMOD_BUILD_EXAMPLES=ON -DCNETMOD_BUILD_TESTS=ON -DCNETMOD_USE_MIMALLOC=OFF
+cmake --build build --target example_http_demo test_http_parser test_http_router
+./build/examples/http/example_http_demo
+ctest --test-dir build -R '^(test_http_parser|test_http_router)$' --output-on-failure
 ```
 
-#### Linux (clang + libc++)
+The first build uses the system allocator. If you enable mimalloc later, keep its C++ standard library consistent with the rest of the build. Use a new build directory when changing compilers.
 
-```bash
-# Install dependencies
-sudo apt install clang-21 libc++-21-dev libc++abi-21-dev liburing-dev
+## Windows
 
-# Build
-cmake -B build -DCMAKE_CXX_COMPILER=clang++-21 -DCNETMOD_BUILD_EXAMPLES=ON
-cmake --build build
-
-# Build every cnetmod target explicitly
-cmake --build build --target cnetmod_build_all
-
-# Visual Studio generators with C++ modules: use single-node MSBuild
-cmake --build build --target cnetmod_build_all --config Debug -- /m:1
+```cmd
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64 -DCNETMOD_ENABLE_HTTP=ON -DCNETMOD_BUILD_EXAMPLES=ON -DCNETMOD_BUILD_TESTS=ON -DCNETMOD_USE_MIMALLOC=OFF
+cmake --build build --config Release --target example_http_demo test_http_parser test_http_router -- /m:1
+build\examples\http\Release\example_http_demo.exe
+ctest --test-dir build -C Release -R "^(test_http_parser|test_http_router)$" --output-on-failure
 ```
 
-#### macOS (Homebrew LLVM)
+## Check the output
 
-```bash
-# Install dependencies
-brew install llvm ninja cmake
+Look for the HTTP response, its body and the final `HTTP demo done.` line. If the listener cannot open, check that port 18080 is free. The following files show the exact imports, buffer lifetimes and shutdown paths in this checkout.
 
-# Set up environment
-export PATH="/opt/homebrew/opt/llvm/bin:$PATH"  # Apple Silicon
-# export PATH="/usr/local/opt/llvm/bin:$PATH"   # Intel Mac
-
-# Build
-cmake -B build -G Ninja -DCNETMOD_BUILD_EXAMPLES=ON
-cmake --build build
-```
-
-## Your First Program
-
-### Echo Server
-
-Create a simple TCP echo server:
-
-```cpp
-import cnetmod;
-using namespace cnetmod;
-
-task<void> handle_client(tcp_socket client) {
-    char buffer[1024];
-    while (true) {
-        int n = co_await client.async_recv(buffer, sizeof(buffer));
-        if (n <= 0) break;
-        co_await client.async_send(buffer, n);
-    }
-}
-
-task<void> server(io_context& ctx) {
-    tcp_acceptor acceptor(ctx, 8080);
-    std::println("Server listening on port 8080");
-    
-    while (true) {
-        auto [client, addr] = co_await acceptor.async_accept();
-        std::println("Client connected: {}", addr.to_string());
-        spawn(ctx, handle_client(std::move(client)));
-    }
-}
-
-int main() {
-    net_init guard;  // Initialize network (WSAStartup on Windows)
-    io_context ctx;
-    spawn(ctx, server(ctx));
-    ctx.run();
-}
-```
-
-### HTTP Server
-
-Create a simple HTTP server with routing:
-
-```cpp
-import cnetmod;
-import cnetmod.protocol.http;
-using namespace cnetmod;
-
-int main() {
-    net_init guard;
-    io_context ctx;
-    
-    http::server srv(ctx);
-    
-    // Add routes
-    srv.get("/", [](http::request_context& ctx) -> task<void> {
-        ctx.resp().set_body("Hello, World!");
-        co_return;
-    });
-    
-    srv.get("/api/users/:id", [](http::request_context& ctx) -> task<void> {
-        auto id = ctx.param("id");
-        ctx.resp().json({{"id", id}, {"name", "User " + std::string(id)}});
-        co_return;
-    });
-    
-    srv.listen(8080);
-    std::println("HTTP server listening on http://localhost:8080");
-    ctx.run();
-}
-```
-
-### Timer Example
-
-Use async timers:
-
-```cpp
-import cnetmod;
-using namespace cnetmod;
-
-task<void> delayed_task(io_context& ctx) {
-    std::println("Starting task...");
-    co_await async_sleep(ctx, 2s);
-    std::println("2 seconds elapsed!");
-}
-
-int main() {
-    io_context ctx;
-    spawn(ctx, delayed_task(ctx));
-    ctx.run();
-}
-```
-
-## Next Steps
-
-- Read the [Architecture Overview](architecture.md) to understand how cnetmod works
-- Explore [Core Concepts](core/coroutines.md) to learn about coroutines and I/O
-- Check out [Examples](examples.md) for more complete applications
-- Learn about [HTTP Middleware](middleware/http-middleware.md) for building web services
-
-## Common Issues
-
-### Module Path Detection Failed
-
-If CMake cannot find standard library modules on Linux/macOS, manually specify paths. On Windows, install the latest Visual Studio 2026 and use the default auto-detected MSVC module paths.
-
-```bash
-# Linux/macOS
-cmake -B build \
-  -DLIBCXX_MODULE_DIRS=/usr/lib/llvm-21/share/libc++/v1 \
-  -DLIBCXX_INCLUDE_DIRS=/usr/lib/llvm-21/include/c++/v1
-
-```
-
-### Link Errors on Linux
-
-Ensure you're using libc++ (not libstdc++):
-
-```bash
-cmake -B build -DCMAKE_CXX_FLAGS="-stdlib=libc++"
-```
-
-## Getting Help
-
-- **GitHub Issues**: Report bugs or ask questions
-- **Examples**: Check the `examples/` directory for working code
-- **Documentation**: Browse the full docs at `docs/`
+- [HTTP](../../examples/http/http_demo.cpp)
+- [TCP Echo](../../examples/core/echo_server.cpp)
+- [Timer](../../examples/core/timer_demo.cpp)
+- [HTTP middleware](../../skill/http/http-middleware.md)
+- [WebSocket](protocols/websocket.md)
+- [HTTP/3](https://banderzhm.github.io/cnetmod/http3/)

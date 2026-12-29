@@ -445,4 +445,4 @@ if (co_await lock.acquire(30s)) {
 
 - **[HTTP 服务器](http.md)** - 缓存 HTTP 响应
 - **[MySQL](mysql.md)** - 缓存数据库查询
-- **[中间件](../middleware/cache.md)** - HTTP 缓存中间件
+- **[中间件](../../../skill/http/http-middleware.md)** - HTTP 缓存中间件

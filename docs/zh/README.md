@@ -1,5 +1,7 @@
 # cnetmod 文档（中文）
 
+[中文官网](https://banderzhm.github.io/cnetmod/zh/) · [性能数据](https://banderzhm.github.io/cnetmod/zh/benchmarks/) · [AI 开发指南](https://banderzhm.github.io/cnetmod/zh/ai-development/)
+
 **中文** | [English](../en/README.md)
 
 ---

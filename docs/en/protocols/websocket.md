@@ -314,4 +314,4 @@ ws.onclose = () => {
 
 - **[HTTP Server](http.md)** - HTTP/WebSocket integration
 - **[MQTT](mqtt.md)** - Alternative messaging protocol
-- **[Multi-Core](../advanced/multi-core.md)** - Scale WebSocket servers
+- **[Multi-Core](../../../examples/http/multicore_http.cpp)** - Scale WebSocket servers

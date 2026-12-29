@@ -445,4 +445,4 @@ if (co_await lock.acquire(30s)) {
 
 - **[HTTP Server](http.md)** - Cache HTTP responses
 - **[MySQL](mysql.md)** - Cache database queries
-- **[Middleware](../middleware/cache.md)** - HTTP cache middleware
+- **[Middleware](../../../skill/http/http-middleware.md)** - HTTP cache middleware

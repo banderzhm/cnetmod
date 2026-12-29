@@ -5,6 +5,8 @@ from urllib.parse import urljoin, urlparse
 from xml.etree import ElementTree
 import json
 import sys
+import re
+import csv
 
 
 class Tags(HTMLParser):
@@ -66,3 +68,24 @@ for url, doc in pages.items():
         elif urlparse(target).hostname == "banderzhm.github.io":
             raise ValueError(f"Link leaves the project path: {target}")
 print(f"Verified {len(pages)} pages, reciprocal translations, metadata, sitemap and internal links")
+
+
+# Check local documentation links without depending on network availability.
+repo = Path(__file__).resolve().parents[1]
+for folder in ("docs/en", "docs/zh", "skill"):
+    for file in (repo / folder).rglob("*.md"):
+        body = re.sub(r"```.*?```", "", file.read_text(encoding="utf8"), flags=re.S)
+        for url in re.findall(r"\]\(([^\s)]+)\)", body):
+            target = urlparse(url)
+            if not target.scheme and not target.netloc and target.path:
+                assert (file.parent / target.path).exists(), (file, url)
+
+runs = json.loads((root / "benchmarks/runs.json").read_text())
+with (root / "benchmarks/runs.csv").open(encoding="utf8", newline="") as f:
+    assert list(csv.DictReader(f)) == [{k: str(v) for k, v in row.items()} for row in runs]
+assert len({row["family"] for row in runs}) == 7
+for row in runs:
+    assert row["connections"] > 0 and row["throughput"] > 0
+    assert row["unit"] in ("msg/s", "req/s")
+    assert row["source"].startswith("https://github.com/http-arena/HttpArena/pull/2117#issuecomment-")
+print(f"Checked documentation paths and {len(runs)} measurements in both download formats")

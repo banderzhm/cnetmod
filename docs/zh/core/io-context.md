@@ -547,4 +547,4 @@ void bad_function() {
 - **[协程](coroutines.md)** - 理解 `task<T>` 和 `spawn()`
 - **[同步原语](sync-primitives.md)** - Mutex、channel、semaphore
 - **[TCP/UDP 指南](../protocols/tcp-udp.md)** - 网络编程基础
-- **[多核架构](../advanced/multi-core.md)** - 扩展到多核
+- **[多核架构](../../../examples/http/multicore_http.cpp)** - 扩展到多核

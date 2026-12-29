@@ -649,6 +649,6 @@ int main() {
 ## 下一步
 
 - **[WebSocket](websocket.md)** - 实时通信
-- **[中间件指南](../middleware/http-middleware.md)** - 构建自定义中间件
+- **[中间件指南](../../../skill/http/http-middleware.md)** - 构建自定义中间件
 - **[MySQL](mysql.md)** - 数据库集成
 - **[Redis](redis.md)** - 缓存层

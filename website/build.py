@@ -54,7 +54,7 @@ http = source("examples/http/http_demo.cpp", "HTTP server and client example")
 ws = source("examples/websocket/multicore_ws.cpp", "multicore WebSocket example")
 build = """git clone --recursive https://github.com/banderzhm/cnetmod.git
 cd cnetmod
-cmake -S . -B build -DCNETMOD_ENABLE_HTTP=ON -DCNETMOD_BUILD_TESTS=ON
+cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCNETMOD_ENABLE_HTTP=ON -DCNETMOD_USE_MIMALLOC=OFF -DCNETMOD_BUILD_TESTS=ON
 cmake --build build --target test_http_parser test_http_router
 ctest --test-dir build -R '^(test_http_parser|test_http_router)$' --output-on-failure"""
 pages = {
@@ -67,7 +67,7 @@ pages = {
     "http3": guide("HTTP/3 over QUIC in C++23",
         "Enable the HTTP and QUIC modules together, then measure a small response and a static file separately.",
         section("Configure the transport", f'Use the bundled BoringSSL provider with QUIC support. Check the {source("skill/http/http3-quic.md","HTTP/3 build guide")} for certificate and transport settings.'),
-        sample("cmake -S . -B build -DCNETMOD_ENABLE_HTTP=ON -DCNETMOD_ENABLE_QUIC=ON -DCNETMOD_ENABLE_BORINGSSL_QUIC=ON -DCNETMOD_BUILD_TESTS=ON\ncmake --build build --target test_http3_frame\nctest --test-dir build -R '^test_http3_frame$' --output-on-failure"),
+        sample("cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCNETMOD_ENABLE_HTTP=ON -DCNETMOD_ENABLE_QUIC=ON -DCNETMOD_ENABLE_BORINGSSL_QUIC=ON -DCNETMOD_USE_MIMALLOC=OFF -DCNETMOD_BUILD_TESTS=ON\ncmake --build build --target test_http3_frame\nctest --test-dir build -R '^test_http3_frame$' --output-on-failure"),
         section("How fast is the static file path?", f'At 64 connections, {link(PR+"8143324206","HttpArena measured")} 9,317,646 requests/s for baseline-h3 and 1,059,173 for static-h3. A file server should use the second workload as its starting point. Read the {source("src/protocol/http/v3/static_files.cpp","static response implementation")} to see how cached headers and payloads are reused.')),
     "websocket": guide("WebSocket servers in C++23",
         "Choose the right test for a chat server, a market feed or a stream of batched messages.",
@@ -113,14 +113,14 @@ home = guide("C++23 networking for servers and gateways",
              "Build HTTP/3, WebSocket and gRPC services on one coroutine runtime for Linux, Windows and macOS.",
              f'<h2>Seven protocol families. Seven first places.</h2><p>{snapshot}</p>',
              table, '<p>'+link("benchmarks/","Explore the benchmark results")+'</p>',
-             section("Start with HTTP", f'Install a {link(REPO+"#quick-start","supported compiler and CMake")}, then build the parser and routing tests. Follow the {http} for a complete request and response.'), sample(build))
+             section("Start with HTTP", f'Install a {link(SOURCE+"docs/en/getting-started.md","supported compiler and CMake")}, then build the parser and routing tests. Follow the {http} for a complete request and response.'), sample(build))
 pages[""] = home
 zh = translated(guide, section, source, link, sample, PR, RESULT, table, build)
 
 
 def protocol(slug, switches, target, example, doc, en, cn):
     flags = " ".join(f"-DCNETMOD_ENABLE_{x}=ON" for x in switches.split())
-    command = sample(f"cmake -S . -B build-{slug} {flags} -DCNETMOD_BUILD_TESTS=ON\n"
+    command = sample(f"cmake -S . -B build-{slug} -G Ninja -DCMAKE_CXX_COMPILER=clang++ {flags} -DCNETMOD_USE_MIMALLOC=OFF -DCNETMOD_BUILD_TESTS=ON\n"
                      f"cmake --build build-{slug} --target {target}\n"
                      f"ctest --test-dir build-{slug} -R '^{target}$' --output-on-failure")
     for library, text, language in [(pages, en, "en"), (zh, cn, "zh")]:
@@ -279,7 +279,7 @@ def render(slug, library, chinese):
         home=prefix + route("", chinese), bench=prefix + route("benchmarks", chinese),
         other=prefix + route(slug, not chinese), otherlang=tr("zh-Hans", "en"),
         switch=tr("中文", "English"), guides=tr("Guides", "开发指南"),
-        benchlabel=tr("Benchmarks", "性能测试"), start=tr(REPO+"#quick-start", SOURCE+"README_zh.md#快速开始"),
+        benchlabel=tr("Benchmarks", "性能测试"), start=tr(SOURCE+"docs/en/getting-started.md", SOURCE+"docs/zh/getting-started.md"),
         go=tr("Get started", "快速开始"), release=tr("Releases", "版本下载"),
         license=tr("MIT License", "MIT 许可证"), cite=tr("Cite this project", "引用项目"),
         version=VERSION, mode="inside" if slug else "home", repo=REPO)

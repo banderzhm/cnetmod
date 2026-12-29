@@ -453,5 +453,5 @@ auto value = co_await ch.recv();
 
 - **[同步原语](../core/sync-primitives.md)** - 所有原语概述
 - **[协程](../core/coroutines.md)** - 理解 async/await
-- **[Channel 指南](channel-guide.md)** - mutex + queue 的替代方案
-- **[性能](performance.md)** - 优化锁使用
+- **[Channel 指南](../../../examples/concurrency/channel_demo.cpp)** - mutex + queue 的替代方案
+- **[性能](#性能优化)** - 优化锁使用

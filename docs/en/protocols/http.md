@@ -649,6 +649,6 @@ See `examples/http2_demo.cpp` for a complete working example.
 ## Next Steps
 
 - **[WebSocket](websocket.md)** - Real-time communication
-- **[Middleware Guide](../middleware/http-middleware.md)** - Build custom middleware
+- **[Middleware Guide](../../../skill/http/http-middleware.md)** - Build custom middleware
 - **[MySQL](mysql.md)** - Database integration
 - **[Redis](redis.md)** - Caching layer

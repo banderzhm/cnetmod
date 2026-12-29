@@ -22,8 +22,7 @@ task<void> server(io_context& ctx);
 
 **Run**:
 ```bash
-./build/examples/echo_server
-# Connect with: telnet localhost 8080
+./build/examples/core/example_echo_server
 ```
 
 ### Timer Demo (`timer_demo.cpp`)
@@ -46,7 +45,7 @@ auto result = co_await with_timeout(ctx, 5s, operation(token), token);
 
 **Run**:
 ```bash
-./build/examples/timer_demo
+./build/examples/core/example_timer_demo
 ```
 
 ## Synchronization Examples
@@ -73,7 +72,7 @@ auto guard = co_await mtx.scoped_lock();
 
 **Run**:
 ```bash
-./build/examples/mutex_demo
+./build/examples/concurrency/example_mutex_demo
 ```
 
 ### Channel Demo (`channel_demo.cpp`)
@@ -98,7 +97,7 @@ auto value = co_await ch.recv();
 
 **Run**:
 ```bash
-./build/examples/channel_demo
+./build/examples/concurrency/example_channel_demo
 ```
 
 ## HTTP Examples
@@ -128,8 +127,7 @@ srv.use(jwt_auth_middleware());
 
 **Run**:
 ```bash
-./build/examples/http_demo
-# Visit: http://localhost:8080
+./build/examples/http/example_http_demo
 ```
 
 ### High-Performance HTTP (`hight_http.cpp`)
@@ -144,7 +142,7 @@ srv.use(jwt_auth_middleware());
 
 **Run**:
 ```bash
-./build/examples/hight_http
+./build/examples/http/example_hight_http
 ```
 
 ### Multi-Core HTTP (`multicore_http.cpp`)
@@ -168,8 +166,8 @@ srv_ctx.run();  // Runs accept + workers
 
 **Run**:
 ```bash
-./build/examples/multicore_http
-# Benchmark: wrk -t4 -c100 -d10s http://localhost:8080/
+./build/examples/http/example_multicore_http
+# Benchmark: wrk -t4 -c100 -d10s http://localhost:19100/
 ```
 
 ## WebSocket Examples
@@ -198,8 +196,7 @@ srv.on_message([](ws::connection& conn, string_view msg) {
 
 **Run**:
 ```bash
-./build/examples/ws_demo
-# Connect with browser: ws://localhost:8080
+./build/examples/websocket/example_ws_demo
 ```
 
 ### Multi-Core WebSocket (`multicore_ws.cpp`)
@@ -214,7 +211,7 @@ srv.on_message([](ws::connection& conn, string_view msg) {
 
 **Run**:
 ```bash
-./build/examples/multicore_ws
+./build/examples/websocket/example_multicore_ws
 ```
 
 ## MQTT Examples
@@ -244,11 +241,7 @@ co_await cli.publish("sensor/temp", "22.5", mqtt::qos::exactly_once);
 
 **Run**:
 ```bash
-# Terminal 1: Start broker
-./build/examples/mqtt_demo broker
-
-# Terminal 2: Run client
-./build/examples/mqtt_demo client
+./build/examples/mqtt/example_mqtt_demo
 ```
 
 ## Database Examples
@@ -284,7 +277,7 @@ co_await stmt.execute({param_value::from_string("Alice")});
 **Run**:
 ```bash
 # Requires MySQL server running
-./build/examples/mysql_crud
+./build/examples/database/mysql/example_mysql_crud
 ```
 
 ### Managed ORM
@@ -327,9 +320,7 @@ auto results = co_await users->list(query);
 - UUID and Snowflake ID generation
 
 **Run**:
-```bash
-./build/examples/mysql_orm
-```
+[ORM](advanced/orm-guide.md)
 
 ### Redis Client (`redis_client.cpp`)
 
@@ -361,7 +352,7 @@ auto name = co_await cli.hget("user:1", "name");
 **Run**:
 ```bash
 # Requires Redis server running
-./build/examples/redis_client
+./build/examples/redis/example_redis_client
 ```
 
 ## Raft Examples
@@ -430,7 +421,7 @@ co_await stream.async_send(data);
 # Generate self-signed certificate first
 openssl req -x509 -newkey rsa:4096 -keyout server.key -out server.crt -days 365 -nodes
 
-./build/examples/ssl_echo_server
+./build/examples/core/example_ssl_echo_server
 # Connect with: openssl s_client -connect localhost:8443
 ```
 
@@ -459,7 +450,7 @@ co_await f.async_write("Hello", 5, 0);
 
 **Run**:
 ```bash
-./build/examples/async_file
+./build/examples/core/example_async_file
 ```
 
 ### Serial Port (`serial_port.cpp`)
@@ -483,7 +474,7 @@ auto response = co_await port.async_read();
 
 **Run**:
 ```bash
-./build/examples/serial_port
+./build/examples/core/example_serial_port
 ```
 
 ### Native Task Composition (`stdexec_bridge.cpp`)
@@ -502,7 +493,7 @@ auto chained = sync_wait(compute(value, 3));
 
 **Run**:
 ```bash
-./build/examples/stdexec_bridge
+./build/examples/concurrency/example_stdexec_bridge
 ```
 
 ### Blocking Bridge (`blocking_bridge_demo.cpp`)
@@ -524,7 +515,7 @@ int sync_function() {
 
 **Run**:
 ```bash
-./build/examples/blocking_bridge_demo
+./build/examples/concurrency/example_blocking_bridge_demo
 ```
 
 ### Third-party Collision Integration Project
@@ -565,63 +556,17 @@ for the recommended CMake pattern.
 
 **Run**:
 ```bash
-./build/examples/tfb_benchmark
+./build/examples/http/example_tfb_benchmark
 # Benchmark: wrk -t4 -c256 -d30s http://localhost:8080/json
 ```
 
-## Building and Running Examples
+## Build and run a C++23 example
 
-### Build All Examples
+Follow [Quick Start](getting-started.md) to configure the HTTP example. For other examples, check the component switches in [examples/CMakeLists.txt](../../examples/CMakeLists.txt). Browse the [source directory](../../examples/) for the exact arguments and imports.
 
-```bash
-cmake -B build -DCNETMOD_BUILD_EXAMPLES=ON
-cmake --build build
-```
-
-### Build Specific Example
-
-```bash
-cmake --build build --target echo_server
-```
-
-### Run with Arguments
-
-```bash
-# HTTP server on custom port
-./build/examples/http_demo --port 9000
-
-# MQTT broker with verbose logging
-./build/examples/mqtt_demo broker --verbose
-```
-
-## Example Source Code
-
-All example source code is available in the [`examples/`](../examples/) directory:
-
-```
-examples/
-├── echo_server.cpp
-├── timer_demo.cpp
-├── mutex_demo.cpp
-├── channel_demo.cpp
-├── http_demo.cpp
-├── hight_http.cpp
-├── multicore_http.cpp
-├── ws_demo.cpp
-├── multicore_ws.cpp
-├── mqtt_demo.cpp
-├── mysql_crud.cpp
-├── mysql_orm.cpp
-├── redis_client.cpp
-├── redis_cluster.cpp
-├── oss_shared_storage.cpp
-├── ssl_echo_server.cpp
-├── async_file.cpp
-├── serial_port.cpp
-├── stdexec_bridge.cpp
-├── blocking_bridge_demo.cpp
-├── thirdparty_collision_project/
-└── tfb_benchmark.cpp
+```sh
+cmake --build build --target example_echo_server
+./build/examples/core/example_echo_server
 ```
 
 ## Next Steps
@@ -630,4 +575,4 @@ examples/
 - **[Core Concepts](core/coroutines.md)** - Understand coroutines
 - **[Protocol Guides](protocols/http.md)** - Deep dive into protocols
 - **[Raft](protocols/raft.md)** - Build replicated state-machine services
-- **[API Reference](api/core.md)** - Detailed API documentation
+- **[API Reference](core/io-context.md)** - Detailed API documentation

@@ -314,4 +314,4 @@ ws.onclose = () => {
 
 - **[HTTP 服务器](http.md)** - HTTP/WebSocket 集成
 - **[MQTT](mqtt.md)** - 替代消息协议
-- **[多核](../advanced/multi-core.md)** - 扩展 WebSocket 服务器
+- **[多核](../../../examples/http/multicore_http.cpp)** - 扩展 WebSocket 服务器

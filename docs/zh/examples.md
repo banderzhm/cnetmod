@@ -22,8 +22,7 @@ task<void> server(io_context& ctx);
 
 **运行**：
 ```bash
-./build/examples/echo_server
-# 连接方式：telnet localhost 8080
+./build/examples/core/example_echo_server
 ```
 
 ### 定时器演示 (`timer_demo.cpp`)
@@ -46,7 +45,7 @@ auto result = co_await with_timeout(ctx, 5s, operation(token), token);
 
 **运行**：
 ```bash
-./build/examples/timer_demo
+./build/examples/core/example_timer_demo
 ```
 
 ## 同步示例
@@ -73,7 +72,7 @@ auto guard = co_await mtx.scoped_lock();
 
 **运行**：
 ```bash
-./build/examples/mutex_demo
+./build/examples/concurrency/example_mutex_demo
 ```
 
 ### 通道演示 (`channel_demo.cpp`)
@@ -98,7 +97,7 @@ auto value = co_await ch.recv();
 
 **运行**：
 ```bash
-./build/examples/channel_demo
+./build/examples/concurrency/example_channel_demo
 ```
 
 ## HTTP 示例
@@ -128,8 +127,7 @@ srv.use(jwt_auth_middleware());
 
 **运行**：
 ```bash
-./build/examples/http_demo
-# 访问：http://localhost:8080
+./build/examples/http/example_http_demo
 ```
 
 ### 高性能 HTTP (`hight_http.cpp`)
@@ -144,7 +142,7 @@ srv.use(jwt_auth_middleware());
 
 **运行**：
 ```bash
-./build/examples/hight_http
+./build/examples/http/example_hight_http
 ```
 
 ### 多核 HTTP (`multicore_http.cpp`)
@@ -168,8 +166,8 @@ srv_ctx.run();  // 运行接受器 + 工作者
 
 **运行**：
 ```bash
-./build/examples/multicore_http
-# 基准测试：wrk -t4 -c100 -d10s http://localhost:8080/
+./build/examples/http/example_multicore_http
+# 基准测试：wrk -t4 -c100 -d10s http://localhost:19100/
 ```
 
 ## WebSocket 示例
@@ -198,8 +196,7 @@ srv.on_message([](ws::connection& conn, string_view msg) {
 
 **运行**：
 ```bash
-./build/examples/ws_demo
-# 使用浏览器连接：ws://localhost:8080
+./build/examples/websocket/example_ws_demo
 ```
 
 ### 多核 WebSocket (`multicore_ws.cpp`)
@@ -214,7 +211,7 @@ srv.on_message([](ws::connection& conn, string_view msg) {
 
 **运行**：
 ```bash
-./build/examples/multicore_ws
+./build/examples/websocket/example_multicore_ws
 ```
 
 ## MQTT 示例
@@ -244,11 +241,7 @@ co_await cli.publish("sensor/temp", "22.5", mqtt::qos::exactly_once);
 
 **运行**：
 ```bash
-# 终端 1：启动代理
-./build/examples/mqtt_demo broker
-
-# 终端 2：运行客户端
-./build/examples/mqtt_demo client
+./build/examples/mqtt/example_mqtt_demo
 ```
 
 ## 数据库示例
@@ -284,7 +277,7 @@ co_await stmt.execute({param_value::from_string("Alice")});
 **运行**：
 ```bash
 # 需要 MySQL 服务器运行
-./build/examples/mysql_crud
+./build/examples/database/mysql/example_mysql_crud
 ```
 
 ### 托管 ORM
@@ -327,9 +320,7 @@ auto results = co_await users->list(query);
 - UUID 和雪花 ID 生成
 
 **运行**：
-```bash
-./build/examples/mysql_orm
-```
+[ORM](advanced/orm-guide.md)
 
 ### Redis 客户端 (`redis_client.cpp`)
 
@@ -361,7 +352,7 @@ auto name = co_await cli.hget("user:1", "name");
 **运行**：
 ```bash
 # 需要 Redis 服务器运行
-./build/examples/redis_client
+./build/examples/redis/example_redis_client
 ```
 
 ## Raft 示例
@@ -429,7 +420,7 @@ co_await stream.async_send(data);
 # 首先生成自签名证书
 openssl req -x509 -newkey rsa:4096 -keyout server.key -out server.crt -days 365 -nodes
 
-./build/examples/ssl_echo_server
+./build/examples/core/example_ssl_echo_server
 # 连接方式：openssl s_client -connect localhost:8443
 ```
 
@@ -458,7 +449,7 @@ co_await f.async_write("Hello", 5, 0);
 
 **运行**：
 ```bash
-./build/examples/async_file
+./build/examples/core/example_async_file
 ```
 
 ### 串口 (`serial_port.cpp`)
@@ -482,7 +473,7 @@ auto response = co_await port.async_read();
 
 **运行**：
 ```bash
-./build/examples/serial_port
+./build/examples/core/example_serial_port
 ```
 
 ### 原生 Task 组合 (`stdexec_bridge.cpp`)
@@ -501,7 +492,7 @@ auto chained = sync_wait(compute(value, 3));
 
 **运行**：
 ```bash
-./build/examples/stdexec_bridge
+./build/examples/concurrency/example_stdexec_bridge
 ```
 
 ### 阻塞桥接 (`blocking_bridge_demo.cpp`)
@@ -523,7 +514,7 @@ int sync_function() {
 
 **运行**：
 ```bash
-./build/examples/blocking_bridge_demo
+./build/examples/concurrency/example_blocking_bridge_demo
 ```
 
 ### 第三方依赖碰撞集成项目
@@ -561,63 +552,17 @@ cmake --build build-thirdparty-collision --target thirdparty_collision_app
 
 **运行**：
 ```bash
-./build/examples/tfb_benchmark
+./build/examples/http/example_tfb_benchmark
 # 基准测试：wrk -t4 -c256 -d30s http://localhost:8080/json
 ```
 
-## 构建和运行示例
+## 编译并运行 C++23 示例
 
-### 构建所有示例
+按[快速开始](getting-started.md)配置 HTTP 示例。其他示例需要的组件开关请查阅 [examples/CMakeLists.txt](../../examples/CMakeLists.txt)。完整参数和导入方式以[示例源码](../../examples/)为准。
 
-```bash
-cmake -B build -DCNETMOD_BUILD_EXAMPLES=ON
-cmake --build build
-```
-
-### 构建特定示例
-
-```bash
-cmake --build build --target echo_server
-```
-
-### 带参数运行
-
-```bash
-# 在自定义端口上运行 HTTP 服务器
-./build/examples/http_demo --port 9000
-
-# 带详细日志的 MQTT 代理
-./build/examples/mqtt_demo broker --verbose
-```
-
-## 示例源代码
-
-所有示例源代码位于 [`examples/`](../examples/) 目录：
-
-```
-examples/
-├── echo_server.cpp
-├── timer_demo.cpp
-├── mutex_demo.cpp
-├── channel_demo.cpp
-├── http_demo.cpp
-├── hight_http.cpp
-├── multicore_http.cpp
-├── ws_demo.cpp
-├── multicore_ws.cpp
-├── mqtt_demo.cpp
-├── mysql_crud.cpp
-├── mysql_orm.cpp
-├── redis_client.cpp
-├── redis_cluster.cpp
-├── oss_shared_storage.cpp
-├── ssl_echo_server.cpp
-├── async_file.cpp
-├── serial_port.cpp
-├── stdexec_bridge.cpp
-├── blocking_bridge_demo.cpp
-├── thirdparty_collision_project/
-└── tfb_benchmark.cpp
+```sh
+cmake --build build --target example_echo_server
+./build/examples/core/example_echo_server
 ```
 
 ## 下一步
@@ -626,4 +571,4 @@ examples/
 - **[核心概念](core/coroutines.md)** - 理解协程
 - **[协议指南](protocols/http.md)** - 深入了解协议
 - **[Raft](protocols/raft.md)** - 构建复制状态机服务
-- **[API 参考](api/core.md)** - 详细的 API 文档
+- **[API 参考](core/io-context.md)** - 详细的 API 文档

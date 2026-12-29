@@ -19,7 +19,7 @@
 - 我要设置 Cookie → [看这里](#cookie-处理)
 - 我要启用 HTTP/2 → [看这里](#http2-支持)
 - 我要启用 HTTP/3 / QUIC → [看这里](#http3--quic-支持)
-- 我要升级为 WebSocket → [参见 websocket.md](websocket.md)
+- 我要升级为 WebSocket → [参见 websocket.md](../protocols/websocket.md)
 
 ## API 参考
 

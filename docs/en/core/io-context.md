@@ -547,4 +547,4 @@ void bad_function() {
 - **[Coroutines](coroutines.md)** - Understand `task<T>` and `spawn()`
 - **[Synchronization Primitives](sync-primitives.md)** - Mutex, channel, semaphore
 - **[TCP/UDP Guide](../protocols/tcp-udp.md)** - Network programming basics
-- **[Multi-Core Architecture](../advanced/multi-core.md)** - Scale to multiple cores
+- **[Multi-Core Architecture](../../../examples/http/multicore_http.cpp)** - Scale to multiple cores

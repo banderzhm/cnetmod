@@ -63,16 +63,16 @@ Open "Developer Command Prompt for VS 2026":
 
 ```cmd
 cmake -B build -G "Visual Studio 18 2026" -A x64 ^
-  -DCNETMOD_BUILD_EXAMPLES=ON ^
+  -DCNETMOD_USE_MIMALLOC=OFF -DCNETMOD_BUILD_EXAMPLES=ON ^
   -DCNETMOD_BUILD_TESTS=ON
 
-cmake --build build --config Release
+cmake --build build --config Release --target example_echo_server
 ```
 
 #### 4. Run Examples
 
 ```cmd
-build\Release\examples\echo_server.exe
+build\examples\core\Release\example_echo_server.exe
 ```
 
 ### Linux (Ubuntu/Debian)
@@ -113,16 +113,16 @@ git submodule update --init --recursive
 cmake -B build -G Ninja \
   -DCMAKE_CXX_COMPILER=clang++-21 \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCNETMOD_BUILD_EXAMPLES=ON \
+  -DCNETMOD_USE_MIMALLOC=OFF -DCNETMOD_BUILD_EXAMPLES=ON \
   -DCNETMOD_BUILD_TESTS=ON
 
-cmake --build build
+cmake --build build --target example_echo_server
 ```
 
 #### 4. Run Examples
 
 ```bash
-./build/examples/echo_server
+./build/examples/core/example_echo_server
 ```
 
 ### Linux (Arch / WSL2 Arch)
@@ -138,7 +138,7 @@ cmake -S . -B cmake-build-debug-arch -G Ninja \
   -DCMAKE_BUILD_TYPE=Debug \
   -DSTDLIB_MODULE_DIRS=/usr/share/libc++/v1 \
   -DSTDLIB_INCLUDE_DIRS=/usr/include/c++/v1 \
-  -DCNETMOD_BUILD_EXAMPLES=ON \
+  -DCNETMOD_USE_MIMALLOC=OFF -DCNETMOD_BUILD_EXAMPLES=ON \
   -DCNETMOD_BUILD_TESTS=ON
 
 cmake --build cmake-build-debug-arch --target cnetmod_build_all
@@ -199,16 +199,16 @@ git submodule update --init --recursive
 cmake -B build -G Ninja \
   -DCMAKE_CXX_COMPILER=clang++ \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCNETMOD_BUILD_EXAMPLES=ON \
+  -DCNETMOD_USE_MIMALLOC=OFF -DCNETMOD_BUILD_EXAMPLES=ON \
   -DCNETMOD_BUILD_TESTS=ON
 
-cmake --build build
+cmake --build build --target example_echo_server
 ```
 
 #### 5. Run Examples
 
 ```bash
-./build/examples/echo_server
+./build/examples/core/example_echo_server
 ```
 
 ## Build Options
@@ -223,7 +223,7 @@ Configure cnetmod with these CMake options:
 | `CNETMOD_BUILD_EXAMPLES` | `OFF` | Build example programs |
 | `CNETMOD_BUILD_TESTS` | `OFF` | Build unit tests |
 | `CNETMOD_BUILD_BENCH` | `OFF` | Build performance benchmarks |
-| `CNETMOD_ENABLE_SSL` | `ON` | Enable SSL/TLS support (requires OpenSSL) |
+| `CNETMOD_ENABLE_SSL` | `ON` | Enable SSL/TLS support (uses bundled BoringSSL) |
 | `LIBCXX_MODULE_DIRS` | Auto-detected | Path to standard library modules |
 | `LIBCXX_INCLUDE_DIRS` | Auto-detected | Path to standard library headers |
 

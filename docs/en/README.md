@@ -1,5 +1,7 @@
 # cnetmod Documentation (English)
 
+[Website](https://banderzhm.github.io/cnetmod/) · [Benchmark data](https://banderzhm.github.io/cnetmod/benchmarks/) · [AI coding guide](https://banderzhm.github.io/cnetmod/ai-development/)
+
 [中文](../zh/README.md) | **English**
 
 ---
