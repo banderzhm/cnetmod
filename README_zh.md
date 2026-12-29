@@ -30,7 +30,7 @@
 
 ### 1. 第三方独立权威测试（[HttpArena](https://http-arena.com/compare/cpp/)）
 
-来自第三方独立基准测试平台（64 核 / 128 线程 **AMD Ryzen Threadripper PRO 3995WX**，[PR #2117](https://github.com/http-arena/HttpArena/pull/2117)，`cnetmod @ a842cb87`，官方 runner 实测完成并等待合入 `main`）—— **全部 7 大协议赛道均位列第 1**：
+来自第三方独立基准测试平台（64 核 / 128 线程 **AMD Ryzen Threadripper PRO 3995WX**，[PR #2117](https://github.com/http-arena/HttpArena/pull/2117)）—— **全部 7 大协议赛道均位列第 1**：
 
 | 赛道 / 协议家族 | 排名 | 总分 | 官方实测亮点 |
 |---|---:|---:|---|

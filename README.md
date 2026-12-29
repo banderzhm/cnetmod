@@ -30,7 +30,7 @@ English | [简体中文](README_zh.md) | [llms.txt](llms.txt)
 
 ### 1. Third-Party Independent Benchmark ([HttpArena](https://http-arena.com/compare/cpp/))
 
-Verified on HttpArena's official 64-core / 128-thread bare-metal runner (**AMD Ryzen Threadripper PRO 3995WX**, Docker, [PR #2117](https://github.com/http-arena/HttpArena/pull/2117), `cnetmod @ a842cb87`, awaiting merge into `main`) — **#1 across all 7 benchmark families**:
+Verified on [HttpArena](https://http-arena.com/compare/cpp/) (64-core / 128-thread **AMD Ryzen Threadripper PRO 3995WX**, [PR #2117](https://github.com/http-arena/HttpArena/pull/2117)) — **#1 across all 7 benchmark families**:
 
 | Track / Protocol Family | Rank | Score | Verified Highlights |
 |---|---:|---:|---|
