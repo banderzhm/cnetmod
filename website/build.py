@@ -1,6 +1,7 @@
 """Generate the public project site with only the Python standard library."""
 from pathlib import Path
 from chinese import translated
+from landing import landing
 from measurements import export, workload_table
 from html import escape
 from string import Template
@@ -283,6 +284,11 @@ def render(slug, library, chinese):
         go=tr("Get started", "快速开始"), release=tr("Releases", "版本下载"),
         license=tr("MIT License", "MIT 许可证"), cite=tr("Cite this project", "引用项目"),
         version=VERSION, mode="inside" if slug else "home", repo=REPO)
+    if not slug:
+        header, rest = html.split("<main>", 1)
+        footer = rest.split("</main>", 1)[1]
+        html = (header + "<main>" + landing(chinese, REPO, VERSION, RESULT)
+                + '<aside class="wrap directory">' + menu + '</aside></main>' + footer)
     (dest / "index.html").write_text(html, encoding="utf8")
 
 

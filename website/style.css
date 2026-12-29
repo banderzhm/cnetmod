@@ -44,10 +44,98 @@ nav{flex-wrap:wrap;justify-content:space-between;font-size:14px;gap:10px}
 .brand{flex-basis:100%}
 th,td{padding:9px 5px;font-size:15px}
 }
-:lang(zh-Hans) body{font-family:"Microsoft YaHei","PingFang SC",sans-serif;line-height:1.8}
+html[lang=zh-Hans] body{font-family:"Microsoft YaHei","PingFang SC",sans-serif;line-height:1.8}
 html[lang=zh-Hans] h1{letter-spacing:-.025em;line-height:1.22;font-size:clamp(33px,4vw,59px)}
 html[lang=zh-Hans] h2{letter-spacing:0;line-height:1.38}
 html[lang=zh-Hans] .copy p{line-height:1.72}
 @media(max-width:400px){html[lang=zh-Hans] nav{font-size:13px;gap:6px}}
 .runs{font-size:15px;overflow-wrap:anywhere}.runs th,.runs td{padding:10px 5px}.runs td:nth-child(2){white-space:nowrap}@media(max-width:480px){.runs th,.runs td{font-size:13px}.runs td:last-child{width:32%}}
 .crumb{color:#c3d9ee;font-size:15px;margin-bottom:18px}.crumb a{color:#7bf1d0}a:focus-visible{outline:3px solid #ec9e24;outline-offset:4px}
+
+/* The landing page follows a request from the handler to a measured workload. */
+.home{background:#f6f8fa;color:#19243b}
+.home header,.intro{background:#111d36;color:#fff}
+.home nav,.home .wrap{width:min(1180px,88%)}
+.intro{position:relative;isolation:isolate;overflow:hidden;padding:clamp(48px,6vw,92px) 0 36px}
+.intro:before{content:"";position:absolute;inset:0;z-index:-2;background:radial-gradient(ellipse at 83% 56%,#284b71,transparent 58%)}
+.intro:after{content:"";position:absolute;inset:0;z-index:-1;background:url(streams.svg) center/cover no-repeat;opacity:.17;mask-image:linear-gradient(115deg,transparent 24%,#000 65%)}
+.stage{display:grid;grid-template-columns:1fr 1.03fr;gap:6%;align-items:center}
+.pitch{min-width:0}
+.version{font-size:15px;color:#9ae8da;text-decoration:none;font-weight:600}
+.version span{padding:0 7px}
+.home h1,html[lang=zh-Hans] .home h1{font-size:clamp(45px,5vw,75px);line-height:1.04;letter-spacing:-.052em;margin:18px 0 24px;text-wrap:initial}
+html[lang=zh-Hans] .home h1{line-height:1.21;letter-spacing:-.04em;font-size:clamp(42px,5.1vw,75px)}
+.pitch p{text-wrap:pretty;font-size:clamp(17px,1.45vw,20px);line-height:1.7;color:#cadaeb;max-width:43ch}
+.home .actions{gap:25px;flex-wrap:wrap}
+.lab{background:#0b1426;min-width:0;border:1px solid #57708b;border-radius:16px;overflow:hidden;box-shadow:0 22px 60px #020e254d;font:clamp(13px,1.09vw,16px)/1.65 Consolas,monospace}
+.lab pre{background:transparent;color:#e4eafb;border:none;font:inherit;padding:20px 5%;margin:0;min-height:calc(14.85em + 40px)}
+.lab code,.reading code{font:inherit}
+.switches,.request,.reply{display:flex;align-items:center;gap:12px;padding:14px 5%}
+.switches{background:#182742;padding-block:0;gap:14px}
+.switches label{cursor:pointer;padding:15px 0 12px;color:#c1cde0;border-bottom:3px solid transparent}
+.switches small{font-size:inherit}
+.switches a{margin-left:auto;color:#a8bbd0;text-decoration:none;font-size:13px}
+.switches input{position:absolute;opacity:0;width:1px;height:1px}
+.switches input:focus-visible+label{outline:2px solid #ffb780}
+.switches input:checked+label{color:#7bf1d0;border-color:currentColor}
+.post,.lab:has(#post:checked) .get{display:none}
+.lab:has(#post:checked) .post{display:block}
+.request{border-bottom:1px solid #25344c;display:block}
+.request b,.reply b{color:#84efd2}
+.lab pre b{color:#98c8ff;font-weight:400}
+.lab em{font-style:normal;color:#9fe7ff}
+.lab i{font-style:normal;color:#ffd597}
+.lab strong{color:#ddaaff;font-weight:400}
+.lab mark{background:#654d2d;color:#ffe0aa}
+.reply{background:#102637;color:#defff7;flex-wrap:wrap}
+.home .hint{text-align:right;font-size:14px;color:#b2c6dd;margin-top:16px}
+.home .reading,.home .directory{width:min(990px,88%)}
+.proof{display:flex;align-items:baseline;gap:22px;padding:32px 0;color:#405373}
+.proof a{font-weight:700;white-space:nowrap}
+.home h2,html[lang=zh-Hans] .home h2{font-size:clamp(27px,3.1vw,44px);line-height:1.3;margin:48px 0 30px}
+.story{display:grid;grid-template-columns:24% 1fr auto;gap:18px;align-items:center;text-decoration:none;color:inherit;border-top:1px solid #cdd7e2;padding:30px 0}
+.story span{color:#146456;font-size:clamp(25px,3vw,42px);font-weight:650;letter-spacing:-.04em}
+.story h3{font-size:clamp(20px,1.75vw,25px);line-height:1.35}
+.story p,#run p{color:#52647c;margin-top:9px;line-height:1.75}
+.story b{font-size:26px;transition:transform .2s}
+.story:hover b{transform:translate(3px,-3px)}
+.story:hover h3{text-decoration:underline}
+#run{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:6%;align-items:center;border-top:1px solid #cdd7e2;padding:50px 0 20px;scroll-margin-top:30px}
+.home #run h2{margin:0 0 16px}
+#run p{margin-bottom:16px}
+#run pre{background:#111d36;color:#e1efff;margin:0;border:0;padding:24px;border-radius:12px;line-height:1.8;font:14px/1.8 Consolas,monospace}
+.directory{border:none;padding:0 0 60px;display:grid;grid-template-columns:2fr 1fr;gap:5%}
+.directory div:first-child{columns:2}
+.directory h3{column-span:all;margin-bottom:12px}
+.directory div+div{margin:0}
+.directory a{break-inside:avoid;margin:0 0 12px}
+@media(max-width:975px){
+.stage{grid-template-columns:1fr;gap:36px}
+.home .stage,.home .hint{max-width:610px}
+.home .hint{text-align:left}
+.home h1,html[lang=zh-Hans] .home h1{font-size:clamp(39px,8.5vw,62px)}
+.pitch p{max-width:54ch}
+.lab{font-size:clamp(12px,3.35vw,16px)}
+#run{display:block}
+#run pre{margin-top:22px}
+}
+@media(max-width:650px){
+.intro{padding:34px 0 24px}
+.switches{gap:14px}
+.switches a{font-size:11px}
+.switches small{display:none}
+.home .actions{gap:18px;font-size:15px;margin-top:22px}
+.home .actions a:first-child{padding:10px 16px}
+.lab pre{padding-inline:4%;font-size:clamp(11px,3.25vw,15px)}
+.reply{gap:6px}
+.proof{display:block;padding:25px 0 0;font-size:15px}
+.proof a{display:block;margin-bottom:8px}
+.story{display:block;padding:22px 0;position:relative}
+.story b{position:absolute;top:20px;right:0}
+.story h3{margin-top:8px}
+.story p{font-size:16px}
+.directory{display:block}
+.directory div:first-child{columns:1}
+.directory div+div{margin-top:30px}
+.home .hint{font-size:12px}
+}
