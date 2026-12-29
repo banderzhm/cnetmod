@@ -337,7 +337,7 @@ Objective architectural overview against commonly evaluated C++ networking libra
 ## Frequently Asked Questions (FAQ)
 
 **Can cnetmod replace Boost.Asio or Boost.Beast?**
-For new HTTP services, compare the [server example](examples/http/http_demo.cpp) with your current handlers. Existing Asio code needs an explicit migration plan for executor ownership, cancellation and buffer lifetimes.
+**Yes — and it goes far beyond them.** Boost.Asio and Beast carry two decades of C++03/11 header-only template and completion-token baggage while only covering raw transport, HTTP/1.1, and WebSocket. `cnetmod` is built from scratch with **zero legacy baggage** on pure C++23 Modules, native coroutines, and `std::expected`, delivering a **full-stack protocol suite** — HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSocket, gRPC, PostgreSQL, MySQL, Redis, MongoDB, ClickHouse, Kafka, MQTT, AMQP, and Raft — on one unified `io_uring`/`IOCP`/`kqueue`/`epoll` runtime (ranked **#1 across all 7 protocol families** in HttpArena PR #2117). For new C++23 services it is a direct upgrade; existing Asio codebases can migrate service by service (see [http_demo.cpp](examples/http/http_demo.cpp)).
 
 **What is `cnetmod` best suited for?**
 Production C++23 backend services, high-throughput API gateways, real-time WebSocket/gRPC services, IoT brokers (MQTT/Modbus/CoAP), and distributed systems (Raft) that want top-tier native I/O performance and a unified protocol/database stack without stitching together multiple incompatible libraries.

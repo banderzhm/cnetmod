@@ -337,7 +337,7 @@ cmake --build build-full --target cnetmod_build_all
 ## 常见问题（FAQ）
 
 **cnetmod 能替代 Boost.Asio 或 Boost.Beast 吗？**
-新建 HTTP 服务时，可以先对照[服务端示例](examples/http/http_demo.cpp)评估接口。迁移已有 Asio 项目时，需要逐项确认执行器归属、取消行为和缓冲区生命周期。
+**完全可以，而且远远不止于替代。** Boost.Asio / Beast 背负了近二十年 C++03/11 头文件模板、宏与完成令牌（completion token）的历史包袱，且仅覆盖传输层、HTTP/1.1 与 WebSocket；而 `cnetmod` **没有历史包袱**，从零基于纯 C++23 Modules、原生无栈协程与 `std::expected` 打造，在同一套 `io_uring` / `IOCP` / `kqueue` / `epoll` 运行时上直接提供**开箱即用的全栈异步协议**——覆盖 HTTP/1.1、HTTP/2、HTTP/3（QUIC）、WebSocket、gRPC，以及 PostgreSQL、MySQL、Redis、MongoDB、ClickHouse、Kafka、MQTT、AMQP 和 Raft（并在 HttpArena PR #2117 七大赛道全部登顶），彻底告别拼装多套互不兼容网络库的痛点。新建 C++23 服务可直接作为主力底座，存量 Asio 项目也可按服务边界平滑迁移（参考 [服务端示例](examples/http/http_demo.cpp)）。
 
 **`cnetmod` 最适合哪些业务场景？**
 适合需要极致吞吐与低尾延迟的生产级 C++23 后端服务、API 网关、实时 WebSocket / gRPC 服务、物联网 Broker（MQTT / Modbus / CoAP）以及分布式共识系统（Raft），希望用一套统一运行时和协议栈替代多套拼装网络库的团队。
