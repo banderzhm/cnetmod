@@ -2,9 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**cnetmod** 是一个面向生产环境的高性能跨平台 **C++23 模块（Modules）** 异步网络引擎与全栈协议库，基于 C++ 原生无栈协程与各平台原生异步 I/O 后端（`io_uring`、`IOCP`、`kqueue`、`epoll`）构建。
-
-面向同时追求极致吞吐与现代 C++ 开发体验的服务端场景，**cnetmod** 在同一套 Shared-Nothing 协程运行时之上，原生统一了 **HTTP/1.1、HTTP/2、HTTP/3 (QUIC)、WebSocket、gRPC**，以及 **PostgreSQL、MySQL、Redis、MongoDB、ClickHouse、Kafka、MQTT、AMQP、Raft** 等全栈异步协议。
+**cnetmod** 是一个面向生产环境的高性能跨平台 **C++23 模块（Modules）** 异步网络引擎与全栈协议库，基于 C++ 原生无栈协程与各平台原生异步 I/O 后端（`io_uring`、`IOCP`、`kqueue`、`epoll`）构建。**2026 年在独立基准平台 HttpArena 拿下全部 7 大协议赛道大满贯第 1**，在同一套 Shared-Nothing 运行时之上原生统一了 **HTTP/1.1、HTTP/2、HTTP/3 (QUIC)、WebSocket、gRPC**，以及 **PostgreSQL、MySQL、Redis、MongoDB、ClickHouse、Kafka、MQTT、AMQP、Raft** 等全栈异步协议。
 
 <p>
   <a href="https://github.com/banderzhm/cnetmod/actions/workflows/linux-clang.yml"><img src="https://img.shields.io/github/actions/workflow/status/banderzhm/cnetmod/linux-clang.yml?label=Linux" alt="Linux"></a>
@@ -28,9 +26,9 @@
 
 ## 性能基准测试
 
-### 1. 第三方独立权威测试（[HttpArena](https://http-arena.com/compare/cpp/)）
+### 1. 2026 HttpArena — 全部 7 大协议赛道大满贯第 1（[HttpArena](https://http-arena.com/compare/cpp/)）
 
-来自第三方独立基准测试平台（64 核 / 128 线程 **AMD Ryzen Threadripper PRO 3995WX**，[PR #2117](https://github.com/http-arena/HttpArena/pull/2117)）—— **全部 7 大协议赛道均位列第 1**：
+来自第三方独立基准测试平台（64 核 / 128 线程 **AMD Ryzen Threadripper PRO 3995WX**，[PR #2117](https://github.com/http-arena/HttpArena/pull/2117)）—— **2026 全 7 赛道横扫第 1**：
 
 | 赛道 / 协议家族 | 排名 | 总分 | 官方实测亮点 |
 |---|---:|---:|---|

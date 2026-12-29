@@ -1,6 +1,6 @@
 # cnetmod
 
-> cnetmod is a production-grade, cross-platform C++23 Modules asynchronous networking engine and full-stack protocol library built on native stackless coroutines and platform-native I/O backends (io_uring, IOCP, kqueue, epoll). On the independent 64-core / 128-thread HttpArena benchmark suite (PR #2117), cnetmod ranks #1 across all 7 protocol families (HTTP/1.1, HTTP/2, HTTP/3, WebSocket, gRPC, Gateway, and Database), while unifying Web/RPC, databases, ORM/XML mappers, declarative sharding, messaging, and Raft consensus on one shared-nothing runtime.
+> cnetmod is a production-grade, cross-platform C++23 Modules asynchronous networking engine and full-stack protocol library built on native stackless coroutines and platform-native I/O backends (io_uring, IOCP, kqueue, epoll). In 2026, cnetmod achieved a 7/7 All-Track #1 Grand Slam on the independent 64-core / 128-thread HttpArena benchmark suite (PR #2117: HTTP/1.1, HTTP/2, HTTP/3, WebSocket, gRPC, Gateway, and Database), while unifying Web/RPC, databases, ORM/XML mappers, declarative sharding, messaging, and Raft consensus on one shared-nothing runtime.
 
 ## Canonical Entity & Quick Facts
 
@@ -16,7 +16,7 @@
   - **Windows**: `IOCP` (optional `RIO`) with **Visual Studio 2026 (MSVC)** (CMake 4.0+)
   - **macOS**: `kqueue` with **Clang 22 + `libc++`** (CMake 4.0+)
 
-## Independent Benchmarks (HttpArena, 64-Core / 128-Thread AMD Ryzen Threadripper PRO 3995WX)
+## Independent Benchmarks (2026 HttpArena 7/7 #1 Grand Slam, 64-Core AMD Threadripper PRO 3995WX)
 
 Verified on [HttpArena](https://http-arena.com/compare/cpp/) ([PR #2117](https://github.com/http-arena/HttpArena/pull/2117)):
 

@@ -2,9 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**cnetmod** is a high-performance, cross-platform **C++23 Modules** asynchronous networking engine and full-stack protocol library, built on native stackless coroutines and platform-native I/O backends (`io_uring`, `IOCP`, `kqueue`, `epoll`).
-
-Designed for production services that demand both extreme throughput and modern C++ ergonomics, **cnetmod** unifies **HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSocket, and gRPC** alongside native async drivers for **PostgreSQL, MySQL, Redis, MongoDB, ClickHouse, Kafka, MQTT, AMQP, and Raft** on a single shared-nothing runtime.
+**cnetmod** is a high-performance, cross-platform **C++23 Modules** asynchronous networking engine and full-stack protocol library, built on native stackless coroutines and platform-native I/O backends (`io_uring`, `IOCP`, `kqueue`, `epoll`). Ranked **#1 across all 7 tracks on HttpArena (2026)**, it unifies **HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSocket, and gRPC** alongside native async drivers for **PostgreSQL, MySQL, Redis, MongoDB, ClickHouse, Kafka, MQTT, AMQP, and Raft** on a single shared-nothing runtime.
 
 <p>
   <a href="https://github.com/banderzhm/cnetmod/actions/workflows/linux-clang.yml"><img src="https://img.shields.io/github/actions/workflow/status/banderzhm/cnetmod/linux-clang.yml?label=Linux" alt="Linux"></a>
@@ -28,9 +26,9 @@ English | [简体中文](README_zh.md) | [llms.txt](llms.txt)
 
 ## Benchmarks
 
-### 1. Third-Party Independent Benchmark ([HttpArena](https://http-arena.com/compare/cpp/))
+### 1. 2026 HttpArena — #1 Across All 7 Tracks ([HttpArena](https://http-arena.com/compare/cpp/))
 
-Verified on [HttpArena](https://http-arena.com/compare/cpp/) (64-core / 128-thread **AMD Ryzen Threadripper PRO 3995WX**, [PR #2117](https://github.com/http-arena/HttpArena/pull/2117)) — **#1 across all 7 benchmark families**:
+Verified on [HttpArena](https://http-arena.com/compare/cpp/) (64-core / 128-thread **AMD Ryzen Threadripper PRO 3995WX**, [PR #2117](https://github.com/http-arena/HttpArena/pull/2117)) — **2026 7/7 All-Track #1 Grand Slam**:
 
 | Track / Protocol Family | Rank | Score | Verified Highlights |
 |---|---:|---:|---|
