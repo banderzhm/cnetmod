@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**cnetmod** is a high-performance, cross-platform **C++23 Modules** asynchronous networking engine and full-stack protocol library, built on native stackless coroutines and platform-native I/O backends (`io_uring`, `IOCP`, `kqueue`, `epoll`). Ranked **#1 across all 7 tracks on HttpArena (2026)**, it unifies **HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSocket, and gRPC** alongside native async drivers for **PostgreSQL, MySQL, Redis, MongoDB, ClickHouse, Kafka, MQTT, AMQP, and Raft** on a single shared-nothing runtime.
+**cnetmod** is a high-performance, cross-platform **C++23 Modules** asynchronous networking engine and full-stack protocol library, built on native stackless coroutines and platform-native I/O backends (`io_uring`, `IOCP`, `kqueue`, `epoll`). Ranked **#1 across all 7 tracks on [HttpArena (2026, PR #2117)](https://github.com/http-arena/HttpArena/pull/2117)**, it unifies **HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSocket, and gRPC** alongside native async drivers for **PostgreSQL, MySQL, Redis, MongoDB, ClickHouse, Kafka, MQTT, AMQP, and Raft** on a single shared-nothing runtime.
 
 <p>
   <a href="https://github.com/banderzhm/cnetmod/actions/workflows/linux-clang.yml"><img src="https://img.shields.io/github/actions/workflow/status/banderzhm/cnetmod/linux-clang.yml?label=Linux" alt="Linux"></a>

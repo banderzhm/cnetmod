@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**cnetmod** 是一个面向生产环境的高性能跨平台 **C++23 模块（Modules）** 异步网络引擎与全栈协议库，基于 C++ 原生无栈协程与各平台原生异步 I/O 后端（`io_uring`、`IOCP`、`kqueue`、`epoll`）构建。**2026 年在独立基准平台 HttpArena 拿下全部 7 大协议赛道大满贯第 1**，在同一套 Shared-Nothing 运行时之上原生统一了 **HTTP/1.1、HTTP/2、HTTP/3 (QUIC)、WebSocket、gRPC**，以及 **PostgreSQL、MySQL、Redis、MongoDB、ClickHouse、Kafka、MQTT、AMQP、Raft** 等全栈异步协议。
+**cnetmod** 是一个面向生产环境的高性能跨平台 **C++23 模块（Modules）** 异步网络引擎与全栈协议库，基于 C++ 原生无栈协程与各平台原生异步 I/O 后端（`io_uring`、`IOCP`、`kqueue`、`epoll`）构建。**2026 年在独立基准平台 [HttpArena（PR #2117）](https://github.com/http-arena/HttpArena/pull/2117) 拿下全部 7 大协议赛道大满贯第 1**，在同一套 Shared-Nothing 运行时之上原生统一了 **HTTP/1.1、HTTP/2、HTTP/3 (QUIC)、WebSocket、gRPC**，以及 **PostgreSQL、MySQL、Redis、MongoDB、ClickHouse、Kafka、MQTT、AMQP、Raft** 等全栈异步协议。
 
 <p>
   <a href="https://github.com/banderzhm/cnetmod/actions/workflows/linux-clang.yml"><img src="https://img.shields.io/github/actions/workflow/status/banderzhm/cnetmod/linux-clang.yml?label=Linux" alt="Linux"></a>
