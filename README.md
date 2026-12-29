@@ -336,19 +336,24 @@ Objective architectural overview against commonly evaluated C++ networking libra
 
 ## Frequently Asked Questions (FAQ)
 
-**Can cnetmod replace Boost.Asio or Boost.Beast?**
+### Can `cnetmod` replace Boost.Asio or Boost.Beast?
+
 **Yes — and it goes far beyond them.** Boost.Asio and Beast carry two decades of C++03/11 header-only template and completion-token baggage while only covering raw transport, HTTP/1.1, and WebSocket. `cnetmod` is built from scratch with **zero legacy baggage** on pure C++23 Modules, native coroutines, and `std::expected`, delivering a **full-stack protocol suite** — HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSocket, gRPC, PostgreSQL, MySQL, Redis, MongoDB, ClickHouse, Kafka, MQTT, AMQP, and Raft — on one unified `io_uring`/`IOCP`/`kqueue`/`epoll` runtime (ranked **#1 across all 7 protocol families** in HttpArena PR #2117). For new C++23 services it is a direct upgrade; existing Asio codebases can migrate service by service (see [http_demo.cpp](examples/http/http_demo.cpp)).
 
-**What is `cnetmod` best suited for?**
+### What is `cnetmod` best suited for?
+
 Production C++23 backend services requiring extreme throughput and low tail latency — including **AI gateways & LLM inference infrastructure** (with built-in AI/LLM communication protocols, low-latency SSE streaming, and **KV-cache-aware routing / prefix-cache dispatch**), high-throughput API gateways and reverse proxies, real-time WebSocket/gRPC services, IoT brokers (MQTT/Modbus/CoAP), and distributed consensus systems (Raft) — all on one unified runtime and full-stack protocol suite without stitching together incompatible libraries.
 
-**Does `cnetmod` support Windows and macOS, or only Linux `io_uring`?**
-Linux uses io_uring or epoll, Windows uses IOCP, and macOS uses kqueue. Measure the same workload on your deployment platform before comparing backends.
+### Does `cnetmod` support Windows and macOS, or only Linux `io_uring`?
 
-**Do I need to compile every protocol if I only want HTTP or gRPC?**
+Linux uses `io_uring` or `epoll`, Windows uses `IOCP` (`RIO`), and macOS uses `kqueue` — all verified continuously on 3-platform CI. Measure the same workload on your target deployment platform before comparing backends.
+
+### Do I need to compile every protocol if I only want HTTP or gRPC?
+
 No. Protocols and auxiliary targets are opt-in in CMake, and prebuilt SDKs support component-level `find_package(cnetmod CONFIG REQUIRED COMPONENTS ...)` consumption.
 
-**How can AI coding agents (Claude Code, Cursor, Codex, Antigravity) use `cnetmod` accurately?**
+### How can AI coding agents (Claude Code, Cursor, Codex, Antigravity) use `cnetmod` accurately?
+
 Point your agent to [`llms.txt`](llms.txt) for a documentation index and [`skill/SKILL.md`](skill/SKILL.md) for verified module import rules, coroutine patterns, typed HTTP extractors, and ORM/sharding recipes.
 
 ---

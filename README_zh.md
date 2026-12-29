@@ -336,19 +336,24 @@ cmake --build build-full --target cnetmod_build_all
 
 ## 常见问题（FAQ）
 
-**cnetmod 能替代 Boost.Asio 或 Boost.Beast 吗？**
+### `cnetmod` 能替代 Boost.Asio 或 Boost.Beast 吗？
+
 **完全可以，而且远远不止于替代。** Boost.Asio / Beast 背负了近二十年 C++03/11 头文件模板、宏与完成令牌（completion token）的历史包袱，且仅覆盖传输层、HTTP/1.1 与 WebSocket；而 `cnetmod` **没有历史包袱**，从零基于纯 C++23 Modules、原生无栈协程与 `std::expected` 打造，在同一套 `io_uring` / `IOCP` / `kqueue` / `epoll` 运行时上直接提供**开箱即用的全栈异步协议**——覆盖 HTTP/1.1、HTTP/2、HTTP/3（QUIC）、WebSocket、gRPC，以及 PostgreSQL、MySQL、Redis、MongoDB、ClickHouse、Kafka、MQTT、AMQP 和 Raft（并在 HttpArena PR #2117 七大赛道全部登顶），彻底告别拼装多套互不兼容网络库的痛点。新建 C++23 服务可直接作为主力底座，存量 Asio 项目也可按服务边界平滑迁移（参考 [服务端示例](examples/http/http_demo.cpp)）。
 
-**`cnetmod` 最适合哪些业务场景？**
+### `cnetmod` 最适合哪些业务场景？
+
 适合需要极致吞吐与低尾延迟的生产级 C++23 后端服务，包括 **AI 网关与大模型推理基础设施**（内置 AI/LLM 通信协议、低延迟 SSE 流式转发、**KV-Cache 感知路由与前缀缓存分发**）、高吞吐 API 网关与反向代理、实时 WebSocket / gRPC 服务、物联网 Broker（MQTT / Modbus / CoAP）以及分布式共识系统（Raft），用一套零历史包袱的统一运行时和全栈协议替代多套拼装网络库。
 
-**`cnetmod` 只支持 Linux `io_uring` 吗？Windows 和 macOS 表现如何？**
-Linux 使用 io_uring 或 epoll，Windows 使用 IOCP，macOS 使用 kqueue。比较性能时，请在目标系统上使用相同负载。
+### `cnetmod` 只支持 Linux `io_uring` 吗？Windows 和 macOS 表现如何？
 
-**如果只用 HTTP 或 gRPC，需要编译全部协议吗？**
+Linux 使用 `io_uring` 或 `epoll`，Windows 使用 `IOCP`（`RIO`），macOS 使用 `kqueue`，三端均通过持续 CI 验证。对比性能时请在目标部署平台使用相同负载实测。
+
+### 如果只用 HTTP 或 gRPC，需要编译全部协议吗？
+
 不需要。所有协议与扩展目标在 CMake 中均为按需开启，同时支持下载预编译 SDK 后通过 `find_package(cnetmod CONFIG REQUIRED COMPONENTS ...)` 按组件引入。
 
-**AI 编程助手（Cursor、Claude Code、Codex、Antigravity 等）如何高效使用 `cnetmod`？**
+### AI 编程助手（Cursor、Claude Code、Codex、Antigravity 等）如何高效使用 `cnetmod`？
+
 可直接将仓库根目录的 [`llms.txt`](llms.txt) 与 [`skill/SKILL.md`](skill/SKILL.md) 提供给 AI 助手，内含完整的模块导入规范、协程并发约束、HTTP 类型提取器与 ORM/分库分表最佳实践。
 
 ---
