@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-cnetmod is a C++23 networking framework for HTTP servers, API gateways and real-time services. It runs HTTP/1.1, HTTP/2, HTTP/3 over QUIC, WebSocket and gRPC on a shared coroutine runtime.
+cnetmod is a C++23 networking framework and full-stack async protocol library for HTTP servers, API gateways, real-time services, and distributed backends. It unifies **HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSocket, and gRPC**, alongside native async **PostgreSQL, MySQL, Redis, MongoDB, ClickHouse, Kafka, MQTT, AMQP, and Raft** on a single shared-nothing coroutine runtime (`io_uring`, `IOCP`, `kqueue`, `epoll`).
 
 In the [December 29, 2026 HttpArena results](https://github.com/http-arena/HttpArena/pull/2117#issuecomment-8169158692), cnetmod ranked first in all seven protocol families in the default composite view of [PR #2117](https://github.com/http-arena/HttpArena/pull/2117).
 

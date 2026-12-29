@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-cnetmod 是一个面向 HTTP 服务器、API 网关和实时通信的 C++23 网络框架。HTTP/1.1、HTTP/2、HTTP/3（QUIC）、WebSocket 和 gRPC 共用一套协程运行时。
+cnetmod 是一个面向 HTTP 服务器、API 网关、实时通信与分布式后端的 C++23 网络框架与全栈异步协议库。在同一套 Shared-Nothing 协程运行时（`io_uring`、`IOCP`、`kqueue`、`epoll`）之上，原生统一了 **HTTP/1.1、HTTP/2、HTTP/3（QUIC）、WebSocket、gRPC**，以及 **PostgreSQL、MySQL、Redis、MongoDB、ClickHouse、Kafka、MQTT、AMQP、Raft** 等全栈异步协议。
 
 在 [2026 年 12 月 29 日的 HttpArena 测试结果](https://github.com/http-arena/HttpArena/pull/2117#issuecomment-8169158692)中，cnetmod 在 [PR #2117](https://github.com/http-arena/HttpArena/pull/2117) 默认复合榜的七个赛道均排名第一。
 
