@@ -312,6 +312,10 @@ private:
         std::uint32_t h2_conn_target_window = 65'535;
         std::uint32_t h2_conn_recv_window = 65'535;
         std::uint32_t h2_conn_consumed = 0;
+        std::int64_t h2_conn_send_window = 65'535;
+        std::uint32_t h2_peer_initial_window_size = 65'535;
+        std::uint32_t h2_peer_max_frame_size = 16'384;
+        std::vector<std::byte> h2_read_buffer;
 
 #ifdef CNETMOD_HAS_SSL
         std::optional<ssl_stream> ssl;

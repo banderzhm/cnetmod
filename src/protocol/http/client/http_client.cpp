@@ -1149,6 +1149,319 @@ auto client::send_http1_impl(const request& req, cancel_token& token)
 // HTTP/2 Client (cleartext h2c prior-knowledge)
 // =============================================================================
 
+namespace {
+
+enum class h2_response_phase : std::uint8_t
+{
+    informational,
+    headers_received,
+    trailers_received,
+    completed,
+    reset,
+};
+
+struct h2_stream_ctx
+{
+    std::uint32_t stream_id = 0;
+    std::string_view upload_body;
+    std::size_t upload_offset = 0;
+    bool upload_done = true;
+    std::int64_t send_window = 65'535;
+    std::uint32_t recv_window = 65'535;
+    std::uint32_t recv_consumed = 0;
+    h2_response_phase phase = h2_response_phase::informational;
+    response resp{200, http_version::http_2};
+    std::string body_acc;
+    std::error_code error{};
+};
+
+void h2_append_frame(std::vector<std::byte>& output, v2::frame_header header,
+    std::span<const std::byte> payload)
+{
+    header.length = static_cast<std::uint32_t>(payload.size());
+    const auto encoded = v2::encode_frame_header(header);
+    output.insert(output.end(), encoded.begin(), encoded.end());
+    output.insert(output.end(), payload.begin(), payload.end());
+}
+
+void h2_append_window_update(std::vector<std::byte>& output,
+    std::uint32_t stream_id, std::uint32_t increment)
+{
+    if (increment == 0U)
+        return;
+    const std::uint32_t clamped = std::min<std::uint32_t>(increment, 0x7fff'ffffU);
+    const std::array<std::byte, 4> payload{
+        static_cast<std::byte>((clamped >> 24U) & 0x7fU),
+        static_cast<std::byte>((clamped >> 16U) & 0xffU),
+        static_cast<std::byte>((clamped >> 8U) & 0xffU),
+        static_cast<std::byte>(clamped & 0xffU),
+    };
+    h2_append_frame(output,
+        {.type = v2::frame_type::window_update, .stream_id = stream_id},
+        payload);
+}
+
+[[nodiscard]] auto h2_strip_data_padding(std::uint8_t flags,
+    std::span<const std::byte> payload)
+    -> std::expected<std::span<const std::byte>, std::error_code>
+{
+    if ((flags & 0x08U) == 0U)
+        return payload;
+    if (payload.empty())
+        return std::unexpected(make_error_code(std::errc::protocol_error));
+    const auto pad_len = std::to_integer<std::size_t>(payload.front());
+    if (1U + pad_len > payload.size())
+        return std::unexpected(make_error_code(std::errc::protocol_error));
+    return payload.subspan(1U, payload.size() - 1U - pad_len);
+}
+
+[[nodiscard]] auto h2_strip_headers_framing(std::uint8_t flags,
+    std::span<const std::byte> payload)
+    -> std::expected<std::span<const std::byte>, std::error_code>
+{
+    std::size_t offset = 0U;
+    std::size_t pad_len = 0U;
+    if ((flags & 0x08U) != 0U)
+    {
+        if (payload.empty())
+            return std::unexpected(make_error_code(std::errc::protocol_error));
+        pad_len = std::to_integer<std::size_t>(payload.front());
+        offset += 1U;
+    }
+    if ((flags & 0x20U) != 0U)
+    {
+        if (offset + 5U > payload.size())
+            return std::unexpected(make_error_code(std::errc::protocol_error));
+        offset += 5U;
+    }
+    if (offset + pad_len > payload.size())
+        return std::unexpected(make_error_code(std::errc::protocol_error));
+    return payload.subspan(offset, payload.size() - offset - pad_len);
+}
+
+[[nodiscard]] auto h2_decode_window_update(std::span<const std::byte> payload)
+    -> std::expected<std::uint32_t, std::error_code>
+{
+    if (payload.size() != 4U)
+        return std::unexpected(make_error_code(std::errc::protocol_error));
+    const std::uint32_t inc =
+        (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(payload[0]) & 0x7fU) << 24U) |
+        (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(payload[1])) << 16U) |
+        (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(payload[2])) << 8U) |
+        static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(payload[3]));
+    if (inc == 0U)
+        return std::unexpected(make_error_code(std::errc::protocol_error));
+    return inc;
+}
+
+[[nodiscard]] auto h2_apply_header_block(v2::header_compression& decoder,
+    std::span<const std::byte> block, bool end_stream, h2_stream_ctx& st)
+    -> std::expected<bool, std::error_code>
+{
+    const auto decoded = decoder.decode(block);
+    if (!decoded)
+        return std::unexpected(decoded.error());
+
+    if (st.phase == h2_response_phase::informational)
+    {
+        int status = 0;
+        bool has_status = false;
+        for (const auto& field : *decoded)
+        {
+            if (field.name == ":status")
+            {
+                if (has_status)
+                    return std::unexpected(make_error_code(std::errc::protocol_error));
+                const auto [end, ec] = std::from_chars(
+                    field.value.data(), field.value.data() + field.value.size(), status);
+                if (ec != std::errc{} || end != field.value.data() + field.value.size() ||
+                    status < 100 || status > 999)
+                    return std::unexpected(make_error_code(std::errc::protocol_error));
+                has_status = true;
+            }
+            else if (field.name.starts_with(':'))
+            {
+                return std::unexpected(make_error_code(std::errc::protocol_error));
+            }
+        }
+        if (!has_status)
+            return std::unexpected(make_error_code(std::errc::protocol_error));
+
+        // 1xx informational responses (e.g. 103 Early Hints) must not pollute
+        // the final response headers or end the stream.
+        if (status >= 100 && status < 200 && status != 101)
+        {
+            if (end_stream)
+                return std::unexpected(make_error_code(std::errc::protocol_error));
+            return false;
+        }
+
+        st.resp.set_status(status);
+        for (const auto& field : *decoded)
+        {
+            if (!field.name.starts_with(':'))
+                st.resp.append_header(field.name, field.value);
+        }
+        st.phase = h2_response_phase::headers_received;
+    }
+    else if (st.phase == h2_response_phase::headers_received)
+    {
+        // Trailing HEADERS block (RFC 9113 §8.1): store strictly in trailers.
+        for (const auto& field : *decoded)
+        {
+            if (field.name.starts_with(':'))
+                return std::unexpected(make_error_code(std::errc::protocol_error));
+            st.resp.append_trailer(field.name, field.value);
+        }
+        st.phase = h2_response_phase::trailers_received;
+    }
+    else
+    {
+        return std::unexpected(make_error_code(std::errc::protocol_error));
+    }
+
+    if (end_stream)
+    {
+        if (!st.body_acc.empty())
+            st.resp.set_body_preserve_headers(std::move(st.body_acc));
+        st.phase = h2_response_phase::completed;
+        return true;
+    }
+    return false;
+}
+
+void h2_queue_pending_uploads(std::int64_t& conn_send_window,
+    std::uint32_t peer_max_frame_size,
+    std::span<h2_stream_ctx> streams,
+    std::vector<std::byte>& outbound)
+{
+    const std::size_t max_frame = std::clamp<std::size_t>(
+        peer_max_frame_size, 16'384U, 16'777'215U);
+    bool progressed = true;
+    while (progressed && conn_send_window > 0)
+    {
+        progressed = false;
+        for (auto& st : streams)
+        {
+            if (st.upload_done ||
+                st.phase == h2_response_phase::completed ||
+                st.phase == h2_response_phase::reset)
+                continue;
+            const std::size_t remaining = st.upload_body.size() - st.upload_offset;
+            if (remaining == 0U)
+            {
+                h2_append_frame(outbound,
+                    {.type = v2::frame_type::data, .flags = 0x1, .stream_id = st.stream_id},
+                    {});
+                st.upload_done = true;
+                progressed = true;
+                continue;
+            }
+            if (conn_send_window <= 0 || st.send_window <= 0)
+                continue;
+            const auto window_cap = static_cast<std::size_t>(
+                std::min<std::int64_t>(conn_send_window, st.send_window));
+            const auto chunk_len = std::min({max_frame, remaining, window_cap});
+            if (chunk_len == 0U)
+                continue;
+            const bool is_final = (st.upload_offset + chunk_len == st.upload_body.size());
+            h2_append_frame(outbound,
+                {.type = v2::frame_type::data,
+                 .flags = static_cast<std::uint8_t>(is_final ? 0x1 : 0x0),
+                 .stream_id = st.stream_id},
+                {reinterpret_cast<const std::byte*>(st.upload_body.data() + st.upload_offset),
+                 chunk_len});
+            st.upload_offset += chunk_len;
+            conn_send_window -= static_cast<std::int64_t>(chunk_len);
+            st.send_window -= static_cast<std::int64_t>(chunk_len);
+            if (is_final)
+                st.upload_done = true;
+            progressed = true;
+        }
+    }
+}
+
+[[nodiscard]] auto h2_build_request_headers(const request& req,
+    std::string_view host, std::uint16_t port, bool is_ssl,
+    v2::header_compression& encoder)
+    -> std::expected<std::vector<std::byte>, std::error_code>
+{
+    std::string authority(req.get_header("Host"));
+    if (authority.empty())
+        authority = format_authority(host, port, is_ssl);
+    std::string target(req.uri());
+    if (target.starts_with("http://") || target.starts_with("https://"))
+    {
+        auto parsed = url::parse(target);
+        if (!parsed)
+            return std::unexpected(make_error_code(http_errc::invalid_uri));
+        target = parsed->path;
+        if (!parsed->query.empty())
+        {
+            target.push_back('?');
+            target += parsed->query;
+        }
+    }
+    std::vector<v2::header_field> fields{
+        {":method", std::string(method_to_string(req.method()))},
+        {":scheme", is_ssl ? "https" : "http"},
+        {":authority", std::move(authority)},
+        {":path", std::move(target)},
+    };
+    fields.reserve(fields.size() + req.headers().size());
+    for (const auto& [name, value] : req.headers())
+    {
+        std::string lowercase;
+        lowercase.reserve(name.size());
+        for (const auto ch : name)
+            lowercase.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+        if (lowercase == "host" || lowercase == "connection" || lowercase == "transfer-encoding" ||
+            lowercase == "upgrade" || lowercase == "keep-alive")
+            continue;
+        fields.push_back({std::move(lowercase), value,
+            lowercase == "authorization" || lowercase == "cookie"});
+    }
+    auto block = encoder.encode(fields);
+    if (!block)
+        return std::unexpected(block.error());
+    return std::move(*block);
+}
+
+void h2_append_request_headers(std::vector<std::byte>& outbound,
+    std::uint32_t stream_id, std::span<const std::byte> block,
+    bool end_stream, std::uint32_t peer_max_frame_size)
+{
+    const std::size_t max_frame = std::clamp<std::size_t>(
+        peer_max_frame_size, 16'384U, 16'777'215U);
+    if (block.size() <= max_frame)
+    {
+        h2_append_frame(outbound,
+            {.type = v2::frame_type::headers,
+             .flags = static_cast<std::uint8_t>(0x4 | (end_stream ? 0x1 : 0x0)),
+             .stream_id = stream_id},
+            block);
+        return;
+    }
+    h2_append_frame(outbound,
+        {.type = v2::frame_type::headers,
+         .flags = static_cast<std::uint8_t>(end_stream ? 0x1 : 0x0),
+         .stream_id = stream_id},
+        block.first(max_frame));
+    for (std::size_t off = max_frame; off < block.size();)
+    {
+        const auto n = std::min(max_frame, block.size() - off);
+        const bool last = (off + n == block.size());
+        h2_append_frame(outbound,
+            {.type = v2::frame_type::continuation,
+             .flags = static_cast<std::uint8_t>(last ? 0x4 : 0x0),
+             .stream_id = stream_id},
+            block.subspan(off, n));
+        off += n;
+    }
+}
+
+} // namespace
+
 auto client::send_http2(const request& req)
     -> task<std::expected<response, std::error_code>>
 {
@@ -1160,47 +1473,10 @@ auto client::send_http2(const request& req, cancel_token& token)
     -> task<std::expected<response, std::error_code>>
 {
     if (!state_ || !state_->conn)
-    {
         co_return std::unexpected(make_error_code(std::errc::not_connected));
-    }
-    auto append_frame = [](std::vector<std::byte>& output, v2::frame_header header,
-                            std::span<const std::byte> payload)
-    {
-        header.length = static_cast<std::uint32_t>(payload.size());
-        const auto encoded = v2::encode_frame_header(header);
-        output.insert(output.end(), encoded.begin(), encoded.end());
-        output.insert(output.end(), payload.begin(), payload.end());
-    };
-    auto append_window_update = [&](std::vector<std::byte>& output,
-                                    std::uint32_t target_stream_id,
-                                    std::uint32_t increment)
-    {
-        if (increment == 0U)
-            return;
-        const std::uint32_t clamped = std::min<std::uint32_t>(increment, 0x7fff'ffffU);
-        const std::array<std::byte, 4> payload{
-            static_cast<std::byte>((clamped >> 24U) & 0x7fU),
-            static_cast<std::byte>((clamped >> 16U) & 0xffU),
-            static_cast<std::byte>((clamped >> 8U) & 0xffU),
-            static_cast<std::byte>(clamped & 0xffU),
-        };
-        append_frame(output,
-            {.type = v2::frame_type::window_update, .stream_id = target_stream_id},
-            payload);
-    };
-    auto strip_data_padding = [](std::uint8_t flags,
-                                  std::span<const std::byte> payload)
-        -> std::expected<std::span<const std::byte>, std::error_code>
-    {
-        if ((flags & 0x08U) == 0U)
-            return payload;
-        if (payload.empty())
-            return std::unexpected(make_error_code(std::errc::protocol_error));
-        const auto pad_len = std::to_integer<std::size_t>(payload.front());
-        if (1U + pad_len > payload.size())
-            return std::unexpected(make_error_code(std::errc::protocol_error));
-        return payload.subspan(1U, payload.size() - 1U - pad_len);
-    };
+
+    const std::uint32_t stream_target_window = std::clamp<std::uint32_t>(
+        options_.h2_initial_window_size, 65'535U, 0x7fff'ffffU);
     auto account_conn_window = [&](std::uint32_t frame_len,
                                    std::vector<std::byte>& ctrl_out)
         -> std::expected<void, std::error_code>
@@ -1214,192 +1490,88 @@ auto client::send_http2(const request& req, cancel_token& token)
             static_cast<std::uint64_t>(state_->h2_conn_consumed) + frame_len;
         state_->h2_conn_consumed = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(total_consumed, 0x7fff'ffffU));
-        const std::uint32_t threshold = std::max<std::uint32_t>(
-            1U, state_->h2_conn_target_window / 2U);
-        if (state_->h2_conn_consumed >= threshold)
+        if (state_->h2_conn_consumed >= std::max<std::uint32_t>(1U, state_->h2_conn_target_window / 2U))
         {
             const std::uint32_t inc = state_->h2_conn_consumed;
-            append_window_update(ctrl_out, 0U, inc);
+            h2_append_window_update(ctrl_out, 0U, inc);
             state_->h2_conn_recv_window += inc;
             state_->h2_conn_consumed = 0U;
         }
         return {};
     };
+
     std::vector<std::byte> outbound;
     if (!state_->h2_initialized)
     {
         constexpr std::string_view preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
         for (const auto ch : preface)
             outbound.push_back(static_cast<std::byte>(ch));
-        const std::uint32_t stream_window = std::clamp<std::uint32_t>(
-            options_.h2_initial_window_size, 65'535U, 0x7fff'ffffU);
         const std::uint32_t conn_window = std::clamp<std::uint32_t>(
             options_.h2_connection_window_size, 65'535U, 0x7fff'ffffU);
         const v2::settings settings{.max_concurrent_streams = options_.h2_max_concurrent_streams,
-            .initial_window_size = stream_window};
+            .initial_window_size = stream_target_window};
         const auto values = v2::encode_settings(settings);
-        append_frame(outbound, {.type = v2::frame_type::settings}, values);
+        h2_append_frame(outbound, {.type = v2::frame_type::settings}, values);
         if (conn_window > 65'535U)
-            append_window_update(outbound, 0U, conn_window - 65'535U);
+            h2_append_window_update(outbound, 0U, conn_window - 65'535U);
         state_->h2_conn_target_window = conn_window;
         state_->h2_conn_recv_window = conn_window;
         state_->h2_conn_consumed = 0U;
+        state_->h2_conn_send_window = 65'535;
+        state_->h2_peer_initial_window_size = 65'535U;
+        state_->h2_peer_max_frame_size = 16'384U;
         state_->h2_initialized = true;
     }
     else if (state_->h2_conn_consumed >= std::max<std::uint32_t>(1U, state_->h2_conn_target_window / 4U))
     {
-        // Piggyback accumulated connection-level window return onto the next
-        // request write to avoid an extra syscall on steady-state reuse.
         const std::uint32_t inc = state_->h2_conn_consumed;
-        append_window_update(outbound, 0U, inc);
+        h2_append_window_update(outbound, 0U, inc);
         state_->h2_conn_recv_window += inc;
         state_->h2_conn_consumed = 0U;
     }
 
     const auto stream_id = state_->h2_next_stream_id;
     if (stream_id == 0 || stream_id > 0x7fff'fffdU)
-    {
         co_return std::unexpected(make_error_code(std::errc::resource_unavailable_try_again));
-    }
     state_->h2_next_stream_id += 2;
-    std::string authority = std::string(req.get_header("Host"));
-    if (authority.empty())
-        authority = format_authority(state_->host, state_->port, state_->is_ssl);
-    std::string target(req.uri());
-    if (target.starts_with("http://") || target.starts_with("https://"))
-    {
-        auto parsed = url::parse(target);
-        if (!parsed)
-            co_return std::unexpected(make_error_code(http_errc::invalid_uri));
-        target = parsed->path;
-        if (!parsed->query.empty())
-        {
-            target.push_back('?');
-            target += parsed->query;
-        }
-    }
-    std::array<v2::header_field, 4> pseudo{{
-        {":method", std::string(method_to_string(req.method()))},
-        {":scheme", state_->is_ssl ? "https" : "http"},
-        {":authority", std::move(authority)},
-        {":path", std::move(target)},
-    }};
-    std::vector<v2::header_field> fields(pseudo.begin(), pseudo.end());
-    for (const auto& [name, value] : req.headers())
-    {
-        std::string lowercase;
-        lowercase.reserve(name.size());
-        for (const auto ch : name)
-            lowercase.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-        if (lowercase == "host" || lowercase == "connection" || lowercase == "transfer-encoding" ||
-            lowercase == "upgrade" || lowercase == "keep-alive")
-            continue;
-        fields.push_back({std::move(lowercase), value,
-            lowercase == "authorization" || lowercase == "cookie"});
-    }
-    const auto block = state_->h2_encoder.encode(fields);
-    if (!block || block->size() > 16 * 1024)
-    {
-        co_return std::unexpected(block ? make_error_code(std::errc::message_size) : block.error());
-    }
+
+    auto block = h2_build_request_headers(
+        req, state_->host, state_->port, state_->is_ssl, state_->h2_encoder);
+    if (!block)
+        co_return std::unexpected(block.error());
+
     const bool has_streaming_body = req.has_streaming_body();
     const bool has_body = has_streaming_body || !req.body().empty();
-    append_frame(outbound, {.type = v2::frame_type::headers, .flags = static_cast<std::uint8_t>(0x4 | (has_body ? 0 : 0x1)), .stream_id = stream_id}, *block);
+    h2_append_request_headers(outbound, stream_id, *block, !has_body, state_->h2_peer_max_frame_size);
+
+    h2_stream_ctx stream{};
+    stream.stream_id = stream_id;
+    stream.send_window = static_cast<std::int64_t>(state_->h2_peer_initial_window_size);
+    stream.recv_window = stream_target_window;
     if (has_body && !has_streaming_body)
     {
-        const auto body = req.body();
-        append_frame(outbound, {.type = v2::frame_type::data, .flags = 0x1, .stream_id = stream_id},
-            {reinterpret_cast<const std::byte*>(body.data()), body.size()});
+        stream.upload_body = req.body();
+        stream.upload_offset = 0U;
+        stream.upload_done = false;
+        h2_queue_pending_uploads(state_->h2_conn_send_window,
+            state_->h2_peer_max_frame_size, std::span{&stream, 1U}, outbound);
     }
-    const auto write = co_await write_data({reinterpret_cast<const char*>(outbound.data()), outbound.size()}, token);
+
+    const auto write = co_await write_data(
+        {reinterpret_cast<const char*>(outbound.data()), outbound.size()}, token);
     if (!write)
         co_return std::unexpected(write.error());
 
-    if (const auto& source = req.body_source())
-    {
-        const auto expected_length = source->content_length();
-        std::uint64_t sent_length = 0;
-        for (;;)
-        {
-            if (token.is_cancelled())
-            {
-                close();
-                co_return std::unexpected(make_error_code(errc::operation_aborted));
-            }
-            auto next = co_await source->next(token);
-            if (!next)
-            {
-                if (token.is_cancelled())
-                {
-                    close();
-                    co_return std::unexpected(make_error_code(errc::operation_aborted));
-                }
-                break;
-            }
-            const auto chunk = next->view();
-            if (chunk.empty())
-                continue;
-            if (expected_length &&
-                (sent_length > *expected_length ||
-                    chunk.size() > *expected_length - sent_length))
-            {
-                close();
-                co_return std::unexpected(make_error_code(http_errc::body_too_large));
-            }
-
-            // DATA payloads are kept below the default peer frame size.  The
-            // write is awaited before asking the producer for more data,
-            // providing bounded memory and socket-level back-pressure.
-            constexpr std::size_t max_data_payload = 16 * 1024;
-            for (std::size_t offset = 0; offset < chunk.size();)
-            {
-                const auto count = std::min(max_data_payload, chunk.size() - offset);
-                std::vector<std::byte> frame;
-                append_frame(frame,
-                    {.type = v2::frame_type::data, .stream_id = stream_id},
-                    chunk.subspan(offset, count));
-                const auto data_write = co_await write_data(
-                    {reinterpret_cast<const char*>(frame.data()), frame.size()}, token);
-                if (!data_write)
-                    co_return std::unexpected(data_write.error());
-                offset += count;
-            }
-            sent_length += chunk.size();
-        }
-        if (expected_length && sent_length != *expected_length)
-        {
-            close();
-            co_return std::unexpected(make_error_code(http_errc::incomplete_message));
-        }
-
-        // A streaming request has no END_STREAM on HEADERS.  Close it with an
-        // empty DATA frame once the producer reaches EOF.
-        std::vector<std::byte> end_frame;
-        append_frame(end_frame,
-            {.type = v2::frame_type::data, .flags = 0x1, .stream_id = stream_id},
-            {});
-        const auto end_write = co_await write_data(
-            {reinterpret_cast<const char*>(end_frame.data()), end_frame.size()}, token);
-        if (!end_write)
-            co_return std::unexpected(end_write.error());
-    }
-
-    response result(200, http_version::http_2);
-    std::string body_acc;
-    const std::uint32_t stream_target_window = std::clamp<std::uint32_t>(
-        options_.h2_initial_window_size, 65'535U, 0x7fff'ffffU);
-    std::uint32_t stream_recv_window = stream_target_window;
-    std::uint32_t stream_consumed = 0U;
-    bool received_headers = false;
-    bool completed = false;
-    std::vector<std::byte> input;
-    input.reserve(16 * 1024);
+    auto& input = state_->h2_read_buffer;
+    if (input.capacity() < 16 * 1024)
+        input.reserve(16 * 1024);
     std::vector<std::byte> ctrl_outbound;
-    // read_data writes the exact range subsequently appended to input.  This
-    // request-local scratch space must not clear 16 KiB before every HTTP/2
-    // response, particularly when a one-frame response is read per request.
     std::array<std::byte, 16 * 1024> buffer;
-    while (!completed)
+    std::optional<std::uint32_t> continuation_stream;
+    std::vector<std::byte> header_block_buf;
+    bool header_block_end_stream = false;
+
+    auto pump_one_frame = [&]() -> task<std::expected<void, std::error_code>>
     {
         while (input.size() < v2::frame_header_size)
         {
@@ -1421,87 +1593,171 @@ auto client::send_http2(const request& req, cancel_token& token)
         }
         const auto payload = std::span{input.data() + v2::frame_header_size, static_cast<std::size_t>(header->length)};
         ctrl_outbound.clear();
-        if (header->type == v2::frame_type::settings && (header->flags & 0x1) == 0)
+
+        if (continuation_stream.has_value())
         {
-            v2::settings peer;
-            if (const auto settings_error = v2::decode_settings(payload, peer); settings_error)
-                co_return std::unexpected(settings_error);
-            state_->h2_encoder.set_dynamic_table_limit(peer.header_table_size);
-            const std::array<std::byte, 0> empty{};
-            append_frame(ctrl_outbound, {.type = v2::frame_type::settings, .flags = 0x1}, empty);
+            if (header->type != v2::frame_type::continuation || header->stream_id != *continuation_stream)
+                co_return std::unexpected(make_error_code(std::errc::protocol_error));
+            header_block_buf.insert(header_block_buf.end(), payload.begin(), payload.end());
+            if ((header->flags & 0x04U) != 0U)
+            {
+                const auto sid = *continuation_stream;
+                continuation_stream.reset();
+                if (sid == stream.stream_id)
+                {
+                    auto done = h2_apply_header_block(state_->h2_decoder, header_block_buf,
+                        header_block_end_stream, stream);
+                    if (!done)
+                        co_return std::unexpected(done.error());
+                }
+                else
+                {
+                    // Decode to keep HPACK dynamic table synchronized even for other streams.
+                    auto ignored = state_->h2_decoder.decode(header_block_buf);
+                    if (!ignored)
+                        co_return std::unexpected(ignored.error());
+                }
+                header_block_buf.clear();
+            }
+        }
+        else if (header->type == v2::frame_type::settings)
+        {
+            if ((header->flags & 0x1) == 0)
+            {
+                v2::settings peer{};
+                peer.initial_window_size = state_->h2_peer_initial_window_size;
+                peer.max_frame_size = state_->h2_peer_max_frame_size;
+                if (const auto err = v2::decode_settings(payload, peer); err)
+                    co_return std::unexpected(err);
+                state_->h2_encoder.set_dynamic_table_limit(peer.header_table_size);
+                state_->h2_peer_max_frame_size = std::clamp<std::uint32_t>(
+                    peer.max_frame_size, 16'384U, 16'777'215U);
+                const std::int64_t delta =
+                    static_cast<std::int64_t>(peer.initial_window_size) -
+                    static_cast<std::int64_t>(state_->h2_peer_initial_window_size);
+                state_->h2_peer_initial_window_size = peer.initial_window_size;
+                if (delta != 0)
+                {
+                    stream.send_window += delta;
+                    if (stream.send_window > 0x7fff'ffffLL)
+                        co_return std::unexpected(make_error_code(std::errc::protocol_error));
+                }
+                h2_append_frame(ctrl_outbound, {.type = v2::frame_type::settings, .flags = 0x1}, {});
+            }
         }
         else if (header->type == v2::frame_type::ping && (header->flags & 0x1) == 0)
         {
-            append_frame(ctrl_outbound, {.type = v2::frame_type::ping, .flags = 0x1}, payload);
+            h2_append_frame(ctrl_outbound, {.type = v2::frame_type::ping, .flags = 0x1}, payload);
         }
-        else if (header->type == v2::frame_type::headers && header->stream_id == stream_id)
+        else if (header->type == v2::frame_type::window_update)
         {
-            const auto decoded = state_->h2_decoder.decode(payload);
-            if (!decoded)
-                co_return std::unexpected(decoded.error());
-            for (const auto& field : *decoded)
+            const auto inc = h2_decode_window_update(payload);
+            if (!inc)
+                co_return std::unexpected(inc.error());
+            if (header->stream_id == 0U)
             {
-                if (field.name == ":status")
-                {
-                    int status{};
-                    const auto [end, ec] = std::from_chars(field.value.data(), field.value.data() + field.value.size(), status);
-                    if (ec != std::errc{} || end != field.value.data() + field.value.size())
-                        co_return std::unexpected(make_error_code(std::errc::protocol_error));
-                    result.set_status(status);
-                }
-                else if (!field.name.starts_with(':'))
-                {
-                    result.append_header(field.name, field.value);
-                }
+                state_->h2_conn_send_window += static_cast<std::int64_t>(*inc);
+                if (state_->h2_conn_send_window > 0x7fff'ffffLL)
+                    co_return std::unexpected(make_error_code(std::errc::protocol_error));
             }
-            received_headers = true;
-            completed = (header->flags & 0x1) != 0;
+            else if (header->stream_id == stream.stream_id)
+            {
+                stream.send_window += static_cast<std::int64_t>(*inc);
+                if (stream.send_window > 0x7fff'ffffLL)
+                    co_return std::unexpected(make_error_code(std::errc::protocol_error));
+            }
+        }
+        else if (header->type == v2::frame_type::headers)
+        {
+            const auto fragment = h2_strip_headers_framing(header->flags, payload);
+            if (!fragment)
+                co_return std::unexpected(fragment.error());
+            const bool end_stream = (header->flags & 0x01U) != 0U;
+            const bool end_headers = (header->flags & 0x04U) != 0U;
+            if (!end_headers)
+            {
+                continuation_stream = header->stream_id;
+                header_block_end_stream = end_stream;
+                header_block_buf.assign(fragment->begin(), fragment->end());
+            }
+            else if (header->stream_id == stream.stream_id)
+            {
+                auto done = h2_apply_header_block(state_->h2_decoder, *fragment, end_stream, stream);
+                if (!done)
+                    co_return std::unexpected(done.error());
+            }
+            else
+            {
+                auto ignored = state_->h2_decoder.decode(*fragment);
+                if (!ignored)
+                    co_return std::unexpected(ignored.error());
+            }
+        }
+        else if (header->type == v2::frame_type::continuation)
+        {
+            co_return std::unexpected(make_error_code(std::errc::protocol_error));
         }
         else if (header->type == v2::frame_type::data)
         {
-            // Per RFC 9113 §6.9.1, the entire DATA payload (including padding)
-            // counts against the connection flow-control window regardless of
-            // which stream carried it.
             if (const auto fc = account_conn_window(header->length, ctrl_outbound); !fc)
                 co_return std::unexpected(fc.error());
-            if (header->stream_id == stream_id)
+            if (header->stream_id == stream.stream_id)
             {
-                if (!received_headers)
+                if (stream.phase != h2_response_phase::headers_received)
                     co_return std::unexpected(make_error_code(std::errc::protocol_error));
-                const auto unpadded = strip_data_padding(header->flags, payload);
+                const auto unpadded = h2_strip_data_padding(header->flags, payload);
                 if (!unpadded)
                     co_return std::unexpected(unpadded.error());
-                body_acc.append(reinterpret_cast<const char*>(unpadded->data()), unpadded->size());
-                completed = (header->flags & 0x1) != 0;
+                stream.body_acc.append(reinterpret_cast<const char*>(unpadded->data()), unpadded->size());
+                const bool end_stream = (header->flags & 0x01U) != 0U;
                 if (header->length > 0U)
                 {
-                    if (header->length > stream_recv_window)
+                    if (header->length > stream.recv_window)
                         co_return std::unexpected(make_error_code(std::errc::protocol_error));
-                    stream_recv_window -= header->length;
-                    if (!completed)
+                    stream.recv_window -= header->length;
+                    if (!end_stream)
                     {
                         const std::uint64_t s_total =
-                            static_cast<std::uint64_t>(stream_consumed) + header->length;
-                        stream_consumed = static_cast<std::uint32_t>(
+                            static_cast<std::uint64_t>(stream.recv_consumed) + header->length;
+                        stream.recv_consumed = static_cast<std::uint32_t>(
                             std::min<std::uint64_t>(s_total, 0x7fff'ffffU));
-                        if (stream_consumed >= std::max<std::uint32_t>(1U, stream_target_window / 2U))
+                        if (stream.recv_consumed >= std::max<std::uint32_t>(1U, stream_target_window / 2U))
                         {
-                            const std::uint32_t inc = stream_consumed;
-                            append_window_update(ctrl_outbound, stream_id, inc);
-                            stream_recv_window += inc;
-                            stream_consumed = 0U;
+                            const std::uint32_t inc = stream.recv_consumed;
+                            h2_append_window_update(ctrl_outbound, stream.stream_id, inc);
+                            stream.recv_window += inc;
+                            stream.recv_consumed = 0U;
                         }
                     }
                 }
+                if (end_stream)
+                {
+                    if (!stream.body_acc.empty())
+                        stream.resp.set_body_preserve_headers(std::move(stream.body_acc));
+                    stream.phase = h2_response_phase::completed;
+                }
             }
         }
-        else if (header->type == v2::frame_type::rst_stream && header->stream_id == stream_id)
+        else if (header->type == v2::frame_type::rst_stream && header->stream_id == stream.stream_id)
         {
-            co_return std::unexpected(make_error_code(std::errc::connection_aborted));
+            stream.upload_done = true;
+            stream.phase = h2_response_phase::reset;
+            stream.error = make_error_code(std::errc::connection_aborted);
         }
         else if (header->type == v2::frame_type::goaway)
         {
-            co_return std::unexpected(make_error_code(std::errc::connection_aborted));
+            stream.upload_done = true;
+            stream.phase = h2_response_phase::reset;
+            stream.error = make_error_code(std::errc::connection_aborted);
+        }
+
+        input.erase(input.begin(), input.begin() + static_cast<std::ptrdiff_t>(required));
+
+        // Coalesce any newly unblocked upload DATA frames with control frames.
+        if (!has_streaming_body && !stream.upload_done)
+        {
+            h2_queue_pending_uploads(state_->h2_conn_send_window,
+                state_->h2_peer_max_frame_size, std::span{&stream, 1U}, ctrl_outbound);
         }
         if (!ctrl_outbound.empty())
         {
@@ -1510,11 +1766,94 @@ auto client::send_http2(const request& req, cancel_token& token)
             if (!ctrl_write)
                 co_return std::unexpected(ctrl_write.error());
         }
-        input.erase(input.begin(), input.begin() + static_cast<std::ptrdiff_t>(required));
+        co_return {};
+    };
+
+    if (const auto& source = req.body_source())
+    {
+        const auto expected_length = source->content_length();
+        std::uint64_t sent_length = 0;
+        for (;;)
+        {
+            if (token.is_cancelled())
+            {
+                close();
+                co_return std::unexpected(make_error_code(errc::operation_aborted));
+            }
+            if (stream.phase == h2_response_phase::reset)
+                co_return std::unexpected(stream.error);
+            auto next = co_await source->next(token);
+            if (!next)
+            {
+                if (token.is_cancelled())
+                {
+                    close();
+                    co_return std::unexpected(make_error_code(errc::operation_aborted));
+                }
+                break;
+            }
+            const auto chunk = next->view();
+            if (chunk.empty())
+                continue;
+            if (expected_length &&
+                (sent_length > *expected_length ||
+                    chunk.size() > *expected_length - sent_length))
+            {
+                close();
+                co_return std::unexpected(make_error_code(http_errc::body_too_large));
+            }
+            for (std::size_t offset = 0; offset < chunk.size();)
+            {
+                while (state_->h2_conn_send_window <= 0 || stream.send_window <= 0)
+                {
+                    if (stream.phase == h2_response_phase::reset)
+                        co_return std::unexpected(stream.error);
+                    if (const auto p = co_await pump_one_frame(); !p)
+                        co_return std::unexpected(p.error());
+                }
+                const std::size_t max_frame = std::clamp<std::size_t>(
+                    state_->h2_peer_max_frame_size, 16'384U, 16'777'215U);
+                const auto window_cap = static_cast<std::size_t>(
+                    std::min<std::int64_t>(state_->h2_conn_send_window, stream.send_window));
+                const auto count = std::min({max_frame, chunk.size() - offset, window_cap});
+                std::vector<std::byte> frame;
+                h2_append_frame(frame,
+                    {.type = v2::frame_type::data, .stream_id = stream_id},
+                    chunk.subspan(offset, count));
+                const auto data_write = co_await write_data(
+                    {reinterpret_cast<const char*>(frame.data()), frame.size()}, token);
+                if (!data_write)
+                    co_return std::unexpected(data_write.error());
+                state_->h2_conn_send_window -= static_cast<std::int64_t>(count);
+                stream.send_window -= static_cast<std::int64_t>(count);
+                offset += count;
+            }
+            sent_length += chunk.size();
+        }
+        if (expected_length && sent_length != *expected_length)
+        {
+            close();
+            co_return std::unexpected(make_error_code(http_errc::incomplete_message));
+        }
+        std::vector<std::byte> end_frame;
+        h2_append_frame(end_frame,
+            {.type = v2::frame_type::data, .flags = 0x1, .stream_id = stream_id},
+            {});
+        const auto end_write = co_await write_data(
+            {reinterpret_cast<const char*>(end_frame.data()), end_frame.size()}, token);
+        if (!end_write)
+            co_return std::unexpected(end_write.error());
     }
-    if (!body_acc.empty())
-        result.set_body_preserve_headers(std::move(body_acc));
-    co_return result;
+
+    while (stream.phase != h2_response_phase::completed &&
+           stream.phase != h2_response_phase::reset)
+    {
+        if (const auto p = co_await pump_one_frame(); !p)
+            co_return std::unexpected(p.error());
+    }
+    if (stream.phase == h2_response_phase::reset)
+        co_return std::unexpected(stream.error);
+    co_return std::move(stream.resp);
 }
 
 auto client::send_http2_batch(std::span<const request> requests)
@@ -1523,69 +1862,12 @@ auto client::send_http2_batch(std::span<const request> requests)
     std::vector<std::expected<response, std::error_code>> results;
     results.reserve(requests.size());
     for (std::size_t i = 0; i < requests.size(); ++i)
-    {
         results.emplace_back(std::unexpected(make_error_code(std::errc::operation_canceled)));
-    }
-    if (requests.empty())
-        co_return results;
-    if (!state_ || !state_->conn)
+    if (requests.empty() || !state_ || !state_->conn)
         co_return results;
 
-    auto append_frame = [](std::vector<std::byte>& output, v2::frame_header header,
-                            std::span<const std::byte> payload)
-    {
-        header.length = static_cast<std::uint32_t>(payload.size());
-        const auto encoded = v2::encode_frame_header(header);
-        output.insert(output.end(), encoded.begin(), encoded.end());
-        output.insert(output.end(), payload.begin(), payload.end());
-    };
-    auto request_target = [](const request& request) -> std::expected<std::string, std::error_code>
-    {
-        std::string target(request.uri());
-        if (!target.starts_with("http://") && !target.starts_with("https://"))
-            return target;
-        const auto parsed = url::parse(target);
-        if (!parsed)
-            return std::unexpected(make_error_code(http_errc::invalid_uri));
-        target = parsed->path;
-        if (!parsed->query.empty())
-        {
-            target.push_back('?');
-            target += parsed->query;
-        }
-        return target;
-    };
-
-    auto append_window_update = [&](std::vector<std::byte>& output,
-                                    std::uint32_t target_stream_id,
-                                    std::uint32_t increment)
-    {
-        if (increment == 0U)
-            return;
-        const std::uint32_t clamped = std::min<std::uint32_t>(increment, 0x7fff'ffffU);
-        const std::array<std::byte, 4> payload{
-            static_cast<std::byte>((clamped >> 24U) & 0x7fU),
-            static_cast<std::byte>((clamped >> 16U) & 0xffU),
-            static_cast<std::byte>((clamped >> 8U) & 0xffU),
-            static_cast<std::byte>(clamped & 0xffU),
-        };
-        append_frame(output,
-            {.type = v2::frame_type::window_update, .stream_id = target_stream_id},
-            payload);
-    };
-    auto strip_data_padding = [](std::uint8_t flags,
-                                  std::span<const std::byte> payload)
-        -> std::expected<std::span<const std::byte>, std::error_code>
-    {
-        if ((flags & 0x08U) == 0U)
-            return payload;
-        if (payload.empty())
-            return std::unexpected(make_error_code(std::errc::protocol_error));
-        const auto pad_len = std::to_integer<std::size_t>(payload.front());
-        if (1U + pad_len > payload.size())
-            return std::unexpected(make_error_code(std::errc::protocol_error));
-        return payload.subspan(1U, payload.size() - 1U - pad_len);
-    };
+    const std::uint32_t stream_target_window = std::clamp<std::uint32_t>(
+        options_.h2_initial_window_size, 65'535U, 0x7fff'ffffU);
     auto account_conn_window = [&](std::uint32_t frame_len,
                                    std::vector<std::byte>& ctrl_out)
         -> std::expected<void, std::error_code>
@@ -1599,20 +1881,16 @@ auto client::send_http2_batch(std::span<const request> requests)
             static_cast<std::uint64_t>(state_->h2_conn_consumed) + frame_len;
         state_->h2_conn_consumed = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(total_consumed, 0x7fff'ffffU));
-        const std::uint32_t threshold = std::max<std::uint32_t>(
-            1U, state_->h2_conn_target_window / 2U);
-        if (state_->h2_conn_consumed >= threshold)
+        if (state_->h2_conn_consumed >= std::max<std::uint32_t>(1U, state_->h2_conn_target_window / 2U))
         {
             const std::uint32_t inc = state_->h2_conn_consumed;
-            append_window_update(ctrl_out, 0U, inc);
+            h2_append_window_update(ctrl_out, 0U, inc);
             state_->h2_conn_recv_window += inc;
             state_->h2_conn_consumed = 0U;
         }
         return {};
     };
 
-    const std::uint32_t stream_target_window = std::clamp<std::uint32_t>(
-        options_.h2_initial_window_size, 65'535U, 0x7fff'ffffU);
     std::vector<std::byte> outbound;
     if (!state_->h2_initialized)
     {
@@ -1625,29 +1903,28 @@ auto client::send_http2_batch(std::span<const request> requests)
         const v2::settings settings{.max_concurrent_streams = options_.h2_max_concurrent_streams,
             .initial_window_size = stream_target_window};
         const auto values = v2::encode_settings(settings);
-        append_frame(outbound, {.type = v2::frame_type::settings}, values);
+        h2_append_frame(outbound, {.type = v2::frame_type::settings}, values);
         if (conn_window > 65'535U)
-            append_window_update(outbound, 0U, conn_window - 65'535U);
+            h2_append_window_update(outbound, 0U, conn_window - 65'535U);
         state_->h2_conn_target_window = conn_window;
         state_->h2_conn_recv_window = conn_window;
         state_->h2_conn_consumed = 0U;
+        state_->h2_conn_send_window = 65'535;
+        state_->h2_peer_initial_window_size = 65'535U;
+        state_->h2_peer_max_frame_size = 16'384U;
         state_->h2_initialized = true;
     }
     else if (state_->h2_conn_consumed >= std::max<std::uint32_t>(1U, state_->h2_conn_target_window / 4U))
     {
         const std::uint32_t inc = state_->h2_conn_consumed;
-        append_window_update(outbound, 0U, inc);
+        h2_append_window_update(outbound, 0U, inc);
         state_->h2_conn_recv_window += inc;
         state_->h2_conn_consumed = 0U;
     }
 
+    std::vector<h2_stream_ctx> streams(requests.size());
     std::unordered_map<std::uint32_t, std::size_t> stream_indexes;
     stream_indexes.reserve(requests.size());
-    std::vector<bool> received_headers(requests.size(), false);
-    std::vector<bool> completed(requests.size(), false);
-    std::vector<std::string> body_accs(requests.size());
-    std::vector<std::uint32_t> stream_recv_windows(requests.size(), stream_target_window);
-    std::vector<std::uint32_t> stream_consumed(requests.size(), 0U);
 
     for (std::size_t index = 0; index < requests.size(); ++index)
     {
@@ -1656,51 +1933,34 @@ auto client::send_http2_batch(std::span<const request> requests)
         if (stream_id == 0 || stream_id > 0x7fff'fffdU)
             co_return results;
         state_->h2_next_stream_id += 2;
-        auto target = request_target(req);
-        if (!target)
+
+        auto block = h2_build_request_headers(
+            req, state_->host, state_->port, state_->is_ssl, state_->h2_encoder);
+        if (!block)
             co_return results;
-        std::string authority(req.get_header("Host"));
-        if (authority.empty())
-            authority = format_authority(state_->host, state_->port, state_->is_ssl);
-        std::vector<v2::header_field> fields{
-            {":method", std::string(method_to_string(req.method()))},
-            {":scheme", state_->is_ssl ? "https" : "http"},
-            {":authority", std::move(authority)},
-            {":path", std::move(*target)},
-        };
-        fields.reserve(fields.size() + req.headers().size());
-        for (const auto& [name, value] : req.headers())
-        {
-            std::string lowercase;
-            lowercase.reserve(name.size());
-            for (const auto ch : name)
-            {
-                lowercase.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-            }
-            if (lowercase == "host" || lowercase == "connection" || lowercase == "transfer-encoding" ||
-                lowercase == "upgrade" || lowercase == "keep-alive")
-                continue;
-            const bool sensitive = lowercase == "authorization" || lowercase == "cookie";
-            fields.push_back({std::move(lowercase), value, sensitive});
-        }
-        const auto block = state_->h2_encoder.encode(fields);
-        if (!block || block->size() > 16 * 1024)
-            co_return results;
+
         const bool has_body = !req.body().empty();
-        append_frame(outbound, {.type = v2::frame_type::headers, .flags = static_cast<std::uint8_t>(0x4 | (has_body ? 0 : 0x1)), .stream_id = stream_id}, *block);
-        const auto body = req.body();
-        for (std::size_t offset = 0; offset < body.size();)
+        h2_append_request_headers(outbound, stream_id, *block, !has_body, state_->h2_peer_max_frame_size);
+
+        auto& st = streams[index];
+        st.stream_id = stream_id;
+        st.send_window = static_cast<std::int64_t>(state_->h2_peer_initial_window_size);
+        st.recv_window = stream_target_window;
+        if (has_body)
         {
-            const auto size = std::min<std::size_t>(16 * 1024, body.size() - offset);
-            const bool final = offset + size == body.size();
-            append_frame(outbound, {.type = v2::frame_type::data, .flags = static_cast<std::uint8_t>(final ? 0x1 : 0), .stream_id = stream_id},
-                {reinterpret_cast<const std::byte*>(body.data() + offset), size});
-            offset += size;
+            st.upload_body = req.body();
+            st.upload_offset = 0U;
+            st.upload_done = false;
         }
         stream_indexes.emplace(stream_id, index);
     }
 
-    const auto write = co_await write_data({reinterpret_cast<const char*>(outbound.data()), outbound.size()});
+    // Queue initial upload DATA frames respecting connection + per-stream send windows.
+    h2_queue_pending_uploads(state_->h2_conn_send_window,
+        state_->h2_peer_max_frame_size, streams, outbound);
+
+    const auto write = co_await write_data(
+        {reinterpret_cast<const char*>(outbound.data()), outbound.size()});
     if (!write)
     {
         for (auto& result : results)
@@ -1709,11 +1969,35 @@ auto client::send_http2_batch(std::span<const request> requests)
     }
 
     std::size_t pending = requests.size();
-    std::vector<std::byte> input;
-    input.reserve(16 * 1024);
+    auto& input = state_->h2_read_buffer;
+    if (input.capacity() < 16 * 1024)
+        input.reserve(16 * 1024);
     std::vector<std::byte> ctrl_outbound;
-    // Only the byte count returned by read_data is consumed below.
     std::array<std::byte, 16 * 1024> buffer;
+    std::optional<std::uint32_t> continuation_stream;
+    std::vector<std::byte> header_block_buf;
+    bool header_block_end_stream = false;
+
+    auto finish_stream = [&](std::size_t idx)
+    {
+        auto& st = streams[idx];
+        if (st.phase == h2_response_phase::completed)
+            results[idx] = std::move(st.resp);
+        else
+            results[idx] = std::unexpected(st.error ? st.error : make_error_code(std::errc::connection_aborted));
+        --pending;
+    };
+
+    auto fail_remaining = [&](std::error_code err)
+    {
+        for (std::size_t i = 0; i < streams.size(); ++i)
+        {
+            if (streams[i].phase != h2_response_phase::completed &&
+                streams[i].phase != h2_response_phase::reset)
+                results[i] = std::unexpected(err);
+        }
+    };
+
     while (pending != 0)
     {
         while (input.size() < v2::frame_header_size)
@@ -1721,140 +2005,279 @@ auto client::send_http2_batch(std::span<const request> requests)
             const auto read = co_await read_data(buffer.data(), buffer.size());
             if (!read || *read == 0)
             {
-                const auto error = read ? make_error_code(std::errc::connection_reset) : read.error();
-                for (std::size_t i = 0; i < results.size(); ++i)
-                    if (!completed[i])
-                        results[i] = std::unexpected(error);
+                fail_remaining(read ? make_error_code(std::errc::connection_reset) : read.error());
                 co_return results;
             }
             input.insert(input.end(), buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(*read));
         }
         const auto header = v2::decode_frame_header({input.data(), v2::frame_header_size});
         if (!header || header->length > 16 * 1024 * 1024)
+        {
+            fail_remaining(header ? make_error_code(std::errc::message_size) : header.error());
             co_return results;
+        }
         const auto required = v2::frame_header_size + static_cast<std::size_t>(header->length);
         while (input.size() < required)
         {
             const auto read = co_await read_data(buffer.data(), buffer.size());
             if (!read || *read == 0)
+            {
+                fail_remaining(read ? make_error_code(std::errc::connection_reset) : read.error());
                 co_return results;
+            }
             input.insert(input.end(), buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(*read));
         }
         const auto payload = std::span{input.data() + v2::frame_header_size,
             static_cast<std::size_t>(header->length)};
         ctrl_outbound.clear();
-        if (header->type == v2::frame_type::settings && (header->flags & 0x1) == 0)
+
+        if (continuation_stream.has_value())
         {
-            v2::settings peer;
-            if (const auto error = v2::decode_settings(payload, peer); error)
+            if (header->type != v2::frame_type::continuation || header->stream_id != *continuation_stream)
+            {
+                fail_remaining(make_error_code(std::errc::protocol_error));
                 co_return results;
-            state_->h2_encoder.set_dynamic_table_limit(peer.header_table_size);
-            append_frame(ctrl_outbound, {.type = v2::frame_type::settings, .flags = 0x1}, {});
+            }
+            header_block_buf.insert(header_block_buf.end(), payload.begin(), payload.end());
+            if ((header->flags & 0x04U) != 0U)
+            {
+                const auto sid = *continuation_stream;
+                continuation_stream.reset();
+                if (const auto found = stream_indexes.find(sid); found != stream_indexes.end())
+                {
+                    const auto idx = found->second;
+                    auto done = h2_apply_header_block(state_->h2_decoder, header_block_buf,
+                        header_block_end_stream, streams[idx]);
+                    if (!done)
+                    {
+                        fail_remaining(done.error());
+                        co_return results;
+                    }
+                    if (*done)
+                        finish_stream(idx);
+                }
+                else
+                {
+                    auto ignored = state_->h2_decoder.decode(header_block_buf);
+                    if (!ignored)
+                    {
+                        fail_remaining(ignored.error());
+                        co_return results;
+                    }
+                }
+                header_block_buf.clear();
+            }
+        }
+        else if (header->type == v2::frame_type::settings)
+        {
+            if ((header->flags & 0x1) == 0)
+            {
+                v2::settings peer{};
+                peer.initial_window_size = state_->h2_peer_initial_window_size;
+                peer.max_frame_size = state_->h2_peer_max_frame_size;
+                if (const auto error = v2::decode_settings(payload, peer); error)
+                {
+                    fail_remaining(error);
+                    co_return results;
+                }
+                state_->h2_encoder.set_dynamic_table_limit(peer.header_table_size);
+                state_->h2_peer_max_frame_size = std::clamp<std::uint32_t>(
+                    peer.max_frame_size, 16'384U, 16'777'215U);
+                const std::int64_t delta =
+                    static_cast<std::int64_t>(peer.initial_window_size) -
+                    static_cast<std::int64_t>(state_->h2_peer_initial_window_size);
+                state_->h2_peer_initial_window_size = peer.initial_window_size;
+                if (delta != 0)
+                {
+                    for (auto& st : streams)
+                    {
+                        if (st.phase != h2_response_phase::completed &&
+                            st.phase != h2_response_phase::reset)
+                        {
+                            st.send_window += delta;
+                            if (st.send_window > 0x7fff'ffffLL)
+                            {
+                                fail_remaining(make_error_code(std::errc::protocol_error));
+                                co_return results;
+                            }
+                        }
+                    }
+                }
+                h2_append_frame(ctrl_outbound, {.type = v2::frame_type::settings, .flags = 0x1}, {});
+            }
         }
         else if (header->type == v2::frame_type::ping && (header->flags & 0x1) == 0)
         {
-            append_frame(ctrl_outbound, {.type = v2::frame_type::ping, .flags = 0x1}, payload);
+            h2_append_frame(ctrl_outbound, {.type = v2::frame_type::ping, .flags = 0x1}, payload);
+        }
+        else if (header->type == v2::frame_type::window_update)
+        {
+            const auto inc = h2_decode_window_update(payload);
+            if (!inc)
+            {
+                fail_remaining(inc.error());
+                co_return results;
+            }
+            if (header->stream_id == 0U)
+            {
+                state_->h2_conn_send_window += static_cast<std::int64_t>(*inc);
+                if (state_->h2_conn_send_window > 0x7fff'ffffLL)
+                {
+                    fail_remaining(make_error_code(std::errc::protocol_error));
+                    co_return results;
+                }
+            }
+            else if (const auto found = stream_indexes.find(header->stream_id);
+                     found != stream_indexes.end())
+            {
+                auto& st = streams[found->second];
+                st.send_window += static_cast<std::int64_t>(*inc);
+                if (st.send_window > 0x7fff'ffffLL)
+                {
+                    fail_remaining(make_error_code(std::errc::protocol_error));
+                    co_return results;
+                }
+            }
+        }
+        else if (header->type == v2::frame_type::headers)
+        {
+            const auto fragment = h2_strip_headers_framing(header->flags, payload);
+            if (!fragment)
+            {
+                fail_remaining(fragment.error());
+                co_return results;
+            }
+            const bool end_stream = (header->flags & 0x01U) != 0U;
+            const bool end_headers = (header->flags & 0x04U) != 0U;
+            if (!end_headers)
+            {
+                continuation_stream = header->stream_id;
+                header_block_end_stream = end_stream;
+                header_block_buf.assign(fragment->begin(), fragment->end());
+            }
+            else if (const auto found = stream_indexes.find(header->stream_id);
+                     found != stream_indexes.end())
+            {
+                const auto idx = found->second;
+                auto done = h2_apply_header_block(state_->h2_decoder, *fragment, end_stream, streams[idx]);
+                if (!done)
+                {
+                    fail_remaining(done.error());
+                    co_return results;
+                }
+                if (*done)
+                    finish_stream(idx);
+            }
+            else
+            {
+                auto ignored = state_->h2_decoder.decode(*fragment);
+                if (!ignored)
+                {
+                    fail_remaining(ignored.error());
+                    co_return results;
+                }
+            }
+        }
+        else if (header->type == v2::frame_type::continuation)
+        {
+            fail_remaining(make_error_code(std::errc::protocol_error));
+            co_return results;
         }
         else if (header->type == v2::frame_type::data)
         {
             if (const auto fc = account_conn_window(header->length, ctrl_outbound); !fc)
-                co_return results;
-            if (const auto found = stream_indexes.find(header->stream_id); found != stream_indexes.end())
             {
-                const auto index = found->second;
-                if (!received_headers[index])
+                fail_remaining(fc.error());
+                co_return results;
+            }
+            if (const auto found = stream_indexes.find(header->stream_id);
+                found != stream_indexes.end())
+            {
+                const auto idx = found->second;
+                auto& st = streams[idx];
+                if (st.phase != h2_response_phase::headers_received)
+                {
+                    fail_remaining(make_error_code(std::errc::protocol_error));
                     co_return results;
-                const auto unpadded = strip_data_padding(header->flags, payload);
+                }
+                const auto unpadded = h2_strip_data_padding(header->flags, payload);
                 if (!unpadded)
+                {
+                    fail_remaining(unpadded.error());
                     co_return results;
-                body_accs[index].append(
-                    reinterpret_cast<const char*>(unpadded->data()), unpadded->size());
-                const bool end_stream = (header->flags & 0x1) != 0;
+                }
+                st.body_acc.append(reinterpret_cast<const char*>(unpadded->data()), unpadded->size());
+                const bool end_stream = (header->flags & 0x01U) != 0U;
                 if (header->length > 0U)
                 {
-                    if (header->length > stream_recv_windows[index])
+                    if (header->length > st.recv_window)
+                    {
+                        fail_remaining(make_error_code(std::errc::protocol_error));
                         co_return results;
-                    stream_recv_windows[index] -= header->length;
+                    }
+                    st.recv_window -= header->length;
                     if (!end_stream)
                     {
                         const std::uint64_t s_total =
-                            static_cast<std::uint64_t>(stream_consumed[index]) + header->length;
-                        stream_consumed[index] = static_cast<std::uint32_t>(
+                            static_cast<std::uint64_t>(st.recv_consumed) + header->length;
+                        st.recv_consumed = static_cast<std::uint32_t>(
                             std::min<std::uint64_t>(s_total, 0x7fff'ffffU));
-                        if (stream_consumed[index] >= std::max<std::uint32_t>(1U, stream_target_window / 2U))
+                        if (st.recv_consumed >= std::max<std::uint32_t>(1U, stream_target_window / 2U))
                         {
-                            const std::uint32_t inc = stream_consumed[index];
-                            append_window_update(ctrl_outbound, header->stream_id, inc);
-                            stream_recv_windows[index] += inc;
-                            stream_consumed[index] = 0U;
+                            const std::uint32_t inc = st.recv_consumed;
+                            h2_append_window_update(ctrl_outbound, st.stream_id, inc);
+                            st.recv_window += inc;
+                            st.recv_consumed = 0U;
                         }
                     }
                 }
-                if (end_stream && !completed[index])
+                if (end_stream)
                 {
-                    if (!body_accs[index].empty() && results[index])
-                        results[index]->set_body_preserve_headers(std::move(body_accs[index]));
-                    completed[index] = true;
-                    --pending;
+                    if (!st.body_acc.empty())
+                        st.resp.set_body_preserve_headers(std::move(st.body_acc));
+                    st.phase = h2_response_phase::completed;
+                    finish_stream(idx);
                 }
             }
         }
-        else if (const auto found = stream_indexes.find(header->stream_id); found != stream_indexes.end())
+        else if (header->type == v2::frame_type::rst_stream)
         {
-            const auto index = found->second;
-            if (header->type == v2::frame_type::headers)
+            if (const auto found = stream_indexes.find(header->stream_id);
+                found != stream_indexes.end())
             {
-                const auto decoded = state_->h2_decoder.decode(payload);
-                if (!decoded)
-                    co_return results;
-                response current(200, http_version::http_2);
-                if (received_headers[index])
-                    current = std::move(*results[index]);
-                for (const auto& field : *decoded)
+                const auto idx = found->second;
+                auto& st = streams[idx];
+                if (st.phase != h2_response_phase::completed &&
+                    st.phase != h2_response_phase::reset)
                 {
-                    if (field.name == ":status")
-                    {
-                        int status{};
-                        const auto [end, error] = std::from_chars(field.value.data(), field.value.data() + field.value.size(), status);
-                        if (error != std::errc{} || end != field.value.data() + field.value.size())
-                            co_return results;
-                        current.set_status(status);
-                    }
-                    else if (!field.name.starts_with(':'))
-                    {
-                        current.append_header(field.name, field.value);
-                    }
+                    st.upload_done = true;
+                    st.phase = h2_response_phase::reset;
+                    st.error = make_error_code(std::errc::connection_aborted);
+                    finish_stream(idx);
                 }
-                results[index] = std::move(current);
-                received_headers[index] = true;
-            }
-            else if (header->type == v2::frame_type::rst_stream)
-            {
-                results[index] = std::unexpected(make_error_code(std::errc::connection_aborted));
-            }
-            if ((header->flags & 0x1) != 0 && !completed[index])
-            {
-                if (!body_accs[index].empty() && results[index])
-                    results[index]->set_body_preserve_headers(std::move(body_accs[index]));
-                completed[index] = true;
-                --pending;
             }
         }
         else if (header->type == v2::frame_type::goaway)
         {
-            for (std::size_t i = 0; i < results.size(); ++i)
-                if (!completed[i])
-                    results[i] = std::unexpected(make_error_code(std::errc::connection_aborted));
+            fail_remaining(make_error_code(std::errc::connection_aborted));
             co_return results;
         }
+
+        input.erase(input.begin(), input.begin() + static_cast<std::ptrdiff_t>(required));
+
+        // Coalesce newly unblocked upload DATA frames with control frames.
+        h2_queue_pending_uploads(state_->h2_conn_send_window,
+            state_->h2_peer_max_frame_size, streams, ctrl_outbound);
         if (!ctrl_outbound.empty())
         {
             const auto ctrl_write = co_await write_data(
                 {reinterpret_cast<const char*>(ctrl_outbound.data()), ctrl_outbound.size()});
             if (!ctrl_write)
+            {
+                fail_remaining(ctrl_write.error());
                 co_return results;
+            }
         }
-        input.erase(input.begin(), input.begin() + static_cast<std::ptrdiff_t>(required));
     }
     co_return results;
 }
