@@ -483,6 +483,8 @@ private:
     // request headers do not allocate a new vector for every stream.
     header_map inline_request_headers_;
     header_map inline_request_trailers_;
+    http3_request inline_request_{};
+    std::vector<std::byte> inline_send_buf_{};
     http3_response inline_response_{};
     bool peer_control_stream_seen_{};
     bool peer_settings_seen_{};

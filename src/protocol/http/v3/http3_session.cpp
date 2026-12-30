@@ -1230,6 +1230,60 @@ auto http3_server_session::send_response(stream_id id, http_method method,
         co_return;
     }
 
+    if (response.static_headers && response.headers.empty() &&
+        response.trailers.empty() && response.pushes.empty() &&
+        !response.body_source && !response.shared_body &&
+        response.status == response.static_headers->status())
+    {
+        const auto hdr = response.static_headers->encoded();
+        const auto body_len = suppress_body ? std::size_t{0U} : response.body.size();
+        auto append_varint = [](std::vector<std::byte>& dst, std::uint64_t v)
+        {
+            if (v < 64ULL)
+            {
+                dst.push_back(static_cast<std::byte>(v));
+            }
+            else if (v < 16384ULL)
+            {
+                dst.push_back(static_cast<std::byte>(0x40U | ((v >> 8U) & 0x3fU)));
+                dst.push_back(static_cast<std::byte>(v & 0xffU));
+            }
+            else
+            {
+                dst.push_back(static_cast<std::byte>(0x80U | ((v >> 24U) & 0x3fU)));
+                dst.push_back(static_cast<std::byte>((v >> 16U) & 0xffU));
+                dst.push_back(static_cast<std::byte>((v >> 8U) & 0xffU));
+                dst.push_back(static_cast<std::byte>(v & 0xffU));
+            }
+        };
+        inline_send_buf_.clear();
+        inline_send_buf_.reserve(16U + hdr.size() + body_len);
+        inline_send_buf_.push_back(std::byte{0x01});
+        append_varint(inline_send_buf_, hdr.size());
+        inline_send_buf_.insert(inline_send_buf_.end(), hdr.begin(), hdr.end());
+        if (body_len != 0U)
+        {
+            inline_send_buf_.push_back(std::byte{0x00});
+            append_varint(inline_send_buf_, body_len);
+            const auto* bp = reinterpret_cast<const std::byte*>(response.body.data());
+            inline_send_buf_.insert(inline_send_buf_.end(), bp, bp + body_len);
+        }
+        auto sent = conn_.try_send_now(id, inline_send_buf_, {}, true);
+        if (!sent)
+        {
+            spawn_local(conn_.context(), respond_owned(
+                id, method, std::move(response)));
+            return;
+        }
+        if (!*sent)
+        {
+            spawn_local(conn_.context(), cancel_owned(id, 0U));
+            return;
+        }
+        inline_writes_pending_ = true;
+        finish_peer_stream(id, false);
+        return;
+    }
     const auto declared_length = response_declared_length(response);
     if (!declared_length)
     {
@@ -1587,18 +1641,17 @@ void http3_server_session::serve_peer_stream(stream_id id)
         hand_off(true);
         return;
     }
-    std::expected<http3_request, std::error_code> parsed;
+    std::expected<void, std::error_code> parsed;
     std::shared_ptr<channel<std::monostate>> qpack_waiter;
     {
         async_lock_guard header_guard{request_header_mutex_, std::adopt_lock};
-        parsed = request_from_frames(decoder_, wire_view, id,
-            completed_header_blocks(id), &inline_request_headers_,
-            &inline_request_trailers_);
+        parsed = request_from_frames_into(decoder_, wire_view, id,
+            completed_header_blocks(id), inline_request_);
         // Decoder acknowledgements are left pending: run() commits them for
         // the whole accept batch before it flushes the responses.
         if (!parsed && parsed.error() == std::make_error_code(std::errc::resource_unavailable_try_again))
             qpack_waiter = qpack_waiter_for(qpack_waiters_, id);
-        else
+        else if (!qpack_waiters_.empty())
             qpack_waiters_.erase(id);
     }
     if (!parsed)
@@ -1612,7 +1665,7 @@ void http3_server_session::serve_peer_stream(stream_id id)
         spawn_local(conn_.context(), close_owned(id, parsed.error()));
         return;
     }
-    http3_request* active_request = &*parsed;
+    http3_request* active_request = &inline_request_;
 
     ++active_streams_;
     if (active_request->body.size() > request_body_options_.max_bytes)
@@ -1632,14 +1685,7 @@ void http3_server_session::serve_peer_stream(stream_id id)
         response.prepared = nullptr;
     }
 
-    // The synchronous handler has returned, so no valid request reference can
-    // outlive this point. Keep the vector allocations for the next inline
-    // request while the remaining response path uses only the method.
     const auto method = active_request->method;
-    inline_request_headers_ = std::move(parsed->headers);
-    inline_request_headers_.clear();
-    inline_request_trailers_ = std::move(parsed->trailers);
-    inline_request_trailers_.clear();
 
     // The common response (no pushes, no body producer, a consistent
     // length) is encoded and committed here; anything else, or a lock or
@@ -1684,6 +1730,60 @@ void http3_server_session::serve_peer_stream(stream_id id)
         {
             spawn_local(conn_.context(), send_encoded_owned(
                 id, {}, {}, std::move(response.prepared_shared_wire)));
+            return;
+        }
+        if (!*sent)
+        {
+            spawn_local(conn_.context(), cancel_owned(id, 0U));
+            return;
+        }
+        inline_writes_pending_ = true;
+        finish_peer_stream(id, false);
+        return;
+    }
+    if (response.static_headers && response.headers.empty() &&
+        response.trailers.empty() && response.pushes.empty() &&
+        !response.body_source && !response.shared_body &&
+        response.status == response.static_headers->status())
+    {
+        const auto hdr = response.static_headers->encoded();
+        const auto body_len = suppress_body ? std::size_t{0U} : response.body.size();
+        auto append_varint = [](std::vector<std::byte>& dst, std::uint64_t v)
+        {
+            if (v < 64ULL)
+            {
+                dst.push_back(static_cast<std::byte>(v));
+            }
+            else if (v < 16384ULL)
+            {
+                dst.push_back(static_cast<std::byte>(0x40U | ((v >> 8U) & 0x3fU)));
+                dst.push_back(static_cast<std::byte>(v & 0xffU));
+            }
+            else
+            {
+                dst.push_back(static_cast<std::byte>(0x80U | ((v >> 24U) & 0x3fU)));
+                dst.push_back(static_cast<std::byte>((v >> 16U) & 0xffU));
+                dst.push_back(static_cast<std::byte>((v >> 8U) & 0xffU));
+                dst.push_back(static_cast<std::byte>(v & 0xffU));
+            }
+        };
+        inline_send_buf_.clear();
+        inline_send_buf_.reserve(16U + hdr.size() + body_len);
+        inline_send_buf_.push_back(std::byte{0x01});
+        append_varint(inline_send_buf_, hdr.size());
+        inline_send_buf_.insert(inline_send_buf_.end(), hdr.begin(), hdr.end());
+        if (body_len != 0U)
+        {
+            inline_send_buf_.push_back(std::byte{0x00});
+            append_varint(inline_send_buf_, body_len);
+            const auto* bp = reinterpret_cast<const std::byte*>(response.body.data());
+            inline_send_buf_.insert(inline_send_buf_.end(), bp, bp + body_len);
+        }
+        auto sent = conn_.try_send_now(id, inline_send_buf_, {}, true);
+        if (!sent)
+        {
+            spawn_local(conn_.context(), respond_owned(
+                id, method, std::move(response)));
             return;
         }
         if (!*sent)

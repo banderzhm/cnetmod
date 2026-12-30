@@ -275,6 +275,38 @@ namespace detail {
         return std::string{scratch};
     }
 
+    auto read_string_view(byte_view& in, std::string& scratch)
+        -> std::expected<std::string_view, std::error_code>
+    {
+        if (in.empty())
+            return std::unexpected(error());
+        const auto first = std::to_integer<std::uint8_t>(in.front());
+        const bool huffman = (first & 0x80U) != 0U;
+        std::uint64_t len = first & 0x7fU;
+        if (len < 0x7fU)
+        {
+            in = in.subspan(1U);
+        }
+        else
+        {
+            auto n = read_int(in, 7);
+            if (!n)
+                return std::unexpected(error());
+            len = *n;
+        }
+        if (len > in.size())
+            return std::unexpected(error());
+        const auto payload = in.first(static_cast<std::size_t>(len));
+        in = in.subspan(static_cast<std::size_t>(len));
+        if (huffman)
+        {
+            if (auto decoded = cnetmod::http::v2::huffman_decode(payload, scratch); !decoded)
+                return std::unexpected(decoded.error());
+            return std::string_view{scratch};
+        }
+        return std::string_view{reinterpret_cast<const char*>(payload.data()), payload.size()};
+    }
+
     auto read_string(byte_view& in) -> std::expected<std::string, std::error_code>
     {
         if (in.empty())
@@ -1060,46 +1092,66 @@ auto qpack_decoder::decode_each(byte_view in, qpack_header_sink sink,
     if (sink.consume == nullptr)
         return std::unexpected(std::make_error_code(std::errc::invalid_argument));
     const auto encoded = in;
-    auto encoded_ric = detail::read_int(in, 8);
-    if (in.empty())
-        return std::unexpected(detail::error());
-    const bool negative = (std::to_integer<std::uint8_t>(in.front()) & 0x80U) != 0U;
-    auto delta_base = detail::read_int(in, 7);
-    if (!encoded_ric || !delta_base)
-        return std::unexpected(detail::error());
-    auto required = detail::decode_required_insert_count(*encoded_ric, impl_->dynamic_table.insert_count, impl_->max_table_capacity);
-    if (!required)
-        return std::unexpected(required.error());
-    const auto base = negative ? (*required > *delta_base + 1U ? *required - *delta_base - 1U : 0U) : *required + *delta_base;
-    if (negative && *required <= *delta_base)
-        return std::unexpected(detail::error());
-    if (*required > impl_->dynamic_table.insert_count)
+    std::uint64_t required_val = 0U;
+    std::uint64_t base = 0U;
+    if (in.size() >= 2U && in[0] == std::byte{0} && in[1] == std::byte{0}) [[likely]]
     {
-        if (impl_->blocked_header_blocks.contains(stream_id) ||
-            impl_->blocked_header_blocks.size() >= impl_->max_blocked_streams)
+        in = in.subspan(2U);
+    }
+    else
+    {
+        auto encoded_ric = detail::read_int(in, 8);
+        if (in.empty())
             return std::unexpected(detail::error());
-        impl_->blocked_header_blocks.emplace(stream_id, byte_buffer{encoded.begin(), encoded.end()});
-        return std::unexpected(std::make_error_code(std::errc::resource_unavailable_try_again));
+        const bool negative = (std::to_integer<std::uint8_t>(in.front()) & 0x80U) != 0U;
+        auto delta_base = detail::read_int(in, 7);
+        if (!encoded_ric || !delta_base)
+            return std::unexpected(detail::error());
+        auto required = detail::decode_required_insert_count(*encoded_ric, impl_->dynamic_table.insert_count, impl_->max_table_capacity);
+        if (!required)
+            return std::unexpected(required.error());
+        required_val = *required;
+        base = negative ? (required_val > *delta_base + 1U ? required_val - *delta_base - 1U : 0U) : required_val + *delta_base;
+        if (negative && required_val <= *delta_base)
+            return std::unexpected(detail::error());
+        if (required_val > impl_->dynamic_table.insert_count)
+        {
+            if (impl_->blocked_header_blocks.contains(stream_id) ||
+                impl_->blocked_header_blocks.size() >= impl_->max_blocked_streams)
+                return std::unexpected(detail::error());
+            impl_->blocked_header_blocks.emplace(stream_id, byte_buffer{encoded.begin(), encoded.end()});
+            return std::unexpected(std::make_error_code(std::errc::resource_unavailable_try_again));
+        }
     }
     const auto emit = [&sink](header_field field)
         -> std::expected<void, std::error_code>
     {
         return sink.consume(sink.context, std::move(field));
     };
+    thread_local std::string view_scratch;
     while (!in.empty())
     {
         auto f = std::to_integer<std::uint8_t>(in.front());
         if (f & 0x80U)
         {
             const bool st = (f & 0x40U) != 0U;
-            auto i = detail::read_int(in, 6);
-            if (!i)
-                return std::unexpected(detail::error());
+            std::uint64_t idx = f & 0x3fU;
+            if (idx < 0x3fU) [[likely]]
+            {
+                in = in.subspan(1U);
+            }
+            else
+            {
+                auto i = detail::read_int(in, 6);
+                if (!i)
+                    return std::unexpected(detail::error());
+                idx = *i;
+            }
             if (st)
             {
-                if (*i >= detail::static_table.size())
+                if (idx >= detail::static_table.size())
                     return std::unexpected(detail::error());
-                const auto& field = detail::static_table[*i];
+                const auto& field = detail::static_table[idx];
                 const auto emitted = sink.consume_static
                     ? sink.consume_static(sink.context, field.name, field.value)
                     : emit({std::string{field.name}, std::string{field.value}});
@@ -1108,9 +1160,9 @@ auto qpack_decoder::decode_each(byte_view in, qpack_header_sink sink,
             }
             else
             {
-                if (*i > base)
+                if (idx > base)
                     return std::unexpected(detail::error());
-                const auto* entry = impl_->dynamic_table.by_absolute(base - *i);
+                const auto* entry = impl_->dynamic_table.by_absolute(base - idx);
                 if (entry == nullptr)
                     return std::unexpected(detail::error());
                 if (auto emitted = emit(entry->field); !emitted)
@@ -1120,30 +1172,55 @@ auto qpack_decoder::decode_each(byte_view in, qpack_header_sink sink,
         else if ((f & 0xc0U) == 0x40U)
         {
             const bool st = (f & 0x10U) != 0U;
-            auto i = detail::read_int(in, 4);
-            auto v = detail::read_string(in);
-            if (!i || !v)
-                return std::unexpected(detail::error());
-            if (st)
+            std::uint64_t idx = f & 0x0fU;
+            if (idx < 0x0fU) [[likely]]
             {
-                if (*i >= detail::static_table.size())
+                in = in.subspan(1U);
+            }
+            else
+            {
+                auto i = detail::read_int(in, 4);
+                if (!i)
                     return std::unexpected(detail::error());
-                const auto name = detail::static_table[*i].name;
-                const auto emitted = sink.consume_static_name
-                    ? sink.consume_static_name(sink.context, name, std::move(*v))
-                    : emit({std::string{name}, std::move(*v)});
-                if (!emitted)
+                idx = *i;
+            }
+            if (st && sink.consume_static_name_view != nullptr)
+            {
+                if (idx >= detail::static_table.size())
+                    return std::unexpected(detail::error());
+                auto v = detail::read_string_view(in, view_scratch);
+                if (!v)
+                    return std::unexpected(detail::error());
+                const auto name = detail::static_table[idx].name;
+                if (auto emitted = sink.consume_static_name_view(sink.context, name, *v); !emitted)
                     return std::unexpected(emitted.error());
             }
             else
             {
-                if (*i > base)
+                auto v = detail::read_string(in);
+                if (!v)
                     return std::unexpected(detail::error());
-                const auto* entry = impl_->dynamic_table.by_absolute(base - *i);
-                if (entry == nullptr)
-                    return std::unexpected(detail::error());
-                if (auto emitted = emit({entry->field.name, std::move(*v)}); !emitted)
-                    return std::unexpected(emitted.error());
+                if (st)
+                {
+                    if (idx >= detail::static_table.size())
+                        return std::unexpected(detail::error());
+                    const auto name = detail::static_table[idx].name;
+                    const auto emitted = sink.consume_static_name
+                        ? sink.consume_static_name(sink.context, name, std::move(*v))
+                        : emit({std::string{name}, std::move(*v)});
+                    if (!emitted)
+                        return std::unexpected(emitted.error());
+                }
+                else
+                {
+                    if (idx > base)
+                        return std::unexpected(detail::error());
+                    const auto* entry = impl_->dynamic_table.by_absolute(base - idx);
+                    if (entry == nullptr)
+                        return std::unexpected(detail::error());
+                    if (auto emitted = emit({entry->field.name, std::move(*v)}); !emitted)
+                        return std::unexpected(emitted.error());
+                }
             }
         }
         else if ((f & 0xe0U) == 0x20U)
@@ -1201,7 +1278,7 @@ auto qpack_decoder::decode_each(byte_view in, qpack_header_sink sink,
     // dynamic-table state. Static/literal-only blocks have Required Insert
     // Count zero; acknowledging them makes compliant encoders reject an
     // acknowledgement for a stream with no outstanding dynamic reference.
-    if (*required != 0U)
+    if (required_val != 0U)
         detail::append_int(impl_->pending_decoder_instructions, 0x80U, 7, stream_id);
     return {};
 }

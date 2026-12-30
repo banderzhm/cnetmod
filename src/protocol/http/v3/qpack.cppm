@@ -104,6 +104,8 @@ export struct qpack_header_sink
         std::string_view value) -> std::expected<void, std::error_code>{};
     auto (*consume_static_name)(void* context, std::string_view name,
         std::string&& value) -> std::expected<void, std::error_code>{};
+    auto (*consume_static_name_view)(void* context, std::string_view name,
+        std::string_view value) -> std::expected<void, std::error_code>{};
 };
 
 export class qpack_decoder

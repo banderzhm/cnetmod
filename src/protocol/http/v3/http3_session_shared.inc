@@ -493,23 +493,30 @@ namespace {
         {
             if (state.is_trailer || state.path_seen)
                 return std::unexpected(std::make_error_code(std::errc::protocol_error));
-            if (owned_value != nullptr || request.path != value)
-                request.path = take_value();
+            if (owned_value != nullptr)
+                request.path = std::move(*owned_value);
+            else
+                request.path.assign(value);
             state.path_seen = true;
         }
         else if (name == ":scheme")
         {
             if (state.is_trailer || state.scheme_seen)
                 return std::unexpected(std::make_error_code(std::errc::protocol_error));
-            if (owned_value != nullptr || request.scheme != value)
-                request.scheme = take_value();
+            if (owned_value != nullptr)
+                request.scheme = std::move(*owned_value);
+            else
+                request.scheme.assign(value);
             state.scheme_seen = true;
         }
         else if (name == ":authority")
         {
             if (state.is_trailer || state.authority_seen)
                 return std::unexpected(std::make_error_code(std::errc::protocol_error));
-            request.host = take_value();
+            if (owned_value != nullptr)
+                request.host = std::move(*owned_value);
+            else
+                request.host.assign(value);
             state.authority_seen = true;
         }
         else if (name == ":protocol")
@@ -663,22 +670,21 @@ namespace {
         return response;
     }
 
-    auto request_from_frames(qpack_decoder& decoder, byte_view wire,
+    auto request_from_frames_into(qpack_decoder& decoder, byte_view wire,
         stream_id id, std::deque<std::vector<header_field>>& completed_headers,
-        header_map* recycled_headers, header_map* recycled_trailers)
-        -> std::expected<http3_request, std::error_code>
+        http3_request& request) -> std::expected<void, std::error_code>
     {
-        http3_request request;
-        if (recycled_headers != nullptr)
-        {
-            request.headers = std::move(*recycled_headers);
-            request.headers.clear();
-        }
-        if (recycled_trailers != nullptr)
-        {
-            request.trailers = std::move(*recycled_trailers);
-            request.trailers.clear();
-        }
+        request.method = http_method::GET;
+        request.path.clear();
+        request.scheme.clear();
+        request.host.clear();
+        request.port = 0U;
+        request.protocol.clear();
+        request.version = http_version::http_3;
+        request.headers.clear();
+        request.trailers.clear();
+        request.body.clear();
+        request.priority = {};
         request.request_stream = id;
         bool headers_seen{};
         bool trailers_seen{};
@@ -689,6 +695,74 @@ namespace {
         std::size_t offset{};
         while (offset < wire.size())
         {
+            const auto b0 = std::to_integer<std::uint8_t>(wire[offset]);
+            if ((b0 == 0x01U || b0 == 0x00U) && offset + 2U <= wire.size())
+            {
+                const auto b1 = std::to_integer<std::uint8_t>(wire[offset + 1U]);
+                std::size_t header_len = 0U;
+                std::size_t payload_len = 0U;
+                if ((b1 & 0xc0U) == 0x00U)
+                {
+                    header_len = 2U;
+                    payload_len = b1;
+                }
+                else if ((b1 & 0xc0U) == 0x40U && offset + 3U <= wire.size())
+                {
+                    header_len = 3U;
+                    payload_len = (static_cast<std::size_t>(b1 & 0x3fU) << 8U) |
+                        std::to_integer<std::uint8_t>(wire[offset + 2U]);
+                }
+                if (header_len != 0U && offset + header_len + payload_len <= wire.size())
+                {
+                    const auto payload = wire.subspan(offset + header_len, payload_len);
+                    offset += header_len + payload_len;
+                    if (b0 == 0x01U)
+                    {
+                        if (trailers_seen)
+                            return std::unexpected(std::make_error_code(std::errc::protocol_error));
+                        const auto is_trailer = headers_seen;
+                        request_header_state header_state{request, is_trailer,
+                            method_seen, scheme_seen, path_seen, authority_seen};
+                        std::expected<void, std::error_code> consumed;
+                        if (!completed_headers.empty())
+                        {
+                            auto fields = std::move(completed_headers.front());
+                            completed_headers.pop_front();
+                            for (auto& field : fields)
+                            {
+                                consumed = consume_request_header(&header_state, std::move(field));
+                                if (!consumed)
+                                    break;
+                            }
+                        }
+                        else
+                        {
+                            consumed = decoder.decode_each(payload,
+                                qpack_header_sink{
+                                    .context = &header_state,
+                                    .consume = consume_request_header,
+                                    .consume_static = consume_request_static_header,
+                                    .consume_static_name = consume_request_static_name,
+                                    .consume_static_name_view = consume_request_static_header,
+                                },
+                                id);
+                        }
+                        if (!consumed)
+                            return std::unexpected(consumed.error());
+                        if (is_trailer)
+                            trailers_seen = true;
+                        headers_seen = true;
+                        continue;
+                    }
+                    else
+                    {
+                        if (!headers_seen || trailers_seen)
+                            return std::unexpected(std::make_error_code(std::errc::protocol_error));
+                        request.body.append(::utils::conv::to_string_view(payload));
+                        continue;
+                    }
+                }
+            }
             auto decoded = decode_http3_frame(wire.subspan(offset));
             if (!decoded)
                 return std::unexpected(decoded.error());
@@ -721,13 +795,12 @@ namespace {
                             .consume = consume_request_header,
                             .consume_static = consume_request_static_header,
                             .consume_static_name = consume_request_static_name,
+                            .consume_static_name_view = consume_request_static_header,
                         },
                         id);
                 }
                 if (!consumed)
-                {
                     return std::unexpected(consumed.error());
-                }
                 if (is_trailer)
                     trailers_seen = true;
                 headers_seen = true;
@@ -747,6 +820,27 @@ namespace {
             return std::unexpected(std::make_error_code(std::errc::protocol_error));
         if (!request.protocol.empty() && request.method != http_method::CONNECT)
             return std::unexpected(std::make_error_code(std::errc::protocol_error));
+        return {};
+    }
+
+    auto request_from_frames(qpack_decoder& decoder, byte_view wire,
+        stream_id id, std::deque<std::vector<header_field>>& completed_headers,
+        header_map* recycled_headers, header_map* recycled_trailers)
+        -> std::expected<http3_request, std::error_code>
+    {
+        http3_request request;
+        if (recycled_headers != nullptr)
+        {
+            request.headers = std::move(*recycled_headers);
+            request.headers.clear();
+        }
+        if (recycled_trailers != nullptr)
+        {
+            request.trailers = std::move(*recycled_trailers);
+            request.trailers.clear();
+        }
+        if (auto ok = request_from_frames_into(decoder, wire, id, completed_headers, request); !ok)
+            return std::unexpected(ok.error());
         return request;
     }
 
