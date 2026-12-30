@@ -8,6 +8,8 @@ import std;
 
 import cnetmod.protocol.http;
 import cnetmod.coro.task;
+import cnetmod.coro.generator;
+import cnetmod.protocol.grpc.streaming;
 import cnetmod.coro.cancel;
 import cnetmod.protocol.http.semantics;
 import cnetmod.protocol.http.v2.session;
@@ -125,16 +127,22 @@ namespace {
         return std::move(*frames);
     }
 
+    auto receive_options(compression_algorithm encoding, const server_options& options)
+        -> codec_options
+    {
+        const bool accepted = (options.accept_gzip && encoding == compression_algorithm::gzip) ||
+            (options.accept_zstd && encoding == compression_algorithm::zstd && compression_supported(encoding)) ||
+            (options.accept_brotli && encoding == compression_algorithm::brotli && compression_supported(encoding));
+        return {.compression = encoding, .accept_compressed = accepted,
+            .max_message_bytes = options.max_receive_message_bytes};
+    }
+
     auto messages_from_frames(const std::vector<message_frame>& frames,
         compression_algorithm encoding,
         const server_options& options)
         -> std::expected<std::vector<byte_buffer>, status>
     {
-        return frames_to_messages(frames, codec_options{
-                                              .compression = encoding,
-                                              .accept_compressed = (options.accept_gzip && encoding == compression_algorithm::gzip) || (options.accept_zstd && encoding == compression_algorithm::zstd && compression_supported(compression_algorithm::zstd)) || (options.accept_brotli && encoding == compression_algorithm::brotli && compression_supported(compression_algorithm::brotli)),
-                                              .max_message_bytes = options.max_receive_message_bytes,
-                                          });
+        return frames_to_messages(frames, receive_options(encoding, options));
     }
 
     template <typename Request>
@@ -288,6 +296,101 @@ namespace {
         return resp;
     }
 
+    // The body producer outlives request_context. Keep the request channel,
+    // admission lease and generator together until trailers or cancellation.
+    struct duplex_call
+    {
+        std::shared_ptr<http::request_body_stream> input;
+        call_context call;
+        std::optional<governance::call_guard> guard;
+        message_stream_decoder decoder;
+        message_stream_encoder encoder;
+        std::size_t send_limit;
+        duplex_handler handler;
+        std::vector<byte_buffer> pending;
+        std::size_t index{};
+        status terminal;
+        stream_reader read = [this] { return receive(); };
+        response_stream replies;
+
+        auto receive() -> task<std::expected<std::optional<byte_buffer>, status>>
+        {
+            while (terminal.ok())
+            {
+                if (call.deadline_exceeded())
+                {
+                    terminal = grpc_error(status_code::deadline_exceeded, "grpc deadline exceeded");
+                    break;
+                }
+                if (index < pending.size())
+                    co_return std::optional<byte_buffer>{std::move(pending[index++])};
+                auto chunk = co_await input->receive();
+                if (!chunk)
+                {
+                    if (input->error())
+                        terminal = grpc_error(status_code::cancelled, "request stream closed");
+                    else if (decoder.buffered_bytes())
+                        terminal = grpc_error(status_code::invalid_argument, "truncated grpc message");
+                    else
+                        co_return std::optional<byte_buffer>{};
+                    break;
+                }
+                auto decoded = decoder.feed(*chunk);
+                if (!decoded)
+                {
+                    terminal = std::move(decoded.error());
+                    break;
+                }
+                pending = std::move(*decoded);
+                index = 0;
+            }
+            co_return std::unexpected(terminal);
+        }
+
+        auto next(cancel_token& token) -> task<std::optional<http::request_body_chunk>>
+        {
+            try
+            {
+                if (token.is_cancelled() || input->error())
+                    terminal = grpc_error(status_code::cancelled, "request stream closed");
+                if (terminal.ok() && !call.deadline_exceeded())
+                {
+                    auto item = co_await replies.next();
+                    if (item && terminal.ok() && !call.deadline_exceeded())
+                    {
+                        if (!*item)
+                            terminal = std::move(item->error());
+                        else if ((*item)->size() > send_limit)
+                            terminal = grpc_error(status_code::resource_exhausted, "response exceeds send limit");
+                        else
+                        {
+                            auto frame = encoder.encode(**item);
+                            if (frame)
+                                co_return http::request_body_chunk{frame->begin(), frame->end()};
+                            terminal = std::move(frame.error());
+                        }
+                    }
+                }
+            }
+            catch (...)
+            {
+                terminal = grpc_error(status_code::internal, "stream handler failed");
+            }
+            terminal = status_or_deadline(std::move(terminal), call);
+            if (guard)
+                guard->complete(terminal, call.started);
+            co_return std::nullopt;
+        }
+
+        auto trailers() const -> http::response_body_source::trailer_fields
+        {
+            auto response = make_status_response(terminal);
+            http::response_body_source::trailer_fields fields;
+            for (const auto& [name, value] : response.trailers())
+                fields.emplace_back(name, value);
+            return fields;
+        }
+    };
 } // namespace
 
 auto service_router::key(std::string_view service, std::string_view method) -> std::string
@@ -356,6 +459,56 @@ void service_router::add_bidi_streaming(std::string service, std::string method,
         .kind = call_kind::bidi_streaming,
         .streaming = std::move(handler),
     };
+}
+
+void service_router::add_client_streaming(std::string service, std::string method, client_stream_handler handler)
+{
+    methods_[key(service, method)] = method_entry{
+        .kind = call_kind::client_streaming,
+        .duplex = [fn = std::move(handler)](stream_reader& read, const call_context& ctx) -> response_stream {
+            auto reply = co_await fn(read, ctx);
+            co_yield std::move(reply);
+        }};
+}
+
+void service_router::add_server_streaming(std::string service, std::string method, server_response_handler handler)
+{
+    methods_[key(service, method)] = method_entry{
+        .kind = call_kind::server_streaming,
+        .duplex = [fn = std::move(handler)](stream_reader& read, const call_context& ctx) -> response_stream {
+            auto first = co_await read();
+            if (!first) { co_yield std::unexpected(first.error()); co_return; }
+            if (*first)
+            {
+                auto end = co_await read();
+                if (!end) { co_yield std::unexpected(end.error()); co_return; }
+                if (!*end)
+                {
+                    auto replies = fn(**first, ctx);
+                    while (auto reply = co_await replies.next()) co_yield std::move(*reply);
+                    co_return;
+                }
+            }
+            co_yield std::unexpected(grpc_error(status_code::invalid_argument, "expected one request"));
+        }};
+}
+
+void service_router::add_bidi_streaming(std::string service, std::string method, duplex_handler handler)
+{
+    add_duplex(std::move(service), std::move(method), std::move(handler));
+}
+
+void service_router::add_duplex(std::string service, std::string method, duplex_handler handler)
+{
+    methods_[key(service, method)] = method_entry{
+        .kind = call_kind::bidi_streaming, .duplex = std::move(handler)};
+}
+
+void service_router::mount_duplex(http::router& routes) const
+{
+    for (const auto& [path, method] : methods_)
+        if (method.duplex)
+            routes.stream_post(path, make_http_handler());
 }
 
 auto service_router::find(std::string_view path) const -> const method_entry*
@@ -442,6 +595,40 @@ auto service_router::make_http_handler() const -> http::handler_fn
         {
             ctx.resp() = make_status_response(grpc_error(
                 status_code::unimplemented, "grpc method is not registered"));
+            co_return;
+        }
+
+        if (method->duplex)
+        {
+            if (auto valid = validate_request(ctx, call, 0, options_); !valid)
+            {
+                complete_governance(valid.error());
+                ctx.resp() = make_status_response(valid.error());
+                co_return;
+            }
+            if (!ctx.has_body_stream())
+            {
+                auto error = grpc_error(status_code::failed_precondition, "mount duplex routes with stream_post");
+                complete_governance(error);
+                ctx.resp() = make_status_response(error);
+                co_return;
+            }
+            const auto compression = select_response_compression(ctx, options_);
+            auto state = std::shared_ptr<duplex_call>(new duplex_call{
+                .input = ctx.share_body_stream(), .call = std::move(call),
+                .guard = std::move(governance_guard),
+                .decoder = message_stream_decoder(receive_options(*request_encoding, options_)),
+                .encoder = message_stream_encoder(compression),
+                .send_limit = options_.max_send_message_bytes, .handler = method->duplex});
+            state->replies = state->handler(state->read, state->call);
+            auto source = std::make_shared<http::response_body_source>(
+                [state](cancel_token& token) { return state->next(token); });
+            source->final_trailers = [state] { return state->trailers(); };
+            ctx.resp().set_status(http::status::ok);
+            ctx.resp().set_header("Content-Type", "application/grpc");
+            if (compression != compression_algorithm::identity)
+                ctx.resp().set_header("grpc-encoding", std::string(compression_name(compression)));
+            ctx.resp().set_body_source(std::move(source));
             co_return;
         }
 

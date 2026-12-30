@@ -125,6 +125,9 @@ export auto async_write_all(io_context& ctx, socket& sock, const_buffer buf,
 export auto async_write_gather_all(io_context& ctx, socket& sock,
     std::span<const const_buffer> buffers)
     -> task<std::expected<void, std::error_code>>;
+export auto async_write_gather_all(io_context& ctx, socket& sock,
+    std::span<const const_buffer> buffers, cancel_token& token)
+    -> task<std::expected<void, std::error_code>>;
 
 #ifdef CNETMOD_HAS_IO_URING
 auto async_write_all_low_latency(

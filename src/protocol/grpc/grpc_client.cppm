@@ -13,6 +13,7 @@ import cnetmod.coro.cancel;
 import cnetmod.coro.generator;
 import cnetmod.protocol.http.middleware.tracing;
 import cnetmod.protocol.grpc.types;
+import cnetmod.protocol.grpc.streaming;
 
 namespace cnetmod::grpc {
 
@@ -73,6 +74,11 @@ public:
     [[nodiscard]] auto bidi_streaming(streaming_request req)
         -> task<std::expected<streaming_response, status>>;
 
+    /// Yield requests and await replies in any order. Returning half-closes
+    /// the upload. Unread replies are returned with the final status.
+    [[nodiscard]] auto duplex(streaming_request req, duplex_handler handler,
+        cnetmod::cancel_token& token) -> task<std::expected<streaming_response, status>>;
+
     /// Pull-based C++23 async_generator over gRPC server-streaming messages.
     [[nodiscard]] auto server_stream_messages(unary_request req)
         -> async_generator<std::expected<byte_buffer, status>>;
@@ -87,7 +93,7 @@ private:
     [[nodiscard]] auto send_streaming(streaming_request req)
         -> task<std::expected<streaming_response, status>>;
     [[nodiscard]] auto send_streaming(streaming_request req,
-        cnetmod::cancel_token& token)
+        cnetmod::cancel_token& token, duplex_handler handler = {})
         -> task<std::expected<streaming_response, status>>;
 
     http::client http_;

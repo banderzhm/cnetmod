@@ -513,6 +513,11 @@ auto request_context::has_body_stream() const noexcept -> bool
     return body_stream_ != nullptr;
 }
 
+auto request_context::share_body_stream() const noexcept -> std::shared_ptr<request_body_stream>
+{
+    return body_stream_;
+}
+
 auto request_context::receive_body_chunk()
     -> task<std::optional<request_body_chunk>>
 {

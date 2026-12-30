@@ -259,6 +259,12 @@ export struct endpoint_name
     std::string value;
 };
 
+export struct stream_post_target { std::string path; };
+export struct stream_post_dispatch
+{
+    std::function<task<response>(std::string)> invoke;
+};
+
 export struct route_params
 {
     struct inline_param
@@ -333,6 +339,8 @@ public:
         -> std::span<const request_header_view>;
     [[nodiscard]] auto body() const -> std::string_view;
     [[nodiscard]] auto has_body_stream() const noexcept -> bool;
+    /// Keep a streaming request alive while a pull-based response consumes it.
+    [[nodiscard]] auto share_body_stream() const noexcept -> std::shared_ptr<request_body_stream>;
     [[nodiscard]] auto receive_body_chunk()
         -> task<std::optional<request_body_chunk>>;
     [[nodiscard]] auto read_full_body() -> task<std::string_view>;

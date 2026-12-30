@@ -228,6 +228,9 @@ private:
     validate_headers(std::span<const header_field> fields) const
         -> std::error_code;
     [[nodiscard]] auto dispatch_ready() -> cnetmod::task<void>;
+    void finish_response(std::uint32_t stream_id);
+    std::array<std::uint32_t, 128> early_resets_{};
+    std::size_t next_reset_{};
     void start_streaming_request(std::uint32_t stream_id);
     auto start_response_write(std::uint32_t stream_id, server_response response) -> bool;
     [[nodiscard]] auto write_response(std::uint32_t stream_id,

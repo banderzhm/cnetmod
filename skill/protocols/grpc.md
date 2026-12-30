@@ -11,7 +11,7 @@
 
 - 我要做 gRPC 服务端 → [看这里](#场景1grpc-服务端)
 - 我要做 gRPC 客户端 → [看这里](#场景2grpc-客户端)
-- 我要做流式调用 → [看这里](#场景2grpc-客户端)
+- 我要让客户端和服务端边发边收 → [双向交互](#双向交互)
 - 我要做认证拦截器 → [看这里](#场景3拦截器)
 - 我要做服务治理 → [看这里](#场景4governance-治理)
 
@@ -563,6 +563,42 @@ int main() {
 ## 参考示例
 
 - `examples/grpc/security_interceptor.cpp` — mTLS + Bearer Token 拦截器
+
+## 双向交互
+
+需要在请求端结束发送前收到回复时，服务端使用 `add_duplex`，客户端使用 `client::duplex`。`add_bidi_streaming` 的 `duplex_handler` 重载同样支持逐条收发。原有接收消息数组的重载和 `bidi_stream_messages` 保留整批处理语义。两种接口可以挂在同一个 HTTP/2 服务上。
+
+```cpp
+namespace grpc = cnetmod::grpc;
+
+auto echo(grpc::stream_reader& read, const grpc::call_context&)
+    -> grpc::response_stream
+{
+    for (;;) {
+        auto message = co_await read();
+        if (!message) {
+            co_yield std::unexpected(message.error());
+            co_return;
+        }
+        if (!*message)
+            co_return;
+        co_yield std::move(**message);
+    }
+}
+
+// 在安装通配路由之前，为每个双向方法挂载精确的流式 POST 路由。
+grpc_router.add_duplex("example.Echo", "Chat", echo);
+grpc_router.mount_streaming(routes);
+routes.any("/*path", grpc_router.make_http_handler());
+```
+
+这里的 echo 原样返回消息，适用于请求和响应采用相同 protobuf 结构的场景。每次 `read()` 只读一条消息。空 optional 代表对方结束发送，空消息仍是有效消息。读取器和上下文仅在本次调用有效，同一时间只能发起一次读取。框架在 HTTP/2 流控窗口允许时发送数据，并在流结束时写入最终状态。
+
+客户端设置 `http_version_preference::http2_only`，将生成器交给 `co_await client.duplex(std::move(req), handler, token)`。`req.messages` 要留空。生成器用 `co_yield` 发消息，用 `co_await read()` 接回复，返回时关闭发送方向。尚未读取的回复归入结果的 `messages`。客户端双向调用只声明接受 identity 响应编码。消息大小限制按单条计算，HTTP 请求体仍有累计上限。
+
+客户端流用 `add_client_streaming` 的 `client_stream_handler` 重载逐条读取，最终返回一个结果。服务端流用 `add_server_streaming` 的 `server_response_handler` 重载，确认收到一条请求和发送结束信号后，再逐条生成回复。统一用 `mount_streaming` 挂载这三类流式处理器。
+
+完整可执行示例见 [服务端](../../testing/grpc/grpc_interop_server.cpp) 和 [客户端](../../testing/grpc/grpc_interop_client.cpp)。跨进程测试可通过环境变量 `CNETMOD_TEST_GRPC_BACKEND` 指定 `iocp`、`kqueue`、`epoll` 或 `io_uring`。Linux 测试 epoll 时单独配置 `-DCNETMOD_HAS_IO_URING=OFF`。显式指定未编译的后端会使测试失败。
 
 ## `async_generator` 流式 RPC 消费
 

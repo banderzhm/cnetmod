@@ -5,10 +5,19 @@ module;
 export module cnetmod.protocol.grpc.streaming;
 
 import std;
+import cnetmod.coro.generator;
+import cnetmod.coro.task;
 import cnetmod.protocol.grpc.types;
 import cnetmod.protocol.grpc.codec;
 
 namespace cnetmod::grpc {
+
+/// A read returns one decoded message, EOF, or the terminal RPC status.
+/// Only one read may be outstanding. The reader and context are call-scoped.
+export using stream_reader =
+    std::function<task<std::expected<std::optional<byte_buffer>, status>>()>;
+export using response_stream = async_generator<std::expected<byte_buffer, status>>;
+export using duplex_handler = std::function<response_stream(stream_reader&, const call_context&)>;
 
 export class message_stream_decoder
 {

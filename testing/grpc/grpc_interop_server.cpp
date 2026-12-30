@@ -8,6 +8,8 @@ import cnetmod.coro.task;
 import cnetmod.coro.spawn;
 import cnetmod.protocol.http;
 import cnetmod.protocol.grpc;
+import cnetmod.coro.generator;
+#include "grpc_test_context.hpp"
 
 namespace cn = cnetmod;
 namespace grpc = cnetmod::grpc;
@@ -37,9 +39,24 @@ static auto say_handler(std::span<const std::byte> payload,
   co_return out;
 }
 
+static auto chat_handler(grpc::stream_reader& read, const grpc::call_context& call)
+    -> grpc::response_stream {
+  for (;;) {
+    auto input = co_await read();
+    if (!input) {
+      co_yield std::unexpected(input.error());
+      co_return;
+    }
+    if (!*input)
+      co_return;
+    auto reply = co_await say_handler(**input, call);
+    co_yield std::move(reply);
+  }
+}
+
 int main(int argc, char **argv) {
-  if (argc != 2) {
-    std::println(stderr, "usage: grpc_interop_server <port>");
+  if (argc != 2 && argc != 3) {
+    std::println(stderr, "usage: grpc_interop_server <port> [backend]");
     return 2;
   }
 
@@ -54,7 +71,8 @@ int main(int argc, char **argv) {
   }
 
   cn::net_init net;
-  auto ctx = cn::make_io_context();
+  auto ctx = test_context(argc == 3 ? argv[2] : "");
+  if (!ctx) return 2;
 
   grpc::service_router grpc_router;
   grpc_router.add_unary("cnetmod.testing.grpc.EchoService", "Say", say_handler);
@@ -67,6 +85,23 @@ int main(int argc, char **argv) {
       {"cnetmod.testing.grpc.EchoService", "grpc.health.v1.Health"});
 
   cn::http::router router;
+  grpc_router.add_bidi_streaming("cnetmod.testing.grpc.EchoService", "Chat", chat_handler);
+  grpc_router.add_client_streaming("cnetmod.testing.grpc.EchoService", "Collect",
+      [](grpc::stream_reader& read, const grpc::call_context&)
+          -> cn::task<std::expected<grpc::byte_buffer, grpc::status>> {
+        grpc::byte_buffer result;
+        for (;;) {
+          auto part = co_await read();
+          if (!part) co_return std::unexpected(part.error());
+          if (!*part) co_return result;
+          result.insert(result.end(), (**part).begin(), (**part).end());
+        }
+      });
+  grpc_router.add_server_streaming("cnetmod.testing.grpc.EchoService", "Watch",
+      [](std::span<const std::byte> raw, const grpc::call_context&) -> grpc::response_stream {
+        for (int i = 0; i < 3; ++i) co_yield grpc::byte_buffer(raw.begin(), raw.end());
+      });
+  grpc_router.mount_streaming(router);
   router.any("/*path", grpc_router.make_http_handler());
 
   cn::http::server server(*ctx);

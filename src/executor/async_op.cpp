@@ -260,10 +260,12 @@ auto async_write_all(io_context& ctx, socket& sock, const_buffer buf,
     co_return {};
 }
 
-auto async_write_gather_all(io_context& ctx, socket& sock,
-    std::span<const const_buffer> buffers)
+static auto async_write_gather_impl(io_context& ctx, socket& sock,
+    std::span<const const_buffer> buffers, cancel_token* token)
     -> task<std::expected<void, std::error_code>>
 {
+    if (token && token->is_cancelled())
+        co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
     std::size_t index{};
     std::size_t offset{};
 #ifdef CNETMOD_PLATFORM_LINUX
@@ -289,13 +291,29 @@ auto async_write_gather_all(io_context& ctx, socket& sock,
         const auto& buffer = buffers[index];
         if (offset >= buffer.size)
             continue;
-        const auto result = co_await async_write_all(ctx, sock,
-            const_buffer{static_cast<const std::byte*>(buffer.data) + offset,
-                buffer.size - offset});
+        const const_buffer remaining{static_cast<const std::byte*>(buffer.data) + offset,
+            buffer.size - offset};
+        auto write = token ? async_write_all(ctx, sock, remaining, *token)
+                           : async_write_all(ctx, sock, remaining);
+        const auto result = co_await std::move(write);
         if (!result)
             co_return result;
     }
     co_return std::expected<void, std::error_code>{};
+}
+
+auto async_write_gather_all(io_context& ctx, socket& sock,
+    std::span<const const_buffer> buffers)
+    -> task<std::expected<void, std::error_code>>
+{
+    return async_write_gather_impl(ctx, sock, buffers, nullptr);
+}
+
+auto async_write_gather_all(io_context& ctx, socket& sock,
+    std::span<const const_buffer> buffers, cancel_token& token)
+    -> task<std::expected<void, std::error_code>>
+{
+    return async_write_gather_impl(ctx, sock, buffers, &token);
 }
 
 auto async_file_read_pipeline(io_context& ctx, file& source,

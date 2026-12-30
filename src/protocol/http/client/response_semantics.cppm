@@ -81,6 +81,7 @@ public:
     {
         resp_ = response(200, version);
         body_acc_.clear();
+        consumed_bytes_ = 0;
         is_head_request_ = is_head_request;
         max_body_bytes_ = max_body_bytes;
         phase_ = client_response_phase::informational;
@@ -247,7 +248,7 @@ public:
             if (forbids_body())
                 return std::unexpected(make_error_code(std::errc::protocol_error));
             if (max_body_bytes_ != 0U &&
-                (chunk.size() > max_body_bytes_ || body_acc_.size() > max_body_bytes_ - chunk.size()))
+                (chunk.size() > max_body_bytes_ || consumed_bytes_ + body_acc_.size() > max_body_bytes_ - chunk.size()))
                 return std::unexpected(make_error_code(std::errc::message_size));
             body_acc_.append(chunk);
         }
@@ -269,6 +270,14 @@ public:
         phase_ = client_response_phase::completed;
     }
 
+    /// Transfer only DATA already consumed by an interactive producer.
+    /// Finalized bytes remain in the returned response.
+    [[nodiscard]] auto take_pending_data() -> std::string
+    {
+        consumed_bytes_ += body_acc_.size();
+        return std::exchange(body_acc_, {});
+    }
+
     [[nodiscard]] auto take_response() -> response
     {
         return std::move(resp_);
@@ -277,6 +286,7 @@ public:
 private:
     response resp_;
     std::string body_acc_;
+    std::size_t consumed_bytes_{};
     bool is_head_request_ = false;
     std::size_t max_body_bytes_ = 0U;
     client_response_phase phase_ = client_response_phase::informational;

@@ -607,7 +607,7 @@ void session::queue_response(std::uint32_t stream_id, server_response& response,
     if (queue_response_data(stream_id, response, offset, detached))
     {
         if (!detached)
-            streams_.erase(stream_id);
+            finish_response(stream_id);
     }
     else
     {
@@ -701,13 +701,33 @@ auto session::queue_response_trailers(std::uint32_t stream_id, const server_resp
     return {};
 }
 
+void session::finish_response(std::uint32_t stream_id)
+{
+    auto found = streams_.find(stream_id);
+    if (found == streams_.end()) return;
+    if (auto body = found->second.body_stream())
+    {
+        // Return connection credit even when middleware rejected the request.
+        while (body->try_receive()) {}
+        if (found->second.state() == stream_state::open)
+        {
+            // RFC 9113 section 8.1. Stop the upload after END_STREAM. A
+            // bounded history distinguishes in-flight DATA from idle streams.
+            early_resets_[next_reset_++ % early_resets_.size()] = stream_id;
+            constexpr std::array<std::byte, 4> no_error{};
+            queue_frame({.type = frame_type::rst_stream, .stream_id = stream_id}, no_error);
+        }
+    }
+    streams_.erase(found);
+}
+
 void session::drain_pending_responses()
 {
     for (auto it = pending_responses_.begin(); it != pending_responses_.end();)
     {
         if (queue_response_data(it->first, it->second.response, it->second.offset))
         {
-            streams_.erase(it->first);
+            finish_response(it->first);
             it = pending_responses_.erase(it);
         }
         else
@@ -974,6 +994,13 @@ auto session::write_response(std::uint32_t stream_id,
         {
             co_await writer_mutex_.lock();
             cnetmod::async_lock_guard guard{writer_mutex_, std::adopt_lock};
+            if (!streams_.contains(stream_id))
+                co_return std::expected<void, std::error_code>{};
+            if (response.body_source->final_trailers)
+            {
+                for (auto& [name, value] : response.body_source->final_trailers())
+                    response.trailers.push_back({std::move(name), std::move(value)});
+            }
             if (response.trailers.empty() && response.static_trailers.empty())
                 queue_frame({.type = frame_type::data,
                                 .flags = flag_end_stream,
@@ -985,11 +1012,11 @@ auto session::write_response(std::uint32_t stream_id,
                 if (!trailers)
                     co_return std::unexpected(trailers.error());
             }
+            finish_response(stream_id);
             auto written = co_await write_outbound_locked();
             if (!written)
                 co_return written;
         }
-        streams_.erase(stream_id);
         co_return std::expected<void, std::error_code>{};
     }
     co_await writer_mutex_.lock();
@@ -1664,6 +1691,14 @@ auto session::process_frame(frame_header header,
     if (header.type == frame_type::data)
     {
         auto it = streams_.find(header.stream_id);
+        if (it == streams_.end() && header.stream_id != 0 &&
+            payload.size() <= static_cast<std::size_t>(std::max(receive_window_, 0)) &&
+            std::ranges::contains(early_resets_, header.stream_id))
+        {
+            receive_window_ -= static_cast<std::int32_t>(payload.size());
+            schedule_flow_credit(header.stream_id, payload.size());
+            return {};
+        }
         if (it != streams_.end() && borrowed_streaming_handler_ &&
             !it->second.body_stream())
         {
@@ -1740,8 +1775,11 @@ auto session::process_frame(frame_header header,
             return std::unexpected(std::make_error_code(std::errc::protocol_error));
         if (auto found = streams_.find(header.stream_id);
             found != streams_.end() && found->second.body_stream())
-            found->second.body_stream()->fail(
-                std::make_error_code(std::errc::operation_canceled));
+        {
+            auto body = found->second.body_stream();
+            body->fail(std::make_error_code(std::errc::operation_canceled));
+            while (body->try_receive()) {}
+        }
         streams_.erase(header.stream_id);
         pending_responses_.erase(header.stream_id);
         std::erase_if(ready_requests_, [&](const ready_request& ready)

@@ -731,6 +731,28 @@ auto client::send_http2(const request& req, cancel_token& token)
 
     if (const auto& source = req.body_source())
     {
+        // Use the existing frame driver: uploads and replies share HPACK,
+        // flow-control windows and one outstanding read on every backend.
+        request_body_source::response_pull pull;
+        if (source->duplex)
+        {
+            pull = [&]() -> task<request_body_source::pull_result>
+            {
+                for (;;)
+                {
+                    if (stream.response_state.phase() == detail::client_response_phase::reset)
+                        co_return std::unexpected(stream.response_state.error());
+                    auto data = stream.response_state.take_pending_data();
+                    if (!data.empty())
+                        co_return std::optional<std::string>{std::move(data)};
+                    if (stream.is_terminal())
+                        co_return std::optional<std::string>{};
+                    auto step = co_await driver.step_frame(single_span, nullptr, &token);
+                    if (!step)
+                        co_return std::unexpected(step.error());
+                }
+            };
+        }
         const auto expected_length = source->content_length();
         std::uint64_t sent_length = 0;
         for (;;)
@@ -742,7 +764,10 @@ auto client::send_http2(const request& req, cancel_token& token)
             }
             if (stream.response_state.phase() == detail::client_response_phase::reset)
                 co_return std::unexpected(stream.response_state.error());
-            auto next = co_await source->next(token);
+            auto produce = pull ? source->duplex(token, pull) : source->next(token);
+            auto next = co_await std::move(produce);
+            if (pull && stream.is_terminal())
+                break;
             if (!next)
             {
                 if (token.is_cancelled())
@@ -791,11 +816,14 @@ auto client::send_http2(const request& req, cancel_token& token)
             close();
             co_return std::unexpected(make_error_code(http_errc::incomplete_message));
         }
-        h2_append_frame(driver.outbound,
-            {.type = v2::frame_type::data, .flags = 0x1, .stream_id = stream.stream_id},
-            {});
-        if (const auto wr = co_await driver.flush_outbound(&token); !wr)
-            co_return std::unexpected(wr.error());
+        if (stream.response_state.phase() != detail::client_response_phase::reset)
+        {
+            h2_append_frame(driver.outbound,
+                {.type = v2::frame_type::data, .flags = 0x1, .stream_id = stream.stream_id},
+                {});
+            if (const auto wr = co_await driver.flush_outbound(&token); !wr)
+                co_return std::unexpected(wr.error());
+        }
     }
 
     while (!stream.is_terminal())

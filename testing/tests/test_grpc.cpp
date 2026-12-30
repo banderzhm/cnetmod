@@ -1,6 +1,7 @@
 #include "test_framework.hpp"
 
 import std;
+import cnetmod.core.net_init;
 import cnetmod.core.socket;
 import cnetmod.coro.cancel;
 import cnetmod.coro.generator;
@@ -67,6 +68,23 @@ TEST(grpc_stream_decoder_rejects_oversized_incomplete_frame)
     ASSERT_FALSE(decoded.has_value());
     ASSERT_EQ(decoded.error(), std::make_error_code(std::errc::message_size));
     ASSERT_EQ(decoder.buffered_bytes(), std::size_t{0});
+}
+
+TEST(grpc_stream_limit_is_per_payload_even_when_frames_share_a_chunk)
+{
+    message_stream_decoder decoder(codec_options{.max_message_bytes = 2});
+    byte_buffer data{std::byte{1}, std::byte{2}};
+    auto frame = encode_frame(data);
+    ASSERT_TRUE(frame.has_value());
+    auto combined = *frame;
+    combined.insert(combined.end(), frame->begin(), frame->end());
+    auto pair = decoder.feed(combined);
+    ASSERT_TRUE(pair.has_value());
+    ASSERT_EQ(pair->size(), std::size_t{2});
+    combined[4] = std::byte{3};
+    auto large = decoder.feed(combined);
+    ASSERT_FALSE(large.has_value());
+    ASSERT_TRUE(large.error().code == status_code::resource_exhausted);
 }
 
 TEST(grpc_message_stream_decoder_emits_complete_messages_only)
@@ -674,6 +692,7 @@ TEST(grpc_client_observation_preserves_cancelled_terminal_status)
 
 TEST(grpc_client_server_stream_messages_async_generator_yields_lazily)
 {
+    cnetmod::net_init network;
     auto io = cnetmod::make_io_context();
     cnetmod::grpc::service_router grpc_router;
     grpc_router.add_server_streaming("example.Stream", "Ticks",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import pathlib
 import socket
 import subprocess
@@ -68,8 +69,12 @@ def main() -> int:
         server.add_insecure_port(f"127.0.0.1:{port}")
         server.start()
         try:
+            backend = os.environ.get("CNETMOD_TEST_GRPC_BACKEND", "")
+            command = [str(client_exe), str(port)]
+            if backend:
+                command.append(backend)
             result = subprocess.run(
-                [str(client_exe), str(port)],
+                command,
                 text=True,
                 capture_output=True,
                 timeout=15,
@@ -80,7 +85,8 @@ def main() -> int:
                     f"cnetmod grpc client failed: rc={result.returncode}\n"
                     f"stdout={result.stdout}\nstderr={result.stderr}"
                 )
-            print("[  PYTHON  ] grpcio server -> cnetmod client interop passed")
+            print(f"[  DUPLEX  ] {backend or 'default'} C++ client live reads, "
+                  "80 KB reply and half-close passed")
         finally:
             server.stop(grace=0).wait(timeout=5)
 

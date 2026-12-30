@@ -112,6 +112,18 @@ export using request_body_reader =
 export class request_body_source
 {
 public:
+    /// While producing a request chunk, an interactive HTTP/2 producer may
+    /// pull response DATA. The reference is valid only during that invocation.
+    using pull_result = std::expected<std::optional<std::string>, std::error_code>;
+    using response_pull = std::function<task<pull_result>()>;
+    using duplex_reader = std::function<task<std::optional<request_body_chunk>>(
+        cancel_token&, const response_pull&)>;
+    duplex_reader duplex;
+
+    /// Evaluated by HTTP/2 only after the final response chunk, before END_STREAM.
+    using trailer_fields = std::vector<std::pair<std::string, std::string>>;
+    std::function<trailer_fields()> final_trailers;
+
     request_body_source(request_body_reader reader,
         std::optional<std::uint64_t> content_length = std::nullopt)
         : reader_(std::move(reader)), content_length_(content_length) {}

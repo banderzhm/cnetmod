@@ -14,6 +14,7 @@ import cnetmod.coro.generator;
 import cnetmod.protocol.http.semantics;
 import cnetmod.protocol.http.middleware.tracing;
 import cnetmod.protocol.grpc.types;
+import cnetmod.protocol.grpc.streaming;
 import cnetmod.protocol.grpc.codec;
 
 namespace cnetmod::grpc {
@@ -165,6 +166,75 @@ namespace {
         return {};
     }
 
+    struct client_exchange
+    {
+        call_context context;
+        message_stream_decoder decoder;
+        message_stream_encoder encoder;
+        std::size_t limit;
+        const http::request_body_source::response_pull* pull{};
+        std::vector<byte_buffer> queue;
+        std::size_t index{};
+        status failure;
+        stream_reader read = [this] { return receive(); };
+        response_stream upload;
+
+        auto receive() -> task<std::expected<std::optional<byte_buffer>, status>>
+        {
+            while (failure.ok())
+            {
+                if (index < queue.size())
+                    co_return std::optional<byte_buffer>{std::move(queue[index++])};
+                auto chunk = co_await (*pull)();
+                if (!chunk)
+                {
+                    failure = make_unavailable(chunk.error().message());
+                    break;
+                }
+                if (!*chunk)
+                    co_return std::optional<byte_buffer>{};
+                auto decoded = decoder.feed(std::as_bytes(std::span{**chunk}));
+                if (!decoded)
+                {
+                    failure = std::move(decoded.error());
+                    break;
+                }
+                index = 0;
+                queue = std::move(*decoded);
+            }
+            co_return std::unexpected(failure);
+        }
+
+        auto next(const http::request_body_source::response_pull& reader)
+            -> task<std::optional<http::request_body_chunk>>
+        {
+            pull = &reader;
+            try
+            {
+                auto item = co_await upload.next();
+                pull = nullptr;
+                if (!item || !failure.ok())
+                    co_return std::nullopt;
+                if (!*item)
+                    failure = std::move(item->error());
+                else if ((*item)->size() > limit)
+                    failure = make_status(status_code::resource_exhausted, "request exceeds send limit");
+                else
+                {
+                    auto frame = encoder.encode(**item);
+                    if (frame)
+                        co_return http::request_body_chunk{frame->begin(), frame->end()};
+                    failure = std::move(frame.error());
+                }
+            }
+            catch (...)
+            {
+                pull = nullptr;
+                failure = make_internal("duplex producer failed");
+            }
+            co_return std::nullopt;
+        }
+    };
 } // namespace
 
 client::client(io_context& ctx, std::string base_url, http::client_options opts)
@@ -187,7 +257,16 @@ auto client::send_streaming(streaming_request req)
     co_return co_await send_streaming(std::move(req), token);
 }
 
-auto client::send_streaming(streaming_request req, cancel_token& token)
+auto client::duplex(streaming_request req, duplex_handler handler, cancel_token& token)
+    -> task<std::expected<streaming_response, status>>
+{
+    if (!handler || !req.messages.empty())
+        co_return std::unexpected(make_status(status_code::invalid_argument,
+            "duplex requests must be yielded by the producer"));
+    co_return co_await send_streaming(std::move(req), token, std::move(handler));
+}
+
+auto client::send_streaming(streaming_request req, cancel_token& token, duplex_handler handler)
     -> task<std::expected<streaming_response, status>>
 {
     if (req.compression == compression_algorithm::identity)
@@ -213,10 +292,6 @@ auto client::send_streaming(streaming_request req, cancel_token& token)
             co_return std::unexpected(accepted.error());
     }
 
-    auto encoded = encode_frames(req.messages, req.compression);
-    if (!encoded)
-        co_return std::unexpected(encoded.error());
-
     http::request http_req(http::http_method::POST, base_url_ + call.path);
     http_req.set_header("Content-Type", "application/grpc");
     http_req.set_header("TE", "trailers");
@@ -227,7 +302,7 @@ auto client::send_streaming(streaming_request req, cancel_token& token)
         accepted_encodings += ",zstd";
     if (opts_.accept_brotli && compression_supported(compression_algorithm::brotli))
         accepted_encodings += ",br";
-    http_req.set_header("grpc-accept-encoding", std::move(accepted_encodings));
+    http_req.set_header("grpc-accept-encoding", handler ? "identity" : std::move(accepted_encodings));
     if (req.compression != compression_algorithm::identity)
     {
         http_req.set_header("grpc-encoding",
@@ -238,8 +313,28 @@ auto client::send_streaming(streaming_request req, cancel_token& token)
         http_req.set_header("grpc-timeout", format_timeout(req.timeout));
     }
     append_metadata_headers(http_req, call.headers);
-    http_req.set_body(std::string(reinterpret_cast<const char*>(encoded->data()),
-        encoded->size()));
+    std::unique_ptr<client_exchange> exchange;
+    if (handler)
+    {
+        exchange.reset(new client_exchange{
+            .context = {.service = call.service, .method = call.method, .path = call.path,
+                .headers = call.headers, .timeout = call.timeout},
+            .decoder = message_stream_decoder({.max_message_bytes = opts_.max_receive_message_bytes}),
+            .encoder = message_stream_encoder(req.compression), .limit = opts_.max_send_message_bytes});
+        exchange->upload = handler(exchange->read, exchange->context);
+        auto source = std::make_shared<http::request_body_source>(http::request_body_reader{});
+        source->duplex = [&exchange](cancel_token&, const auto& reader) {
+            return exchange->next(reader);
+        };
+        http_req.set_body_source(std::move(source));
+    }
+    else
+    {
+        auto encoded = encode_frames(req.messages, req.compression);
+        if (!encoded)
+            co_return std::unexpected(encoded.error());
+        http_req.set_body(std::string(reinterpret_cast<const char*>(encoded->data()), encoded->size()));
+    }
 
     auto resp = co_await http_.send(http_req, token);
     if (!resp)
@@ -253,6 +348,23 @@ auto client::send_streaming(streaming_request req, cancel_token& token)
     for (auto& interceptor : opts_.response_interceptors)
     {
         interceptor(call, out.st);
+    }
+    if (exchange)
+    {
+        if (!exchange->failure.ok())
+            co_return std::unexpected(exchange->failure);
+        if (!out.st.ok())
+            co_return std::unexpected(out.st);
+        for (; exchange->index < exchange->queue.size(); ++exchange->index)
+            out.messages.push_back(std::move(exchange->queue[exchange->index]));
+        auto tail = exchange->decoder.feed(std::as_bytes(std::span{resp->body()}));
+        if (!tail)
+            co_return std::unexpected(tail.error());
+        if (exchange->decoder.buffered_bytes())
+            co_return std::unexpected(make_internal("truncated grpc reply"));
+        for (auto& message : *tail)
+            out.messages.push_back(std::move(message));
+        co_return out;
     }
     auto messages = response_messages(*resp, opts_);
     if (!messages)

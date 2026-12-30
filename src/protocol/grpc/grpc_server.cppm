@@ -9,7 +9,9 @@ import std;
 import cnetmod.protocol.http;
 import cnetmod.protocol.http.v2.session;
 import cnetmod.coro.task;
+import cnetmod.coro.generator;
 import cnetmod.protocol.grpc.types;
+import cnetmod.protocol.grpc.streaming;
 import cnetmod.protocol.grpc.governance.server_policy;
 
 namespace cnetmod::grpc {
@@ -32,6 +34,11 @@ export using streaming_handler =
 export using server_streaming_handler =
     std::function<task<std::expected<std::vector<byte_buffer>, status>>(
         std::span<const std::byte>, const call_context&)>;
+
+export using client_stream_handler = std::function<task<std::expected<byte_buffer, status>>(
+    stream_reader&, const call_context&)>;
+export using server_response_handler = std::function<response_stream(
+    std::span<const std::byte>, const call_context&)>;
 
 export using server_interceptor =
     std::function<std::expected<void, status>(const call_context&)>;
@@ -65,6 +72,16 @@ public:
     void add_server_streaming(std::string service, std::string method, server_streaming_handler handler);
     void add_bidi_streaming(std::string service, std::string method, streaming_handler handler);
 
+    void add_client_streaming(std::string service, std::string method, client_stream_handler handler);
+    void add_server_streaming(std::string service, std::string method, server_response_handler handler);
+    void add_bidi_streaming(std::string service, std::string method, duplex_handler handler);
+    void mount_streaming(http::router& routes) const { mount_duplex(routes); }
+
+    /// Pull one response at a time, independently of request half-close.
+    void add_duplex(std::string service, std::string method, duplex_handler handler);
+    /// Mount exact POST paths before the ordinary buffered fallback route.
+    void mount_duplex(http::router& routes) const;
+
     [[nodiscard]] auto make_http_handler() const -> http::handler_fn;
     /// Adapter for buffered HTTP routes containing synchronous unary methods.
     /// The same validation, codecs, interceptors and governance remain active.
@@ -81,6 +98,7 @@ private:
         sync_payload_handler sync_payload;
         streaming_handler streaming;
         server_streaming_handler server_streaming;
+        duplex_handler duplex;
     };
 
     [[nodiscard]] auto find(std::string_view path) const -> const method_entry*;

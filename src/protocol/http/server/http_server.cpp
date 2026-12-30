@@ -1703,6 +1703,32 @@ auto server::make_h2_streaming_handler(io_context& io, socket& client)
                   request.body.size()};
         request_context context(io, client, method, uri, headers, body, output,
             std::move(params), match && match->request_stream ? request.body_stream : std::shared_ptr<request_body_stream>{});
+        // Only an explicitly configured stream can dispatch a message. Own
+        // the headers, since response production outlives this context.
+        if (match && match->request_stream && context.endpoint())
+        {
+            if (auto* target = context.endpoint()->metadata.find<stream_post_target>())
+            {
+                auto fields = context.headers();
+                fields.erase("content-length");
+                fields.erase("grpc-encoding");
+                fields.erase("grpc-accept-encoding");
+                auto invoke = [this, &io, &client, path = target->path, fields = std::move(fields)]
+                    (std::string message) -> task<response> {
+                    response out(status::ok, http_version::http_2);
+                    auto dest = router_.match("POST", path);
+                    if (!dest || dest->request_stream || !dest->handler)
+                    {
+                        out.set_status(status::not_found);
+                        co_return std::move(out);
+                    }
+                    request_context item(io, client, "POST", path, fields, message, out, std::move(dest->params));
+                    co_await execute_chain(item, dest->handler);
+                    co_return std::move(out);
+                };
+                context.scope().bind(std::make_shared<stream_post_dispatch>(stream_post_dispatch{std::move(invoke)}));
+            }
+        }
         if (cancellation.is_cancelled())
             context.cancel_pending_operations();
         if (middlewares_.empty() && sync_route)
@@ -2094,10 +2120,10 @@ auto server::handle_h2(socket& client, io_context& io,
         });
 #endif
     session.set_gather_writer(
-        [&io, &client](std::span<const const_buffer> parts)
+        [&io, &client, &write_cancellation](std::span<const const_buffer> parts)
             -> task<std::expected<void, std::error_code>>
         {
-            return async_write_gather_all(io, client, parts);
+            return async_write_gather_all(io, client, parts, write_cancellation);
         });
     co_await session.run(initial);
 }

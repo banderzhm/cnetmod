@@ -318,31 +318,36 @@ stream_decoder::stream_decoder(std::size_t max_message_bytes) noexcept
 auto stream_decoder::feed(std::span<const std::byte> bytes)
     -> std::expected<std::vector<message_frame>, std::error_code>
 {
-    if (bytes.size() > max_message_bytes_ ||
-        buffer_.size() > max_message_bytes_ - bytes.size())
-    {
-        buffer_.clear();
-        return std::unexpected(make_error_code(std::errc::message_size));
-    }
-    buffer_.insert(buffer_.end(), bytes.begin(), bytes.end());
     std::vector<message_frame> ready;
-    while (buffer_.size() >= 5)
+    // The limit applies to each payload, not the five-byte envelope or a
+    // transport chunk containing multiple complete messages.
+    while (!bytes.empty())
     {
-        const auto n = frame_length(buffer_);
-        if (n > max_message_bytes_)
+        const auto consume = [&](std::size_t count)
+        {
+            auto part = bytes.first(std::min(count, bytes.size()));
+            buffer_.insert(buffer_.end(), part.begin(), part.end());
+            bytes = bytes.subspan(part.size());
+        };
+        if (buffer_.size() < 5)
+            consume(5 - buffer_.size());
+        if (buffer_.size() < 5)
+            break;
+        const auto n = static_cast<std::size_t>(frame_length(buffer_));
+        if (n > max_message_bytes_ || n > buffer_.max_size() - 5)
         {
             buffer_.clear();
             return std::unexpected(make_error_code(std::errc::message_size));
         }
-        if (buffer_.size() < n + 5)
+        consume(n + 5 - buffer_.size());
+        if (buffer_.size() != n + 5)
             break;
-        auto one = decode_frames({buffer_.data(), static_cast<std::size_t>(n + 5)});
+        auto one = decode_frames(buffer_);
+        buffer_.clear();
         if (!one || one->empty())
             return std::unexpected(one ? make_error_code(std::errc::protocol_error)
                                        : one.error());
         ready.push_back(std::move(one->front()));
-        buffer_.erase(buffer_.begin(),
-            buffer_.begin() + static_cast<std::ptrdiff_t>(n + 5));
     }
     return ready;
 }

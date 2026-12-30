@@ -1497,6 +1497,12 @@ auto client::send_with_redirects(const request& req, std::size_t redirect_count,
         }
     }
 
+    // A duplex producer requires the H2 frame driver. Never silently
+    // substitute an empty upload after ALPN fallback or Alt-Svc selection.
+    if (req.body_source() && req.body_source()->duplex &&
+        (use_http3 || !state_ || state_->protocol != protocol_type::http2))
+        co_return std::unexpected(make_error_code(std::errc::operation_not_supported));
+
     // Dispatch based on protocol
     std::expected<response, std::error_code> result;
 
