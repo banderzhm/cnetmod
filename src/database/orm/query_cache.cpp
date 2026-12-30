@@ -66,48 +66,64 @@ auto query_cache::get(const cache_key& key) -> std::optional<result_set>
     const auto it = cache_.find(key);
     if (it == cache_.end())
         return std::nullopt;
-    if (it->second.is_expired(config_.ttl))
+    auto& entry = it->second->second;
+    if (entry.is_expired(config_.ttl))
     {
+        lru_list_.erase(it->second);
         cache_.erase(it);
         return std::nullopt;
     }
-    it->second.last_accessed = std::chrono::steady_clock::now();
-    ++it->second.access_count;
-    return it->second.data;
+    entry.last_accessed = std::chrono::steady_clock::now();
+    ++entry.access_count;
+    if (config_.use_lru)
+        lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
+    return entry.data;
 }
 
 void query_cache::put(const cache_key& key, const result_set& data)
 {
     concurrent_containers::exclusive_latch_guard lock{latch_};
-    if (!config_.enabled)
+    if (!config_.enabled || config_.max_size == 0U)
         return;
     const auto now = std::chrono::steady_clock::now();
     if (auto it = cache_.find(key); it != cache_.end())
     {
-        it->second.data = data;
-        it->second.created_at = now;
-        it->second.last_accessed = now;
-        it->second.access_count = 0;
+        auto& entry = it->second->second;
+        entry.data = data;
+        entry.created_at = now;
+        entry.last_accessed = now;
+        entry.access_count = 0;
+        lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
         return;
     }
     if (cache_.size() >= config_.max_size)
         evict_one();
-    cache_entry entry{data, now, now, 0};
-    cache_.emplace(key, std::move(entry));
+    lru_list_.emplace_front(key, cache_entry{data, now, now, 0});
+    cache_.emplace(lru_list_.front().first, lru_list_.begin());
 }
 
 void query_cache::clear()
 {
     concurrent_containers::exclusive_latch_guard lock{latch_};
     cache_.clear();
+    lru_list_.clear();
 }
 
 void query_cache::clear_statement(std::string_view statement_id)
 {
     concurrent_containers::exclusive_latch_guard lock{latch_};
     for (auto it = cache_.begin(); it != cache_.end();)
-        it = it->first.statement_id == statement_id ? cache_.erase(it)
-                                                    : std::next(it);
+    {
+        if (it->first.statement_id == statement_id)
+        {
+            lru_list_.erase(it->second);
+            it = cache_.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
 }
 
 auto query_cache::stats() const
@@ -115,7 +131,7 @@ auto query_cache::stats() const
 {
     concurrent_containers::shared_latch_guard lock{latch_};
     std::size_t accesses{};
-    for (const auto& [_, entry] : cache_)
+    for (const auto& [_, entry] : lru_list_)
         accesses += entry.access_count;
     return {cache_.size(), accesses, config_.max_size};
 }
@@ -133,19 +149,10 @@ auto query_cache::config() const noexcept -> const cache_config&
 
 void query_cache::evict_one()
 {
-    if (cache_.empty())
+    if (lru_list_.empty())
         return;
-    auto victim = cache_.begin();
-    for (auto it = std::next(victim); it != cache_.end(); ++it)
-    {
-        const auto left =
-            config_.use_lru ? it->second.last_accessed : it->second.created_at;
-        const auto right = config_.use_lru ? victim->second.last_accessed
-                                           : victim->second.created_at;
-        if (left < right)
-            victim = it;
-    }
-    cache_.erase(victim);
+    cache_.erase(lru_list_.back().first);
+    lru_list_.pop_back();
 }
 
 second_level_cache::second_level_cache(cache_config config)
@@ -171,48 +178,64 @@ auto second_level_cache::get(const cache_key& key)
     const auto current = cache_.find(key);
     if (current == cache_.end())
         return std::nullopt;
-    if (current->second.is_expired(config_.ttl))
+    auto& entry = current->second->second;
+    if (entry.is_expired(config_.ttl))
     {
+        lru_list_.erase(current->second);
         cache_.erase(current);
         return std::nullopt;
     }
-    current->second.last_accessed = std::chrono::steady_clock::now();
-    ++current->second.access_count;
-    return current->second.data;
+    entry.last_accessed = std::chrono::steady_clock::now();
+    ++entry.access_count;
+    if (config_.use_lru)
+        lru_list_.splice(lru_list_.begin(), lru_list_, current->second);
+    return entry.data;
 }
 
 void second_level_cache::put(const cache_key& key, const result_set& data)
 {
     concurrent_containers::exclusive_latch_guard lock{latch_};
-    if (!config_.enabled)
+    if (!config_.enabled || config_.max_size == 0U)
         return;
     const auto now = std::chrono::steady_clock::now();
     if (auto it = cache_.find(key); it != cache_.end())
     {
-        it->second.data = data;
-        it->second.created_at = now;
-        it->second.last_accessed = now;
-        it->second.access_count = 0;
+        auto& entry = it->second->second;
+        entry.data = data;
+        entry.created_at = now;
+        entry.last_accessed = now;
+        entry.access_count = 0;
+        lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
         return;
     }
     if (cache_.size() >= config_.max_size)
         evict_one();
-    cache_entry entry{data, now, now, 0};
-    cache_.emplace(key, std::move(entry));
+    lru_list_.emplace_front(key, cache_entry{data, now, now, 0});
+    cache_.emplace(lru_list_.front().first, lru_list_.begin());
 }
 
 void second_level_cache::clear()
 {
     concurrent_containers::exclusive_latch_guard lock{latch_};
     cache_.clear();
+    lru_list_.clear();
 }
 
 void second_level_cache::clear_statement(std::string_view statement_id)
 {
     concurrent_containers::exclusive_latch_guard lock{latch_};
     for (auto it = cache_.begin(); it != cache_.end();)
-        it = it->first.statement_id == statement_id ? cache_.erase(it)
-                                                    : std::next(it);
+    {
+        if (it->first.statement_id == statement_id)
+        {
+            lru_list_.erase(it->second);
+            it = cache_.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
 }
 
 void second_level_cache::set_enabled(bool enabled)
@@ -229,19 +252,10 @@ void second_level_cache::set_enabled(bool enabled)
 
 void second_level_cache::evict_one()
 {
-    if (cache_.empty())
+    if (lru_list_.empty())
         return;
-    auto victim = cache_.begin();
-    for (auto it = std::next(victim); it != cache_.end(); ++it)
-    {
-        const auto left =
-            config_.use_lru ? it->second.last_accessed : it->second.created_at;
-        const auto right = config_.use_lru ? victim->second.last_accessed
-                                           : victim->second.created_at;
-        if (left < right)
-            victim = it;
-    }
-    cache_.erase(victim);
+    cache_.erase(lru_list_.back().first);
+    lru_list_.pop_back();
 }
 
 void second_level_cache::start_eviction_thread()
@@ -289,7 +303,17 @@ void second_level_cache::evict_expired()
 {
     concurrent_containers::exclusive_latch_guard lock{latch_};
     for (auto it = cache_.begin(); it != cache_.end();)
-        it = it->second.is_expired(config_.ttl) ? cache_.erase(it) : std::next(it);
+    {
+        if (it->second->second.is_expired(config_.ttl))
+        {
+            lru_list_.erase(it->second);
+            it = cache_.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
 }
 
 auto global_second_level_cache() -> second_level_cache&

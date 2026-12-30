@@ -369,6 +369,10 @@ public:
     /// `run()`.  A non-zero QPACK capacity is explicit opt-in so existing
     /// deployments keep the zero-risk static-table default.
     auto configure_local_settings(http3_settings settings) noexcept -> void;
+    auto configure_max_response_body_bytes(std::size_t max_bytes) noexcept -> void
+    {
+        max_response_body_bytes_ = max_bytes;
+    }
     /**
      * @brief Applies the shared request-body bounds to streaming HTTP/3 requests.
      *
@@ -534,6 +538,7 @@ private:
     channel<std::monostate> webtransport_registration_{4096};
     std::atomic<std::size_t> pending_webtransport_streams_{};
     bool datagram_dispatcher_started_{};
+    std::size_t max_response_body_bytes_{0};
     // Owns every coroutine that references this session or its connection,
     // including peer requests, server pushes, and datagram dispatch.
     async_wait_group stream_tasks_;
@@ -564,6 +569,10 @@ export class http3_client_session
 public:
     http3_client_session(quic_connection& conn, client_request_handler handler);
     auto configure_local_settings(http3_settings settings) noexcept -> void;
+    auto configure_max_response_body_bytes(std::size_t max_bytes) noexcept -> void
+    {
+        max_response_body_bytes_ = max_bytes;
+    }
     /// Advertise the largest Push ID this client accepts and install the
     /// completion callback. Passing nullopt keeps server push disabled.
     auto configure_server_push(std::optional<std::uint64_t> max_push_id,
@@ -677,6 +686,7 @@ private:
         webtransport_sessions_;
     channel<std::pair<std::uint64_t, std::vector<std::byte>>> http_datagrams_{256};
     bool datagram_dispatcher_started_{};
+    std::size_t max_response_body_bytes_{0};
 
     auto dispatch_datagrams() -> task<void>;
     auto dispatch_server_push_promises(stream_id parent_stream) -> task<void>;

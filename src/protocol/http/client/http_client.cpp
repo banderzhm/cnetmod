@@ -248,6 +248,87 @@ namespace {
     return scheme + "://" + authority + remove_dot_segments(merged_path) + std::string(loc_query);
 }
 
+[[nodiscard]] auto parse_http1_head_block(
+    std::string_view header_block, response& resp)
+    -> std::expected<int, std::error_code>
+{
+    resp = response{};
+    auto line_end = header_block.find("\r\n");
+    if (line_end == std::string_view::npos)
+        return std::unexpected(make_error_code(http_errc::invalid_status_line));
+
+    const auto status_line = header_block.substr(0, line_end);
+    header_block = header_block.substr(line_end + 2);
+
+    const auto space1 = status_line.find(' ');
+    if (space1 == std::string_view::npos)
+        return std::unexpected(make_error_code(http_errc::invalid_status_line));
+
+    const auto version_opt = string_to_version(status_line.substr(0, space1));
+    if (!version_opt)
+        return std::unexpected(make_error_code(http_errc::invalid_version));
+    resp.set_version(*version_opt);
+
+    const auto rest = status_line.substr(space1 + 1);
+    const auto space2 = rest.find(' ');
+    int status_code = 0;
+    const auto status_str = (space2 != std::string_view::npos) ? rest.substr(0, space2) : rest;
+    const auto [ptr, ec] = std::from_chars(
+        status_str.data(), status_str.data() + status_str.size(), status_code);
+    if (ec != std::errc{} || ptr != status_str.data() + status_str.size())
+        return std::unexpected(make_error_code(http_errc::invalid_status_line));
+    resp.set_status(status_code);
+    if (space2 != std::string_view::npos)
+        resp.set_status_message(rest.substr(space2 + 1));
+
+    while (!header_block.empty())
+    {
+        line_end = header_block.find("\r\n");
+        if (line_end == std::string_view::npos)
+            break;
+        const auto line = header_block.substr(0, line_end);
+        header_block = header_block.substr(line_end + 2);
+        if (line.empty())
+            break;
+        const auto colon = line.find(':');
+        if (colon == std::string_view::npos)
+            return std::unexpected(make_error_code(http_errc::invalid_header));
+        const auto key = line.substr(0, colon);
+        auto value = line.substr(colon + 1);
+        while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+            value.remove_prefix(1);
+        while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
+            value.remove_suffix(1);
+        resp.append_header(key, value);
+    }
+    return status_code;
+}
+
+void parse_http1_trailer_line(std::string_view trailer_line, response& resp)
+{
+    if (const auto colon = trailer_line.find(':'); colon != std::string_view::npos)
+    {
+        const auto tkey = trailer_line.substr(0, colon);
+        auto tval = trailer_line.substr(colon + 1);
+        while (!tval.empty() && (tval.front() == ' ' || tval.front() == '\t'))
+            tval.remove_prefix(1);
+        while (!tval.empty() && (tval.back() == ' ' || tval.back() == '\t'))
+            tval.remove_suffix(1);
+        resp.append_trailer(tkey, tval);
+    }
+}
+
+[[nodiscard]] auto should_close_http1_connection(
+    const response& resp, bool close_delimited, bool keep_alive_enabled) noexcept -> bool
+{
+    const auto connection = resp.get_header("Connection");
+    const bool is_keep_alive = detail::iequals_ascii(connection, "keep-alive");
+    const bool is_close = detail::iequals_ascii(connection, "close");
+    const bool http10_default_close =
+        resp.version() == http_version::http_1_0 && !is_keep_alive;
+    return close_delimited || !keep_alive_enabled || http10_default_close || is_close;
+}
+
 } // namespace
 
 // =============================================================================
@@ -957,90 +1038,12 @@ auto client::send_http1_impl(const request& req, cancel_token& token)
             }
         }
 
-        // Parse status line and headers for this response block
-        resp = response{};
-        std::string_view header_block(buffer.data(), header_end + 2);
-
-        // Parse status line
-        auto line_end = header_block.find("\r\n");
-        if (line_end == std::string_view::npos)
-        {
-            co_return std::unexpected(make_error_code(http_errc::invalid_status_line));
-        }
-
-        auto status_line = header_block.substr(0, line_end);
-        header_block = header_block.substr(line_end + 2);
-
-        // Parse "HTTP/1.1 200 OK"
-        auto space1 = status_line.find(' ');
-        if (space1 == std::string_view::npos)
-        {
-            co_return std::unexpected(make_error_code(http_errc::invalid_status_line));
-        }
-
-        auto version_str = status_line.substr(0, space1);
-        auto version_opt = string_to_version(version_str);
-        if (!version_opt)
-        {
-            co_return std::unexpected(make_error_code(http_errc::invalid_version));
-        }
-        resp.set_version(*version_opt);
-
-        auto rest = status_line.substr(space1 + 1);
-        auto space2 = rest.find(' ');
-
-        int status_code = 0;
-        auto status_str = (space2 != std::string_view::npos)
-            ? rest.substr(0, space2)
-            : rest;
-
-        auto [ptr, ec] = std::from_chars(status_str.data(),
-            status_str.data() + status_str.size(),
-            status_code);
-        if (ec != std::errc{})
-        {
-            co_return std::unexpected(make_error_code(http_errc::invalid_status_line));
-        }
-        resp.set_status(status_code);
-
-        if (space2 != std::string_view::npos)
-        {
-            resp.set_status_message(rest.substr(space2 + 1));
-        }
-
-        // Parse headers
-        while (!header_block.empty())
-        {
-            line_end = header_block.find("\r\n");
-            if (line_end == std::string_view::npos)
-            {
-                break;
-            }
-
-            auto line = header_block.substr(0, line_end);
-            header_block = header_block.substr(line_end + 2);
-            if (line.empty())
-            {
-                break;
-            }
-
-            auto colon = line.find(':');
-            if (colon == std::string_view::npos)
-            {
-                co_return std::unexpected(make_error_code(http_errc::invalid_header));
-            }
-
-            auto key = line.substr(0, colon);
-            auto value = line.substr(colon + 1);
-
-            // Trim whitespace
-            while (!value.empty() && (value[0] == ' ' || value[0] == '\t'))
-                value = value.substr(1);
-            while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
-                value = value.substr(0, value.size() - 1);
-
-            resp.append_header(key, value);
-        }
+        // Parse status line and headers via pure H1 head parser
+        const auto parsed_status = parse_http1_head_block(
+            std::string_view(buffer.data(), header_end + 2), resp);
+        if (!parsed_status)
+            co_return std::unexpected(parsed_status.error());
+        const int status_code = *parsed_status;
 
         // Remove consumed header block while preserving any already-buffered
         // subsequent response (after 1xx) or body bytes.
@@ -1211,17 +1214,8 @@ auto client::send_http1_impl(const request& req, cancel_token& token)
                     }
 
                     // Parse and preserve chunked trailer field (RFC 9112 §7.1.2).
-                    const std::string_view trailer_line(remaining_data.data(), trailer_crlf);
-                    if (const auto colon = trailer_line.find(':'); colon != std::string_view::npos)
-                    {
-                        auto tkey = trailer_line.substr(0, colon);
-                        auto tval = trailer_line.substr(colon + 1);
-                        while (!tval.empty() && (tval.front() == ' ' || tval.front() == '\t'))
-                            tval.remove_prefix(1);
-                        while (!tval.empty() && (tval.back() == ' ' || tval.back() == '\t'))
-                            tval.remove_suffix(1);
-                        resp.append_trailer(tkey, tval);
-                    }
+                    parse_http1_trailer_line(
+                        std::string_view(remaining_data.data(), trailer_crlf), resp);
                     trailer_bytes += trailer_crlf + 2;
                     remaining_data = remaining_data.substr(trailer_crlf + 2);
                 }
@@ -1296,30 +1290,7 @@ auto client::send_http1_impl(const request& req, cancel_token& token)
     if (options_.enable_cookies)
         detail::apply_response_cookies(resp, &cookies_);
 
-    // HTTP/1.0 closes by default unless the peer explicitly opts into
-    // persistence.  Connection tokens are case-insensitive in every HTTP/1.x
-    // version, so do not leave a remotely closed socket in the reuse path.
-    const auto connection = resp.get_header("Connection");
-    const auto connection_is = [connection](std::string_view expected) noexcept
-    {
-        return connection.size() == expected.size() &&
-            std::ranges::equal(connection, expected,
-                [](char left, char right) noexcept
-                {
-                    const auto lower = [](char value) noexcept
-                    {
-                        return value >= 'A' && value <= 'Z'
-                            ? static_cast<char>(value + ('a' - 'A'))
-                            : value;
-                    };
-                    return lower(left) == lower(right);
-                });
-    };
-    const bool http10_default_close =
-        resp.version() == http_version::http_1_0 &&
-        !connection_is("keep-alive");
-    if (close_delimited || !options_.keep_alive || http10_default_close ||
-        connection_is("close"))
+    if (should_close_http1_connection(resp, close_delimited, options_.keep_alive))
     {
         close();
     }
@@ -1656,6 +1627,7 @@ auto client::send_http3(const request& req, cancel_token& token, std::uint16_t p
             options.request_timeout = options_.request_timeout;
             options.h3_qpack_max_table_capacity = options_.h3_qpack_max_table_capacity;
             options.h3_qpack_blocked_streams = options_.h3_qpack_blocked_streams;
+            options.max_response_body_bytes = options_.http1_response_body_limit;
             options.verify_certificate = options_.verify_peer;
             options.tls_sni_host = parsed->host;
             options.resumption_ticket = load_http3_resumption_ticket(
@@ -1808,6 +1780,7 @@ auto client::send_http3_batch(std::span<const request> requests)
             options.request_timeout = options_.request_timeout;
             options.h3_qpack_max_table_capacity = options_.h3_qpack_max_table_capacity;
             options.h3_qpack_blocked_streams = options_.h3_qpack_blocked_streams;
+            options.max_response_body_bytes = options_.http1_response_body_limit;
             options.verify_certificate = options_.verify_peer;
             options.tls_sni_host = first->host;
             options.resumption_ticket = load_http3_resumption_ticket(

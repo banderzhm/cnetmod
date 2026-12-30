@@ -60,8 +60,10 @@ public:
     auto config() const noexcept -> const cache_config&;
 
 private:
+    using list_type = std::list<std::pair<cache_key, cache_entry>>;
     cache_config config_;
-    std::unordered_map<cache_key, cache_entry> cache_;
+    list_type lru_list_;
+    std::unordered_map<cache_key, list_type::iterator> cache_;
     mutable concurrent_containers::atomic_rw_latch latch_;
     void evict_one();
 };
@@ -80,8 +82,10 @@ public:
     void set_enabled(bool enabled);
 
 private:
+    using list_type = std::list<std::pair<cache_key, cache_entry>>;
     cache_config config_;
-    std::unordered_map<cache_key, cache_entry> cache_;
+    list_type lru_list_;
+    std::unordered_map<cache_key, list_type::iterator> cache_;
     mutable concurrent_containers::atomic_rw_latch latch_;
     std::mutex eviction_mutex_;
     std::condition_variable eviction_cv_;

@@ -385,6 +385,7 @@ auto http3_client::connect(std::string_view host, std::uint16_t port,
         options_.max_datagram_frame_size != 0U, options_.max_datagram_frame_size != 0U ? 1U : 0U});
     session->configure_server_push(options_.max_push_id,
         options_.on_server_push, options_.on_server_push_promise);
+    session->configure_max_response_body_bytes(options_.max_response_body_bytes);
     // RFC 9114 requires the client control stream and the two QPACK
     // unidirectional streams to exist before application request streams are
     // admitted.  Deferring this until send_request() leaves a scheduling gap:

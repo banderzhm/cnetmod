@@ -267,6 +267,16 @@ auto http3_client_session::send_request(const http3_request& request)
             break;
 
         wire.commit(*received);
+        if (max_response_body_bytes_ != 0U)
+        {
+            constexpr std::size_t max_framing_overhead = 64U * 1024U;
+            const std::size_t wire_cap =
+                (max_response_body_bytes_ > std::numeric_limits<std::size_t>::max() - max_framing_overhead)
+                    ? std::numeric_limits<std::size_t>::max()
+                    : max_response_body_bytes_ + max_framing_overhead;
+            if (wire.readable_bytes() > wire_cap)
+                co_return std::unexpected(std::make_error_code(std::errc::message_size));
+        }
     }
 
     std::shared_ptr<channel<std::monostate>> qpack_waiter;
@@ -278,7 +288,7 @@ auto http3_client_session::send_request(const http3_request& request)
         auto parsed = response_from_frames(decoder_, wire.readable_view(), *stream,
             completed_headers, &promised_pushes_,
             local_max_push_id_ ? &local_max_push_id_ : nullptr,
-            &push_promise_progress_);
+            &push_promise_progress_, max_response_body_bytes_);
         if (!parsed && parsed.error() == std::make_error_code(std::errc::resource_unavailable_try_again))
             qpack_waiter = qpack_waiter_for(qpack_waiters_, *stream);
         else
@@ -644,6 +654,16 @@ auto http3_client_session::send_request(const http3_request& request,
             break;
 
         wire.commit(*received);
+        if (max_response_body_bytes_ != 0U)
+        {
+            constexpr std::size_t max_framing_overhead = 64U * 1024U;
+            const std::size_t wire_cap =
+                (max_response_body_bytes_ > std::numeric_limits<std::size_t>::max() - max_framing_overhead)
+                    ? std::numeric_limits<std::size_t>::max()
+                    : max_response_body_bytes_ + max_framing_overhead;
+            if (wire.readable_bytes() > wire_cap)
+                co_return std::unexpected(std::make_error_code(std::errc::message_size));
+        }
     }
 
     std::shared_ptr<channel<std::monostate>> qpack_waiter;
@@ -655,7 +675,7 @@ auto http3_client_session::send_request(const http3_request& request,
         auto parsed = response_from_frames(decoder_, wire.readable_view(), *stream,
             completed_headers, &promised_pushes_,
             local_max_push_id_ ? &local_max_push_id_ : nullptr,
-            &push_promise_progress_);
+            &push_promise_progress_, max_response_body_bytes_);
         if (!parsed && parsed.error() == std::make_error_code(std::errc::resource_unavailable_try_again))
             qpack_waiter = qpack_waiter_for(qpack_waiters_, *stream);
         else

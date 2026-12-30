@@ -684,7 +684,8 @@ namespace {
         stream_id id, std::deque<std::vector<header_field>>& completed_headers,
         cnetmod::flat_map<std::uint64_t, http3_request>* promised_pushes = nullptr,
         const std::optional<std::uint64_t>* max_push_id = nullptr,
-        channel<std::monostate>* push_promise_progress = nullptr)
+        channel<std::monostate>* push_promise_progress = nullptr,
+        std::size_t max_body_bytes = 0U)
         -> std::expected<http3_response, std::error_code>
     {
         http3_response response;
@@ -716,6 +717,10 @@ namespace {
             {
                 if (!headers_seen || trailers_seen)
                     return std::unexpected(std::make_error_code(std::errc::protocol_error));
+                if (max_body_bytes != 0U &&
+                    (data->data.size() > max_body_bytes ||
+                        response.body.size() > max_body_bytes - data->data.size()))
+                    return std::unexpected(std::make_error_code(std::errc::message_size));
                 response.body.append(::utils::conv::to_string_view(data->data));
             }
             else if (const auto* promise = std::get_if<push_promise_frame>(&decoded->first))

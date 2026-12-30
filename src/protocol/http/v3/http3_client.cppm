@@ -29,6 +29,9 @@ export struct http3_client_options
     std::uint64_t h3_max_header_list_size{80};
     std::uint64_t h3_qpack_max_table_capacity{65536};
     std::uint64_t h3_qpack_blocked_streams{100};
+    /// Optional per-response body byte budget enforced before accumulating
+    /// DATA frames or unbounded stream buffers. Zero preserves unlimited mode.
+    std::size_t max_response_body_bytes{0};
     /// Non-zero enables RFC 9221 QUIC DATAGRAM transport negotiation.
     std::uint64_t max_datagram_frame_size{};
     /// Opt into per-path Datagram PLPMTUD. The transport remains at the
