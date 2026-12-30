@@ -76,7 +76,8 @@ export struct client_options
     http_version_preference version_pref =
         http_version_preference::http2_preferred;
     std::uint32_t h2_max_concurrent_streams = 100;
-    std::uint32_t h2_initial_window_size = 1 * 1024 * 1024; // 1MB
+    std::uint32_t h2_initial_window_size = 1 * 1024 * 1024;    // 1 MiB per stream
+    std::uint32_t h2_connection_window_size = 8 * 1024 * 1024; // 8 MiB per connection
 
     // HTTP/3 options. TCP fallback is opt-in and restricted to replay-safe
     // requests; `http3_only` never falls back.
@@ -308,6 +309,9 @@ private:
         v2::header_compression h2_decoder;
         std::uint32_t h2_next_stream_id = 1;
         bool h2_initialized = false;
+        std::uint32_t h2_conn_target_window = 65'535;
+        std::uint32_t h2_conn_recv_window = 65'535;
+        std::uint32_t h2_conn_consumed = 0;
 
 #ifdef CNETMOD_HAS_SSL
         std::optional<ssl_stream> ssl;
