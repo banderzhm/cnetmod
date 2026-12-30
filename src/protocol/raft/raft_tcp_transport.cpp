@@ -91,15 +91,16 @@ namespace tcp_transport_detail {
             return exec;
         }
 
-        void enqueue(std::function<void()> task_fn)
+        [[nodiscard]] auto enqueue(std::function<void()> task_fn) -> bool
         {
             {
                 std::lock_guard guard{mutex_};
                 if (stopping_ || queue_.size() >= max_queue_size)
-                    throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+                    return false;
                 queue_.push_back(std::move(task_fn));
             }
             cv_.notify_one();
+            return true;
         }
 
         ~bounded_cleanup_executor()
@@ -165,7 +166,7 @@ namespace tcp_transport_detail {
             auto st = state_;
             try
             {
-                bounded_cleanup_executor::instance().enqueue([st = std::move(st)]() mutable
+                const bool queued = bounded_cleanup_executor::instance().enqueue([st = std::move(st)]() mutable
                     {
                         try
                         {
@@ -183,6 +184,27 @@ namespace tcp_transport_detail {
                                     delete static_cast<std::shared_ptr<state>*>(p);
                                 });
                     });
+                if (!queued)
+                {
+                    if constexpr (requires {
+                            result_type{std::unexpected(
+                                std::make_error_code(std::errc::resource_unavailable_try_again))};
+                        })
+                    {
+                        state_->result.emplace(std::unexpected(
+                            std::make_error_code(std::errc::resource_unavailable_try_again)));
+                    }
+                    else
+                    {
+                        state_->exception = std::make_exception_ptr(std::system_error(
+                            std::make_error_code(std::errc::resource_unavailable_try_again)));
+                    }
+                    auto* posted_state = new std::shared_ptr<state>(state_);
+                    state_->ctx->post(&resume_on_context, posted_state, [](void* p)
+                        {
+                            delete static_cast<std::shared_ptr<state>*>(p);
+                        });
+                }
             }
             catch (...)
             {
