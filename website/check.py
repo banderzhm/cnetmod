@@ -89,3 +89,11 @@ for row in runs:
     assert row["unit"] in ("msg/s", "req/s")
     assert row["source"].startswith("https://github.com/http-arena/HttpArena/pull/2117#issuecomment-")
 print(f"Checked documentation paths and {len(runs)} measurements in both download formats")
+
+
+for lang in ("", "zh/"):
+    for slug in ("boost-asio", "boost-beast", "drogon", "seastar"):
+        url = base + lang + "vs/" + slug + "/"
+        doc = pages[url]
+        assert len(doc.all("tr")) >= 4 and doc.all("pre"), url
+        assert any("github.com" in a["href"] for a in doc.all("a")), url

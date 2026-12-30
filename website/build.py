@@ -1,6 +1,7 @@
 """Generate the public project site with only the Python standard library."""
 from pathlib import Path
 from chinese import translated
+from comparisons import comparisons
 from landing import landing
 from measurements import export, workload_table
 from html import escape
@@ -86,29 +87,6 @@ pages = {
         section("Example task", "Add GET /health returning status 200 and a short JSON response. Match the handler signature used in this checkout. Test the success case, an unknown path and a wrong method. Report the build command and each test result."),
         section("Verify the change", "On Linux with a configured C++23 Modules toolchain, build the relevant tests from the repository root. Add an endpoint test for the new handler alongside these regression checks."), sample(build)),
 }
-
-pages.update({
-    "vs/boost-asio": guide("cnetmod vs Boost.Asio",
-        "Compare a C++23 service framework with an asynchronous I/O library before planning a migration.",
-        section("Who owns the event loop?", f'{link("https://github.com/boostorg/asio","Boost.Asio")} lets applications choose executors and organize one or more I/O contexts. cnetmod’s server context provides a worker loop per thread. CPU affinity is optional. Review the {source("src/executor/pool.cppm","worker options")} against your threading requirements.'),
-        section("When to keep Asio", "A service that already uses custom executors, strand ordering or Asio-based protocol clients has a concrete integration cost. Document the ordering guarantee of each strand and the cancellation path for each operation before migrating."),
-        section("When to try cnetmod", f'For a new gateway with HTTP/3 and database calls, prototype one route with the {http}. Test client disconnects during a database call and shutdown with outstanding requests.')),
-    "vs/boost-beast": guide("cnetmod vs Boost.Beast",
-        "Two HttpArena HTTP/1.1 implementations at 4,096 connections show how much the server design can matter.",
-        section("What was measured?", f'The {link("https://github.com/http-arena/HttpArena/pull/2139#issuecomment-8098230718","Beast reference server")} recorded 136,074 requests/s. The {link(RESULT,"cnetmod run")} recorded 4,323,166 requests/s. Reported process memory was 55 MiB and 499 MiB respectively.'),
-        section("What can you infer?", f'These separate runs compare complete servers. The {link("https://github.com/http-arena/HttpArena/blob/main/frameworks/beast-baseline/main.cxx","reference implementation")} uses a shared io_context and per-connection strands. The numbers cannot isolate parser overhead or predict performance with a different executor layout.'),
-        section("Evaluate a migration", f'Keep {link("https://github.com/boostorg/beast","Beast")} in the comparison if you depend on custom streams. Replay the same headers, body sizes, connection reuse and TLS settings with both servers. Check peak memory as well as latency.')),
-    "vs/drogon": guide("cnetmod vs Drogon",
-        "Compare application code and deployment requirements for a database-backed C++ API.",
-        section("Start with an endpoint", f'Use one authenticated route that reads a row and returns JSON. In {link("https://github.com/drogonframework/drogon","Drogon")}, follow the controller and ORM conventions your team already uses. In cnetmod, map parameters with {source("skill/http/http-extractors.md","typed extractors")} and review the {source("docs/en/advanced/orm-guide.md","ORM guide")}.'),
-        section("Check failure behavior", "Repeat the test with an exhausted connection pool, a missing row and an interrupted request. Compare timeouts, error mapping and query cancellation. A plaintext benchmark alone will miss those costs."),
-        section("Choose a deployment path", "Existing Drogon controllers and generated models favor reuse. A new gateway that also terminates QUIC can evaluate cnetmod’s HTTP/3 component alongside its SQL driver. Validate C++23 module support on each build host.")),
-    "vs/seastar": guide("cnetmod vs Seastar",
-        "Both designs distribute work across cores. The key question is how your application owns and moves state.",
-        section("Map requests to state", f'{link("https://seastar.io/","Seastar")} organizes work around per-core shards. An application can route a key to the shard that owns its data. In cnetmod, a connection can be assigned to a worker independently of the keys it will request. Read the {source("src/executor/server_context_impl.cpp","worker selection code")}.'),
-        section("Compare two workloads", "First use short stateless HTTP requests. Then repeat with a skewed key distribution and cross-worker updates. Record queue depth and tail latency on the busiest core. Aggregate throughput can hide a hot shard."),
-        section("Choose by ownership model", "For a sharded storage service, prototype the data placement first. For a cross-platform API, test cnetmod’s protocol handlers and database clients on each target OS.")),
-})
 
 home = guide("C++23 networking for servers and gateways",
              "Build HTTP/3, WebSocket and gRPC services on one coroutine runtime for Linux, Windows and macOS.",
@@ -208,6 +186,9 @@ protocol("postgresql", "POSTGRESQL", "test_postgresql_pipeline", "skill/database
           "怎样避免测到不同的工作量？",
           "使用参数化查询，固定返回行数和数据大小。从单连接开始，逐渐增加可以独立执行的在途请求。先对比返回数据是否一致，再比较总耗时。",
           f'{link(PR+"8015630798","HttpArena 的 fortunes 测试")}在 1,024 个连接下记录了每秒 234,290 次请求。该结果包含应用处理时间。评估数据库驱动时应分开记录等待连接、执行 SQL 和编码响应的时间。'))
+
+for language, target in [(False, pages), (True, zh)]:
+    target.update(comparisons(language, section, link, source, sample, guide))
 
 template = Template((HERE / "page.html").read_text(encoding="utf8"))
 OUT.mkdir(parents=True, exist_ok=True)

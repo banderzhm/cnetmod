@@ -1,0 +1,12 @@
+# Inject only into the benchmark build via CMAKE_PROJECT_cnetmod_INCLUDE.
+function(add_pair)
+    foreach(name IN ITEMS cn_echo asio_echo)
+        add_executable(${name} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/${name}.cpp")
+        target_compile_features(${name} PRIVATE cxx_std_23)
+    endforeach()
+    target_link_libraries(cn_echo PRIVATE cnetmod_core)
+    target_compile_options(asio_echo PRIVATE -stdlib=libc++)
+    target_link_options(asio_echo PRIVATE -stdlib=libc++)
+    target_link_libraries(asio_echo PRIVATE pthread)
+endfunction()
+cmake_language(DEFER CALL add_pair)

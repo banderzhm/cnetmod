@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - 'website/**'
+      - 'testing/bench/tcp_pair/**'
       - 'docs/en/**'
       - 'docs/zh/**'
       - 'skill/**'

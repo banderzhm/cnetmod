@@ -139,3 +139,12 @@ html[lang=zh-Hans] .home h1{line-height:1.21;letter-spacing:-.04em;font-size:cla
 .directory div+div{margin-top:30px}
 .home .hint{font-size:12px}
 }
+.compare{overflow-x:auto;margin:20px 0 30px}
+.compare table{margin:0;font-size:16px;line-height:1.5}
+.compare td,.compare th{padding:13px 10px;color:#163450;font-weight:400;vertical-align:top}
+.compare th,.compare td:first-child{font-weight:650}
+.compare td:nth-child(2){background:#e4f6f0;color:#12594e}
+.compare small{white-space:nowrap;color:#516277}
+.refs{display:flex;flex-wrap:wrap;gap:8px;font-size:15px}
+.inside article pre{font:14px/1.7 Consolas,monospace}
+@media(max-width:650px){.compare td,.compare th{font-size:13px;padding:9px 5px;overflow-wrap:anywhere}.compare small{white-space:normal}.compare table:has(th:nth-child(5)){min-width:460px}.inside article pre{font-size:13px}}
