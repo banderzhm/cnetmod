@@ -57,25 +57,11 @@ auto compute_accept_key(std::string_view sec_key) -> std::string
 {
     if (sec_key.size() <= 32U)
     {
-        // RFC 6455 accept key is a pure deterministic function of sec_key.
-        // Fast thread-local 1-entry memoization avoids repeated SHA-1 + Base64
-        // when clients reuse a key across short-lived upgrades.
-        thread_local std::array<char, 32U> cached_key{};
-        thread_local std::size_t cached_key_len = 0U;
-        thread_local std::string cached_accept;
-        if (cached_key_len == sec_key.size() && cached_key_len != 0U &&
-            std::memcmp(cached_key.data(), sec_key.data(), cached_key_len) == 0)
-            return cached_accept;
-
         char stack_buf[32U + ws_guid.size()];
         std::memcpy(stack_buf, sec_key.data(), sec_key.size());
         std::memcpy(stack_buf + sec_key.size(), ws_guid.data(), ws_guid.size());
-        auto result = detail::base64_encode(
+        return detail::base64_encode(
             detail::sha1(std::string_view{stack_buf, sec_key.size() + ws_guid.size()}));
-        std::memcpy(cached_key.data(), sec_key.data(), sec_key.size());
-        cached_key_len = sec_key.size();
-        cached_accept = result;
-        return result;
     }
     std::string input;
     input.reserve(sec_key.size() + ws_guid.size());
@@ -154,15 +140,6 @@ auto validate_upgrade_request_into(const http::request_context& req,
         return std::unexpected(make_error_code(ws_errc::handshake_failed));
     if (sec_key.size() <= 32U)
     {
-        thread_local std::array<char, 32U> cached_key{};
-        thread_local std::size_t cached_key_len = 0U;
-        thread_local std::array<char, 28U> cached_accept{};
-        if (cached_key_len == sec_key.size() && cached_key_len != 0U &&
-            std::memcmp(cached_key.data(), sec_key.data(), cached_key_len) == 0)
-        {
-            out_accept = cached_accept;
-            return std::string_view{out_accept.data(), out_accept.size()};
-        }
         char stack_buf[32U + ws_guid.size()];
         std::memcpy(stack_buf, sec_key.data(), sec_key.size());
         std::memcpy(stack_buf + sec_key.size(), ws_guid.data(), ws_guid.size());
@@ -170,10 +147,7 @@ auto validate_upgrade_request_into(const http::request_context& req,
             detail::sha1(std::string_view{stack_buf, sec_key.size() + ws_guid.size()}));
         if (encoded.size() == 28U)
         {
-            std::memcpy(cached_key.data(), sec_key.data(), sec_key.size());
-            cached_key_len = sec_key.size();
-            std::memcpy(cached_accept.data(), encoded.data(), 28U);
-            out_accept = cached_accept;
+            std::memcpy(out_accept.data(), encoded.data(), 28U);
             return std::string_view{out_accept.data(), out_accept.size()};
         }
     }

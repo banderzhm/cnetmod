@@ -483,19 +483,6 @@ private:
     // request headers do not allocate a new vector for every stream.
     header_map inline_request_headers_;
     header_map inline_request_trailers_;
-    struct stateless_wire_cache_entry
-    {
-        std::uint64_t hash{};
-        std::vector<std::byte> wire;
-        http3_request request;
-    };
-    static constexpr std::size_t stateless_wire_cache_slots = 64U;
-    std::array<stateless_wire_cache_entry, stateless_wire_cache_slots>
-        stateless_wire_cache_{};
-    bool stateless_wire_cache_any_{false};
-    http3_request inline_cached_request_{};
-    std::size_t inline_cached_slot_idx_{stateless_wire_cache_slots};
-    std::uint64_t inline_cached_hash_{};
     http3_response inline_response_{};
     bool peer_control_stream_seen_{};
     bool peer_settings_seen_{};

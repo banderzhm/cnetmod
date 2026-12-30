@@ -1581,153 +1581,38 @@ void http3_server_session::serve_peer_stream(stream_id id)
         spawn_local(conn_.context(), cancel_owned(id, 0U));
         return;
     }
-    // Fast path for repeated stateless HTTP/3 requests: when the QPACK dynamic
-    // table is empty (e.g. default qpack_max_table_capacity == 0) and no
-    // blocked header blocks exist for this stream, identical wire bytes always
-    // decode to the identical http3_request with zero decoder acknowledgements.
     const auto wire_view = wire.readable_view();
-    auto hash_wire = [](byte_view v) noexcept -> std::uint64_t
+    if (!request_header_mutex_.try_lock())
     {
-        std::uint64_t h = 14695981039346656037ULL;
-        const auto* p = reinterpret_cast<const unsigned char*>(v.data());
-        std::size_t n = v.size();
-        while (n >= 8U)
-        {
-            std::uint64_t w{};
-            std::memcpy(&w, p, 8U);
-            h ^= w;
-            h *= 1099511628211ULL;
-            p += 8U;
-            n -= 8U;
-        }
-        while (n-- > 0U)
-        {
-            h ^= *p++;
-            h *= 1099511628211ULL;
-        }
-        return h;
-    };
-
-    const bool cacheable_wire =
-        wire_view.size() >= 2U && wire_view.size() <= 512U &&
-        decoder_.get_dynamic_table_size() == 0U &&
-        (completed_headers_.empty() || completed_header_blocks(id).empty());
-    const std::uint64_t wire_hash = cacheable_wire ? hash_wire(wire_view) : 0ULL;
-    http3_request* active_request = nullptr;
-    bool hit_wire_cache = false;
-    if (cacheable_wire && stateless_wire_cache_any_)
-    {
-        const auto slot_idx = wire_hash & (stateless_wire_cache_slots - 1U);
-        const auto& slot = stateless_wire_cache_[slot_idx];
-        if (slot.hash == wire_hash && slot.wire.size() == wire_view.size() &&
-            std::memcmp(slot.wire.data(), wire_view.data(), wire_view.size()) == 0)
-        {
-            const bool reusable =
-                inline_cached_slot_idx_ == slot_idx &&
-                inline_cached_hash_ == wire_hash &&
-                inline_cached_request_.method == slot.request.method &&
-                inline_cached_request_.path == slot.request.path &&
-                inline_cached_request_.headers.size() == slot.request.headers.size() &&
-                std::equal(inline_cached_request_.headers.begin(),
-                    inline_cached_request_.headers.end(),
-                    slot.request.headers.begin()) &&
-                inline_cached_request_.body.empty() &&
-                inline_cached_request_.trailers.empty();
-            if (!reusable)
-            {
-                inline_cached_request_.method = slot.request.method;
-                inline_cached_request_.path.assign(slot.request.path);
-                inline_cached_request_.scheme.assign(slot.request.scheme);
-                inline_cached_request_.host.assign(slot.request.host);
-                inline_cached_request_.port = slot.request.port;
-                inline_cached_request_.protocol.assign(slot.request.protocol);
-                inline_cached_request_.version = slot.request.version;
-                inline_cached_request_.headers = slot.request.headers;
-                inline_cached_request_.priority = slot.request.priority;
-                inline_cached_request_.body.clear();
-                inline_cached_request_.trailers.clear();
-                inline_cached_slot_idx_ = slot_idx;
-                inline_cached_hash_ = wire_hash;
-            }
-            inline_cached_request_.request_stream = id;
-            active_request = &inline_cached_request_;
-            hit_wire_cache = true;
-        }
+        hand_off(true);
+        return;
     }
-
     std::expected<http3_request, std::error_code> parsed;
-    if (!hit_wire_cache)
+    std::shared_ptr<channel<std::monostate>> qpack_waiter;
     {
-        if (!request_header_mutex_.try_lock())
-        {
-            hand_off(true);
-            return;
-        }
-        std::shared_ptr<channel<std::monostate>> qpack_waiter;
-        {
-            async_lock_guard header_guard{request_header_mutex_, std::adopt_lock};
-            parsed = request_from_frames(decoder_, wire_view, id,
-                completed_header_blocks(id), &inline_request_headers_,
-                &inline_request_trailers_);
-            // Decoder acknowledgements are left pending: run() commits them for
-            // the whole accept batch before it flushes the responses.
-            if (!parsed && parsed.error() == std::make_error_code(std::errc::resource_unavailable_try_again))
-                qpack_waiter = qpack_waiter_for(qpack_waiters_, id);
-            else
-                qpack_waiters_.erase(id);
-        }
-        if (!parsed)
-        {
-            if (qpack_waiter)
-            {
-                hand_off(true, std::move(qpack_waiter));
-                return;
-            }
-            ++active_streams_;
-            spawn_local(conn_.context(), close_owned(id, parsed.error()));
-            return;
-        }
-        if (cacheable_wire && parsed->body.empty() && parsed->trailers.empty() &&
-            parsed->headers.size() <= 16U)
-        {
-            bool sensitive = false;
-            for (const auto& [k, v] : parsed->headers)
-            {
-                (void)v;
-                if (k.size() == 6U || k.size() == 13U || k.size() == 19U)
-                {
-                    auto eq_ci = [](std::string_view a, std::string_view b) noexcept
-                    {
-                        if (a.size() != b.size())
-                            return false;
-                        for (std::size_t i = 0; i < a.size(); ++i)
-                        {
-                            const auto c = static_cast<unsigned char>(a[i]);
-                            if (static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c) != b[i])
-                                return false;
-                        }
-                        return true;
-                    };
-                    if (eq_ci(k, "cookie") || eq_ci(k, "authorization") ||
-                        eq_ci(k, "proxy-authorization"))
-                    {
-                        sensitive = true;
-                        break;
-                    }
-                }
-            }
-            if (!sensitive)
-            {
-                auto& slot =
-                    stateless_wire_cache_[wire_hash & (stateless_wire_cache_slots - 1U)];
-                slot.hash = wire_hash;
-                slot.wire.assign(wire_view.begin(), wire_view.end());
-                slot.request = *parsed;
-                stateless_wire_cache_any_ = true;
-            }
-        }
-        active_request = &*parsed;
+        async_lock_guard header_guard{request_header_mutex_, std::adopt_lock};
+        parsed = request_from_frames(decoder_, wire_view, id,
+            completed_header_blocks(id), &inline_request_headers_,
+            &inline_request_trailers_);
+        // Decoder acknowledgements are left pending: run() commits them for
+        // the whole accept batch before it flushes the responses.
+        if (!parsed && parsed.error() == std::make_error_code(std::errc::resource_unavailable_try_again))
+            qpack_waiter = qpack_waiter_for(qpack_waiters_, id);
+        else
+            qpack_waiters_.erase(id);
     }
+    if (!parsed)
+    {
+        if (qpack_waiter)
+        {
+            hand_off(true, std::move(qpack_waiter));
+            return;
+        }
+        ++active_streams_;
+        spawn_local(conn_.context(), close_owned(id, parsed.error()));
+        return;
+    }
+    http3_request* active_request = &*parsed;
 
     ++active_streams_;
     if (active_request->body.size() > request_body_options_.max_bytes)
@@ -1751,13 +1636,10 @@ void http3_server_session::serve_peer_stream(stream_id id)
     // outlive this point. Keep the vector allocations for the next inline
     // request while the remaining response path uses only the method.
     const auto method = active_request->method;
-    if (!hit_wire_cache)
-    {
-        inline_request_headers_ = std::move(parsed->headers);
-        inline_request_headers_.clear();
-        inline_request_trailers_ = std::move(parsed->trailers);
-        inline_request_trailers_.clear();
-    }
+    inline_request_headers_ = std::move(parsed->headers);
+    inline_request_headers_.clear();
+    inline_request_trailers_ = std::move(parsed->trailers);
+    inline_request_trailers_.clear();
 
     // The common response (no pushes, no body producer, a consistent
     // length) is encoded and committed here; anything else, or a lock or
