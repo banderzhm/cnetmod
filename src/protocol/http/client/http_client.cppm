@@ -295,6 +295,8 @@ private:
         http2
     };
 
+    struct h2_driver;
+
     struct connection_state
     {
         std::optional<tcp::connection> conn;
