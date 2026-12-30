@@ -1230,60 +1230,6 @@ auto http3_server_session::send_response(stream_id id, http_method method,
         co_return;
     }
 
-    if (response.static_headers && response.headers.empty() &&
-        response.trailers.empty() && response.pushes.empty() &&
-        !response.body_source && !response.shared_body &&
-        response.status == response.static_headers->status())
-    {
-        const auto hdr = response.static_headers->encoded();
-        const auto body_len = suppress_body ? std::size_t{0U} : response.body.size();
-        auto append_varint = [](std::vector<std::byte>& dst, std::uint64_t v)
-        {
-            if (v < 64ULL)
-            {
-                dst.push_back(static_cast<std::byte>(v));
-            }
-            else if (v < 16384ULL)
-            {
-                dst.push_back(static_cast<std::byte>(0x40U | ((v >> 8U) & 0x3fU)));
-                dst.push_back(static_cast<std::byte>(v & 0xffU));
-            }
-            else
-            {
-                dst.push_back(static_cast<std::byte>(0x80U | ((v >> 24U) & 0x3fU)));
-                dst.push_back(static_cast<std::byte>((v >> 16U) & 0xffU));
-                dst.push_back(static_cast<std::byte>((v >> 8U) & 0xffU));
-                dst.push_back(static_cast<std::byte>(v & 0xffU));
-            }
-        };
-        inline_send_buf_.clear();
-        inline_send_buf_.reserve(16U + hdr.size() + body_len);
-        inline_send_buf_.push_back(std::byte{0x01});
-        append_varint(inline_send_buf_, hdr.size());
-        inline_send_buf_.insert(inline_send_buf_.end(), hdr.begin(), hdr.end());
-        if (body_len != 0U)
-        {
-            inline_send_buf_.push_back(std::byte{0x00});
-            append_varint(inline_send_buf_, body_len);
-            const auto* bp = reinterpret_cast<const std::byte*>(response.body.data());
-            inline_send_buf_.insert(inline_send_buf_.end(), bp, bp + body_len);
-        }
-        auto sent = conn_.try_send_now(id, inline_send_buf_, {}, true);
-        if (!sent)
-        {
-            spawn_local(conn_.context(), respond_owned(
-                id, method, std::move(response)));
-            return;
-        }
-        if (!*sent)
-        {
-            spawn_local(conn_.context(), cancel_owned(id, 0U));
-            return;
-        }
-        inline_writes_pending_ = true;
-        finish_peer_stream(id, false);
-        return;
-    }
     const auto declared_length = response_declared_length(response);
     if (!declared_length)
     {
