@@ -327,6 +327,15 @@ private:
     native_handle_t handle_ = invalid_handle;
     address_family family_ = address_family::unspecified;
     bool udp_receive_coalescing_enabled_{};
+#if defined(CNETMOD_HAS_EPOLL) && !defined(CNETMOD_HAS_IO_URING)
+    // Owner-loop hints only. A moved socket starts with a fresh budget.
+    unsigned char read_streak_{};
+    unsigned char write_streak_{};
+    friend auto epoll_io_streak(socket& s, bool write) noexcept -> unsigned char&
+    {
+        return write ? s.write_streak_ : s.read_streak_;
+    }
+#endif
 #ifdef CNETMOD_PLATFORM_WINDOWS
     bool skip_completion_on_success_{};
     bool registered_io_requested_{};

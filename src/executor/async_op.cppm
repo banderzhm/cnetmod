@@ -45,6 +45,9 @@ export auto async_connect(io_context& ctx, socket& sock, const endpoint& ep,
     cancel_token& token)
     -> task<std::expected<void, std::error_code>>;
 
+/// The epoll backend borrows the socket and buffer until completion. Keep
+/// the socket on its owner loop and serialize operations in each direction.
+/// A read and a write may overlap. Ready operations can complete inline.
 /// Async read
 /// Usage: auto n = co_await async_read(ctx, sock, buf);
 export auto async_read(io_context& ctx, socket& sock, mutable_buffer buf)

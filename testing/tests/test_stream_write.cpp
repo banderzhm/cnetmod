@@ -120,6 +120,84 @@ auto pair() -> std::array<cnetmod::socket, 2>
         cnetmod::socket::from_native(descriptors[1])};
 }
 
+#if defined(CNETMOD_HAS_EPOLL) && !defined(CNETMOD_HAS_IO_URING)
+auto check_stream_reads(cnetmod::io_context& io) -> cnetmod::task<void>
+{
+    using namespace cnetmod;
+    auto sockets = pair();
+    std::array<std::byte, 8> data{};
+    const int peer = sockets[1].native_handle();
+    require(::send(peer, "abc", 3, MSG_NOSIGNAL) == 3, "seed readable bytes");
+    cancel_token cancelled;
+    cancelled.cancel();
+    const auto rejected = co_await async_read(io, sockets[0], buffer(data), cancelled);
+    require(!rejected && rejected.error() == make_error_code(errc::operation_aborted),
+        "pre-cancelled read leaves queued bytes untouched");
+
+    cancel_token live;
+    const auto first = co_await async_read(io, sockets[0], buffer(data), live);
+    require(first && *first == 3 && std::memcmp(data.data(), "abc", 3) == 0,
+        "short read preserves queued bytes");
+
+    // Leave one read suspended and ensure neither a competing read nor a
+    // simultaneous write can steal its readiness or its cancellation.
+    cancel_token pending;
+    bool retired = false;
+    bool aborted = false;
+    const auto reader = [&]() -> task<void>
+    {
+        const auto result = co_await async_read(io, sockets[0], buffer(data), pending);
+        aborted = !result && result.error() == make_error_code(errc::operation_aborted);
+        retired = true;
+    };
+    dispatch_guarded<observe_dispatch_failure>(io, reader());
+    std::array<std::byte, 1> scratch{};
+    const auto duplicate = co_await async_read(io, sockets[0], buffer(scratch));
+    require(!duplicate && duplicate.error() == make_error_code(errc::operation_in_progress),
+        "overlapping read does not replace first waiter");
+    const auto sent = co_await async_write(io, sockets[0], const_buffer{"x", 1}, live);
+    char byte{};
+    require(sent && *sent == 1 && ::recv(peer, &byte, 1, MSG_DONTWAIT) == 1 && byte == 'x',
+        "full-duplex write while read is pending");
+    pending.cancel();
+    while (!retired)
+        (void)co_await async_sleep(io, std::chrono::milliseconds{1});
+    require(aborted, "pending read cancellation");
+
+    require(::send(peer, "z", 1, MSG_NOSIGNAL) == 1, "seed after cancellation");
+    sockets[1].close();
+    const auto last = co_await async_read(io, sockets[0], buffer(data));
+    require(last && *last == 1 && data[0] == std::byte{'z'}, "read after cancellation");
+    const auto eof = co_await async_read(io, sockets[0], buffer(data));
+    require(!eof && eof.error() == make_error_code(errc::end_of_file), "EOF after drain");
+
+    auto ready = pair();
+    std::array<std::byte, 128> seed{};
+    require(::send(ready[1].native_handle(), seed.data(), seed.size(), MSG_NOSIGNAL) ==
+        static_cast<ssize_t>(seed.size()), "seed continuous reads");
+    bool progressed = false;
+    spawn_guarded<observe_dispatch_failure>(io, mark_started(progressed));
+    for (std::size_t i = 0; i < seed.size(); ++i)
+    {
+        auto n = co_await async_read(io, ready[0], buffer(scratch));
+        require(n && *n == 1, "continuous ready read");
+    }
+    require(progressed, "continuous ready reads yield to another task");
+
+    progressed = false;
+    spawn_guarded<observe_dispatch_failure>(io, mark_started(progressed));
+    for (std::size_t i = 0; i < seed.size(); ++i)
+    {
+        auto n = co_await async_write(io, ready[0], const_buffer{"y", 1});
+        require(n && *n == 1, "continuous ready write");
+        require(::recv(ready[1].native_handle(), &byte, 1, MSG_DONTWAIT) == 1 && byte == 'y',
+            "continuous writes preserve data");
+    }
+    require(progressed, "continuous ready writes yield to another task");
+}
+
+#endif
+
 auto run(cnetmod::io_context& io) -> cnetmod::task<void>
 {
 #ifdef CNETMOD_HAS_IO_URING
@@ -142,6 +220,9 @@ auto run(cnetmod::io_context& io) -> cnetmod::task<void>
     require(!deferred, "spawn retains deferred ordering");
     while (!deferred)
         (void)co_await cnetmod::async_sleep(io, std::chrono::milliseconds{1});
+#if defined(CNETMOD_HAS_EPOLL) && !defined(CNETMOD_HAS_IO_URING)
+    co_await check_stream_reads(io);
+#endif
     auto sockets = pair();
     const std::string byte = "x";
     cnetmod::cancel_token cancelled;

@@ -336,96 +336,109 @@ auto async_connect(io_context& ctx, socket& sock, const endpoint& ep,
     co_return std::expected<void, std::error_code>{};
 }
 
+namespace {
+constexpr unsigned char inline_limit = 32;
+constexpr unsigned char io_pending = 255;
+
+// Keep independent budgets for full-duplex sockets. A short transfer hints
+// that the next request should wait for readiness instead of probing again.
+struct stream_turn
+{
+    unsigned char& streak;
+    unsigned char next = 0;
+    ~stream_turn() { streak = next; }
+};
+
+template<bool Cancellable, class Buffer>
+auto epoll_transfer(io_context& ctx, socket& sock, Buffer buf, cancel_token* token)
+    -> task<std::expected<std::size_t, std::error_code>>
+{
+    constexpr bool write = std::is_same_v<Buffer, const_buffer>;
+    const int fd = sock.native_handle();
+    if constexpr (Cancellable)
+        if (token->is_cancelled())
+            co_return std::unexpected(make_error_code(errc::operation_aborted));
+
+    auto& streak = epoll_io_streak(sock, write);
+    if (streak == io_pending)
+        co_return std::unexpected(make_error_code(errc::operation_in_progress));
+    stream_turn turn{streak};
+    const auto previous = std::exchange(streak, io_pending);
+    bool probe = previous < inline_limit && ctx.running_in_this_thread();
+    auto& epoll = static_cast<epoll_context&>(ctx);
+    constexpr auto events = write ? EPOLLOUT : EPOLLIN;
+
+    // MSG_DONTWAIT also works on blocking descriptors adopted via from_native.
+    ssize_t n;
+    bool waited = false;
+    for (;;)
+    {
+        if (probe)
+        {
+            do
+            {
+                if constexpr (write)
+                    n = ::send(fd, buf.data, buf.size, MSG_DONTWAIT | MSG_NOSIGNAL);
+                else
+                    n = ::recv(fd, buf.data, buf.size, MSG_DONTWAIT);
+            } while (n < 0 && errno == EINTR);
+            if (n >= 0)
+                break;
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+                co_return std::unexpected(make_error_code(from_native_error(errno)));
+        }
+
+        waited = true;
+        if constexpr (Cancellable)
+        {
+            epoll_cancel_awaiter aw{epoll, fd, events, *token};
+            co_await aw;
+            if (aw.sync_error)
+                co_return std::unexpected(aw.sync_error);
+            if (token->is_cancelled())
+                co_return std::unexpected(make_error_code(errc::operation_aborted));
+        }
+        else
+        {
+            epoll_awaiter aw{epoll, fd, events};
+            co_await aw;
+            if (aw.sync_error)
+                co_return std::unexpected(aw.sync_error);
+        }
+        // Readiness can be stale. Rearm ONESHOT if the retry would block.
+        probe = true;
+    }
+
+    if (!write && n == 0)
+        co_return std::unexpected(make_error_code(errc::end_of_file));
+    const auto bytes = static_cast<std::size_t>(n);
+    turn.next = bytes < buf.size ? inline_limit : (waited ? 0 : previous + 1);
+    co_return bytes;
+}
+} // namespace
+
 auto async_read(io_context& ctx, socket& sock, mutable_buffer buf)
     -> task<std::expected<std::size_t, std::error_code>>
 {
-    auto& epoll = static_cast<epoll_context&>(ctx);
-
-    // Wait for socket to be readable
-    epoll_awaiter aw{epoll, static_cast<int>(sock.native_handle()), EPOLLIN};
-    co_await aw;
-    if (aw.sync_error)
-        co_return std::unexpected(aw.sync_error);
-
-    ssize_t n = ::recv(static_cast<int>(sock.native_handle()),
-        buf.data, buf.size, 0);
-    if (n < 0)
-        co_return std::unexpected(last_error());
-    if (n == 0)
-        co_return std::unexpected(make_error_code(errc::end_of_file));
-
-    co_return static_cast<std::size_t>(n);
+    return epoll_transfer<false>(ctx, sock, buf, nullptr);
 }
 
-auto async_read(io_context& ctx, socket& sock, mutable_buffer buf,
-    cancel_token& token)
+auto async_read(io_context& ctx, socket& sock, mutable_buffer buf, cancel_token& token)
     -> task<std::expected<std::size_t, std::error_code>>
 {
-    if (token.is_cancelled())
-        co_return std::unexpected(make_error_code(errc::operation_aborted));
-
-    auto& epoll = static_cast<epoll_context&>(ctx);
-
-    epoll_cancel_awaiter aw{epoll, static_cast<int>(sock.native_handle()),
-        EPOLLIN, token};
-    co_await aw;
-    if (aw.sync_error)
-        co_return std::unexpected(aw.sync_error);
-    if (token.is_cancelled())
-        co_return std::unexpected(make_error_code(errc::operation_aborted));
-
-    ssize_t n = ::recv(static_cast<int>(sock.native_handle()),
-        buf.data, buf.size, 0);
-    if (n < 0)
-        co_return std::unexpected(last_error());
-    if (n == 0)
-        co_return std::unexpected(make_error_code(errc::end_of_file));
-
-    co_return static_cast<std::size_t>(n);
+    return epoll_transfer<true>(ctx, sock, buf, &token);
 }
 
 auto async_write(io_context& ctx, socket& sock, const_buffer buf)
     -> task<std::expected<std::size_t, std::error_code>>
 {
-    auto& epoll = static_cast<epoll_context&>(ctx);
-
-    // Wait for socket to be writable
-    epoll_awaiter aw{epoll, static_cast<int>(sock.native_handle()), EPOLLOUT};
-    co_await aw;
-    if (aw.sync_error)
-        co_return std::unexpected(aw.sync_error);
-
-    ssize_t n = ::send(static_cast<int>(sock.native_handle()),
-        buf.data, buf.size, MSG_NOSIGNAL);
-    if (n < 0)
-        co_return std::unexpected(last_error());
-
-    co_return static_cast<std::size_t>(n);
+    return epoll_transfer<false>(ctx, sock, buf, nullptr);
 }
 
-auto async_write(io_context& ctx, socket& sock, const_buffer buf,
-    cancel_token& token)
+auto async_write(io_context& ctx, socket& sock, const_buffer buf, cancel_token& token)
     -> task<std::expected<std::size_t, std::error_code>>
 {
-    if (token.is_cancelled())
-        co_return std::unexpected(make_error_code(errc::operation_aborted));
-
-    auto& epoll = static_cast<epoll_context&>(ctx);
-
-    epoll_cancel_awaiter aw{epoll, static_cast<int>(sock.native_handle()),
-        EPOLLOUT, token};
-    co_await aw;
-    if (aw.sync_error)
-        co_return std::unexpected(aw.sync_error);
-    if (token.is_cancelled())
-        co_return std::unexpected(make_error_code(errc::operation_aborted));
-
-    ssize_t n = ::send(static_cast<int>(sock.native_handle()),
-        buf.data, buf.size, MSG_NOSIGNAL);
-    if (n < 0)
-        co_return std::unexpected(last_error());
-
-    co_return static_cast<std::size_t>(n);
+    return epoll_transfer<true>(ctx, sock, buf, &token);
 }
 
 auto async_wait_readable(io_context& ctx, socket& sock)

@@ -144,6 +144,9 @@ auto socket::operator=(socket&& other) noexcept -> socket&
     {
         close();
         handle_ = other.handle_;
+#if defined(CNETMOD_HAS_EPOLL) && !defined(CNETMOD_HAS_IO_URING)
+        read_streak_ = write_streak_ = 0;
+#endif
         family_ = other.family_;
         udp_receive_coalescing_enabled_ = other.udp_receive_coalescing_enabled_;
 #ifdef CNETMOD_PLATFORM_WINDOWS

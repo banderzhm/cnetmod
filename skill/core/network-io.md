@@ -195,6 +195,8 @@ export auto async_write(io_context& ctx, socket& sock, const_buffer buf,
     cancel_token& token) -> task<expected<size_t, error_code>>;
 ```
 
+使用 epoll 后端时，`async_read` 和 `async_write` 在所属事件循环中可以立即完成。请保持 socket 和缓冲区有效，直到操作结束。读和写可以同时进行，但同一方向要串行调用。若同方向已有操作挂起，第二次调用会返回 `errc::operation_in_progress`。单次操作可能只传输部分数据，需要完整发送时请用 `async_write_all`。
+
 #### `async_write_all()`
 **签名**:
 ```cpp
