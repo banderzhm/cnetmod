@@ -7,6 +7,7 @@ export import :config;
 export namespace logger {
 
 namespace detail {
+    [[nodiscard]] auto is_enabled(level lv) noexcept -> bool;
     void write_log(
         level lv, std::string_view message,
         const std::source_location& loc = std::source_location::current());
@@ -71,6 +72,8 @@ struct trace
     template <typename... Args>
     trace(detail::fmt_loc<std::type_identity_t<Args>...> format, Args&&... args)
     {
+        if (!detail::is_enabled(level::trace))
+            return;
         detail::write_log(level::trace,
             std::format(format.fmt, std::forward<Args>(args)...),
             format.loc);
@@ -85,6 +88,8 @@ struct debug
     template <typename... Args>
     debug(detail::fmt_loc<std::type_identity_t<Args>...> format, Args&&... args)
     {
+        if (!detail::is_enabled(level::debug))
+            return;
         detail::write_log(level::debug,
             std::format(format.fmt, std::forward<Args>(args)...),
             format.loc);
@@ -99,6 +104,8 @@ struct info
     template <typename... Args>
     info(detail::fmt_loc<std::type_identity_t<Args>...> format, Args&&... args)
     {
+        if (!detail::is_enabled(level::info))
+            return;
         detail::write_log(level::info,
             std::format(format.fmt, std::forward<Args>(args)...),
             format.loc);
@@ -113,6 +120,8 @@ struct warn
     template <typename... Args>
     warn(detail::fmt_loc<std::type_identity_t<Args>...> format, Args&&... args)
     {
+        if (!detail::is_enabled(level::warn))
+            return;
         detail::write_log(level::warn,
             std::format(format.fmt, std::forward<Args>(args)...),
             format.loc);
@@ -127,6 +136,8 @@ struct error
     template <typename... Args>
     error(detail::fmt_loc<std::type_identity_t<Args>...> format, Args&&... args)
     {
+        if (!detail::is_enabled(level::error))
+            return;
         detail::write_log(level::error,
             std::format(format.fmt, std::forward<Args>(args)...),
             format.loc);
@@ -142,6 +153,8 @@ struct critical
     critical(detail::fmt_loc<std::type_identity_t<Args>...> format,
         Args&&... args)
     {
+        if (!detail::is_enabled(level::critical))
+            return;
         detail::write_log(level::critical,
             std::format(format.fmt, std::forward<Args>(args)...),
             format.loc);

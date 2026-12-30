@@ -25,10 +25,10 @@ struct log_event
     level severity{};
     output_format format{output_format::text};
     bool has_source{};
+    std::uint32_t source_line{};
+    const char* source_file{nullptr};
+    std::size_t thread_hash{};
     std::chrono::system_clock::time_point observed_at;
-    std::string timestamp;
-    std::string thread_id;
-    std::string source;
     std::string message;
     std::string trace_id;
     std::string span_id;
@@ -37,7 +37,7 @@ struct log_event
 struct logger_state
 {
     // Configuration and sink lifetime need short synchronous transactions;
-    // the hot producer/consumer path itself is CAS-based MPMC.
+    // the hot producer/consumer path itself is lock-free atomic + CAS MPMC.
     concurrent_containers::atomic_rw_latch config_latch;
     concurrent_containers::atomic_rw_latch lifecycle_latch;
     concurrent_containers::bounded_mpmc_queue<log_event> queue{65536};
@@ -50,8 +50,10 @@ struct logger_state
     std::atomic<std::uint64_t> dropped{};
     std::atomic<std::uint64_t> work_epoch{};
     std::atomic<std::uint64_t> drain_epoch{};
-    level threshold{level::info};
-    output_format format{output_format::text};
+    std::atomic<level> threshold{level::info};
+    std::atomic<output_format> format{output_format::text};
+    std::atomic<bool> worker_running{false};
+    std::atomic<bool> has_observers{false};
     bool console{true};
     std::atomic_bool stopping{};
     bool ansi{};
@@ -78,69 +80,156 @@ auto level_name(level value) -> std::string_view
     return "unknown";
 }
 
-auto timestamp() -> std::string
-{
-    using namespace std::chrono;
-    const auto now = system_clock::now();
-    const auto day = floor<days>(now);
-    const year_month_day ymd{day};
-    auto time = now - day;
-    const auto hours_part = floor<hours>(time);
-    time -= hours_part;
-    const auto minutes_part = floor<minutes>(time);
-    time -= minutes_part;
-    const auto seconds_part = floor<seconds>(time);
-    time -= seconds_part;
-    return std::format("{:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}.{:03d}",
-        static_cast<int>(ymd.year()),
-        static_cast<unsigned>(ymd.month()),
-        static_cast<unsigned>(ymd.day()), hours_part.count(),
-        minutes_part.count(), seconds_part.count(),
-        floor<milliseconds>(time).count());
-}
-
-auto thread_id() -> std::string
+auto current_thread_hash() noexcept -> std::size_t
 {
     thread_local const auto cached =
-        std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+        std::hash<std::thread::id>{}(std::this_thread::get_id());
     return cached;
 }
 
-auto filename(std::string_view path) -> std::string_view
+auto filename(std::string_view path) noexcept -> std::string_view
 {
     const auto pos = path.find_last_of("/\\");
     return pos == std::string_view::npos ? path : path.substr(pos + 1);
 }
 
-auto json_escape(std::string_view text) -> std::string
+struct worker_formatter
 {
-    std::string out;
-    out.reserve(text.size() + 8);
+    std::chrono::sys_seconds cached_sec{};
+    bool has_cached_sec{false};
+    char sec_prefix[20]{}; // "YYYY-MM-DD HH:MM:SS."
+    char ts_buf[32]{};
+    char tid_buf[32]{};
+    std::string source_buf;
+    std::string line_buf;
+
+    worker_formatter()
+    {
+        source_buf.reserve(64);
+        line_buf.reserve(512);
+    }
+
+    auto format_timestamp(std::chrono::system_clock::time_point tp) noexcept
+        -> std::string_view
+    {
+        using namespace std::chrono;
+        const auto sec = floor<seconds>(tp);
+        if (!has_cached_sec || sec != cached_sec)
+        {
+            const auto day = floor<days>(sec);
+            const year_month_day ymd{day};
+            auto rem = sec - day;
+            const auto h = floor<hours>(rem);
+            rem -= h;
+            const auto m = floor<minutes>(rem);
+            rem -= m;
+            const auto s = floor<seconds>(rem);
+
+            const auto y = static_cast<int>(ymd.year());
+            const auto mo = static_cast<unsigned>(ymd.month());
+            const auto d = static_cast<unsigned>(ymd.day());
+            const auto hh = static_cast<unsigned>(h.count());
+            const auto mm = static_cast<unsigned>(m.count());
+            const auto ss = static_cast<unsigned>(s.count());
+
+            auto write2 = [](char* dst, unsigned v) noexcept
+            {
+                dst[0] = static_cast<char>('0' + (v / 10U) % 10U);
+                dst[1] = static_cast<char>('0' + (v % 10U));
+            };
+            const auto ay = static_cast<unsigned>(y < 0 ? -y : y);
+            sec_prefix[0] = static_cast<char>('0' + (ay / 1000U) % 10U);
+            sec_prefix[1] = static_cast<char>('0' + (ay / 100U) % 10U);
+            sec_prefix[2] = static_cast<char>('0' + (ay / 10U) % 10U);
+            sec_prefix[3] = static_cast<char>('0' + (ay % 10U));
+            sec_prefix[4] = '-';
+            write2(sec_prefix + 5, mo);
+            sec_prefix[7] = '-';
+            write2(sec_prefix + 8, d);
+            sec_prefix[10] = ' ';
+            write2(sec_prefix + 11, hh);
+            sec_prefix[13] = ':';
+            write2(sec_prefix + 14, mm);
+            sec_prefix[16] = ':';
+            write2(sec_prefix + 17, ss);
+            sec_prefix[19] = '.';
+
+            cached_sec = sec;
+            has_cached_sec = true;
+        }
+
+        const auto ms = static_cast<unsigned>(
+            duration_cast<milliseconds>(tp - sec).count());
+        std::memcpy(ts_buf, sec_prefix, 20U);
+        ts_buf[20] = static_cast<char>('0' + (ms / 100U) % 10U);
+        ts_buf[21] = static_cast<char>('0' + (ms / 10U) % 10U);
+        ts_buf[22] = static_cast<char>('0' + (ms % 10U));
+        return std::string_view{ts_buf, 23U};
+    }
+
+    auto format_thread_id(std::size_t hash) noexcept -> std::string_view
+    {
+        const auto [ptr, ec] = std::to_chars(tid_buf, tid_buf + sizeof(tid_buf), hash);
+        if (ec != std::errc{})
+            return {};
+        return std::string_view{tid_buf, static_cast<std::size_t>(ptr - tid_buf)};
+    }
+
+    auto format_source(const log_event& event) -> std::string_view
+    {
+        if (!event.has_source || event.source_file == nullptr)
+            return {};
+        source_buf.clear();
+        source_buf.append(filename(event.source_file));
+        source_buf.push_back(':');
+        char line_num[16];
+        const auto [ptr, ec] =
+            std::to_chars(line_num, line_num + sizeof(line_num), event.source_line);
+        if (ec == std::errc{})
+            source_buf.append(line_num, static_cast<std::size_t>(ptr - line_num));
+        return source_buf;
+    }
+};
+
+void append_json_escaped(std::string& out, std::string_view text)
+{
+    static constexpr char hex[] = "0123456789abcdef";
     for (const char c : text)
+    {
         switch (c)
         {
         case '"':
-            out += "\\\"";
+            out.append("\\\"");
             break;
         case '\\':
-            out += "\\\\";
+            out.append("\\\\");
             break;
         case '\n':
-            out += "\\n";
+            out.append("\\n");
             break;
         case '\r':
-            out += "\\r";
+            out.append("\\r");
             break;
         case '\t':
-            out += "\\t";
+            out.append("\\t");
             break;
         default:
-            if (static_cast<unsigned char>(c) < 0x20)
-                out += std::format("\\u{:04x}", static_cast<unsigned char>(c));
+        {
+            const auto uc = static_cast<unsigned char>(c);
+            if (uc < 0x20U)
+            {
+                char esc[6] = {'\\', 'u', '0', '0',
+                    hex[(uc >> 4U) & 0x0FU], hex[uc & 0x0FU]};
+                out.append(esc, 6U);
+            }
             else
-                out += c;
+            {
+                out.push_back(c);
+            }
+            break;
         }
-    return out;
+        }
+    }
 }
 
 auto can_enable_ansi() -> bool
@@ -155,39 +244,50 @@ auto can_enable_ansi() -> bool
 #endif
 }
 
-void sink(logger_state& s, const log_event& event)
+void sink(logger_state& s, const log_event& event, std::string_view ts,
+    std::string_view tid, std::string_view src, std::string& line)
 {
-    std::string line;
+    line.clear();
+    const auto lv = level_name(event.severity);
     if (event.format == output_format::json)
     {
-        line =
-            event.has_source
-            ? std::format(
-                  R"({{"timestamp":"{}","level":"{}","thread":"{}","source":"{}","message":"{}"}})",
-                  event.timestamp, level_name(event.severity), event.thread_id,
-                  event.source, json_escape(event.message))
-            : std::format(
-                  R"({{"timestamp":"{}","level":"{}","thread":"{}","message":"{}"}})",
-                  event.timestamp, level_name(event.severity), event.thread_id,
-                  json_escape(event.message));
+        line.append(R"({"timestamp":")");
+        line.append(ts);
+        line.append(R"(","level":")");
+        line.append(lv);
+        line.append(R"(","thread":")");
+        line.append(tid);
+        if (event.has_source)
+        {
+            line.append(R"(","source":")");
+            line.append(src);
+        }
+        line.append(R"(","message":")");
+        append_json_escaped(line, event.message);
+        line.append(R"("})");
     }
     else
     {
-        line = event.has_source
-            ? std::format("[{}] [{}] [{}] [{}] {}", event.timestamp,
-                  level_name(event.severity), event.thread_id,
-                  event.source, event.message)
-            : std::format("[{}] [{}] [{}] {}", event.timestamp,
-                  level_name(event.severity), event.thread_id,
-                  event.message);
+        line.push_back('[');
+        line.append(ts);
+        line.append("] [");
+        line.append(lv);
+        line.append("] [");
+        line.append(tid);
+        if (event.has_source)
+        {
+            line.append("] [");
+            line.append(src);
+        }
+        line.append("] ");
+        line.append(event.message);
     }
+    line.push_back('\n');
+
     if (s.console)
-    {
         std::fwrite(line.data(), 1U, line.size(), stderr);
-        std::fputc('\n', stderr);
-    }
     if (s.file.is_open())
-        s.file << line << '\n';
+        s.file.write(line.data(), static_cast<std::streamsize>(line.size()));
 }
 
 auto snapshot_observers(logger_state& s) -> std::vector<observer>
@@ -203,15 +303,16 @@ auto snapshot_observers(logger_state& s) -> std::vector<observer>
     return result;
 }
 
-void notify_observers(const log_event& event, const std::vector<observer>& observers) noexcept
+void notify_observers(const log_event& event, std::string_view tid,
+    std::string_view src, const std::vector<observer>& observers) noexcept
 {
     if (observers.empty())
         return;
     const log_record record{
         .severity = event.severity,
         .message = event.message,
-        .source = event.source,
-        .thread_id = event.thread_id,
+        .source = src,
+        .thread_id = tid,
         .trace_id = event.trace_id,
         .span_id = event.span_id,
         .observed_at = event.observed_at};
@@ -231,6 +332,7 @@ void notify_observers(const log_event& event, const std::vector<observer>& obser
 void worker_loop(std::stop_token token)
 {
     auto& s = state();
+    worker_formatter fmt;
     std::stop_callback wake_on_stop{token, [&s]
         {
             s.work_epoch.fetch_add(1U, std::memory_order_release);
@@ -242,18 +344,24 @@ void worker_loop(std::stop_token token)
         {
             s.queued.fetch_sub(1U, std::memory_order_release);
             s.active_writes.fetch_add(1U, std::memory_order_acq_rel);
+            const auto ts = fmt.format_timestamp(event->observed_at);
+            const auto tid = fmt.format_thread_id(event->thread_hash);
+            const auto src = fmt.format_source(*event);
             {
                 concurrent_containers::exclusive_latch_guard lock{
                     s.config_latch};
-                sink(s, *event);
+                sink(s, *event, ts, tid, src, fmt.line_buf);
             }
-            try
+            if (s.has_observers.load(std::memory_order_acquire))
             {
-                notify_observers(*event, snapshot_observers(s));
-            }
-            catch (...)
-            {
-                // Allocation while snapshotting observers is non-fatal.
+                try
+                {
+                    notify_observers(*event, tid, src, snapshot_observers(s));
+                }
+                catch (...)
+                {
+                    // Allocation while snapshotting observers is non-fatal.
+                }
             }
             s.active_writes.fetch_sub(1U, std::memory_order_release);
         }
@@ -278,20 +386,27 @@ void worker_loop(std::stop_token token)
 void ensure_worker()
 {
     auto& s = state();
+    if (s.worker_running.load(std::memory_order_acquire))
+        return;
     concurrent_containers::exclusive_latch_guard lock{s.lifecycle_latch};
     if (s.worker.joinable())
+    {
+        s.worker_running.store(true, std::memory_order_release);
         return;
+    }
     s.stopping.store(false, std::memory_order_release);
     s.worker = std::jthread([](std::stop_token token)
         {
             worker_loop(token);
         });
+    s.worker_running.store(true, std::memory_order_release);
 }
 
 void stop_worker()
 {
     auto& s = state();
     concurrent_containers::exclusive_latch_guard lock{s.lifecycle_latch};
+    s.worker_running.store(false, std::memory_order_release);
     if (!s.worker.joinable())
         return;
     s.stopping.store(true, std::memory_order_release);
@@ -301,18 +416,25 @@ void stop_worker()
     s.worker.join();
 }
 
-void write_log(level value, std::string_view message,
-    const std::source_location& location)
+auto is_enabled(level lv) noexcept -> bool
+{
+    const auto threshold = state().threshold.load(std::memory_order_relaxed);
+    return threshold != level::off && lv >= threshold;
+}
+
+void enqueue_log(level value, bool has_source, const char* file,
+    std::uint32_t line, std::string_view message,
+    std::string_view trace_id, std::string_view span_id)
 {
     auto& s = state();
-    output_format event_format;
-    {
-        concurrent_containers::shared_latch_guard lock{s.config_latch};
-        if (value < s.threshold || s.threshold == level::off)
-            return;
-        event_format = s.format;
-    }
-    ensure_worker();
+    const auto threshold = s.threshold.load(std::memory_order_relaxed);
+    if (value < threshold || threshold == level::off)
+        return;
+    const auto event_format = s.format.load(std::memory_order_relaxed);
+
+    if (!s.worker_running.load(std::memory_order_acquire))
+        ensure_worker();
+
     const auto queued = s.queued.fetch_add(1U, std::memory_order_acq_rel);
     const auto configured_limit =
         s.queue_limit.load(std::memory_order_acquire);
@@ -325,10 +447,22 @@ void write_log(level value, std::string_view message,
         s.dropped.fetch_add(1U, std::memory_order_relaxed);
         return;
     }
-    const auto observed_at = std::chrono::system_clock::now();
-    if (!s.queue.try_enqueue({value, event_format, true, observed_at, timestamp(), thread_id(),
-            std::format("{}:{}", filename(location.file_name()), location.line()),
-            std::string(message), {}, {}}))
+
+    log_event ev;
+    ev.severity = value;
+    ev.format = event_format;
+    ev.has_source = has_source;
+    ev.source_line = line;
+    ev.source_file = file;
+    ev.thread_hash = current_thread_hash();
+    ev.observed_at = std::chrono::system_clock::now();
+    ev.message.assign(message);
+    if (!trace_id.empty())
+        ev.trace_id.assign(trace_id);
+    if (!span_id.empty())
+        ev.span_id.assign(span_id);
+
+    if (!s.queue.try_enqueue(std::move(ev)))
     {
         s.queued.fetch_sub(1U, std::memory_order_release);
         s.dropped.fetch_add(1U, std::memory_order_relaxed);
@@ -338,84 +472,24 @@ void write_log(level value, std::string_view message,
     s.work_epoch.notify_one();
 }
 
+void write_log(level value, std::string_view message,
+    const std::source_location& location)
+{
+    enqueue_log(value, true, location.file_name(),
+        static_cast<std::uint32_t>(location.line()), message, {}, {});
+}
+
 void write_log_no_src(level value, std::string_view message)
 {
-    auto& s = state();
-    output_format event_format;
-    {
-        concurrent_containers::shared_latch_guard lock{s.config_latch};
-        if (value < s.threshold || s.threshold == level::off)
-            return;
-        event_format = s.format;
-    }
-    ensure_worker();
-    const auto queued = s.queued.fetch_add(1U, std::memory_order_acq_rel);
-    const auto configured_limit =
-        s.queue_limit.load(std::memory_order_acquire);
-    const auto limit = configured_limit < s.queue.capacity()
-        ? configured_limit
-        : s.queue.capacity();
-    if (queued >= limit)
-    {
-        s.queued.fetch_sub(1U, std::memory_order_release);
-        s.dropped.fetch_add(1U, std::memory_order_relaxed);
-        return;
-    }
-    const auto observed_at = std::chrono::system_clock::now();
-    if (!s.queue.try_enqueue({value,
-            event_format,
-            false,
-            observed_at,
-            timestamp(),
-            thread_id(),
-            {},
-            std::string(message),
-            {},
-            {}}))
-    {
-        s.queued.fetch_sub(1U, std::memory_order_release);
-        s.dropped.fetch_add(1U, std::memory_order_relaxed);
-        return;
-    }
-    s.work_epoch.fetch_add(1U, std::memory_order_release);
-    s.work_epoch.notify_one();
+    enqueue_log(value, false, nullptr, 0U, message, {}, {});
 }
 
 void write_log_with_correlation(level value, log_correlation correlation,
     std::string_view message, const std::source_location& location)
 {
-    auto& s = state();
-    output_format event_format;
-    {
-        concurrent_containers::shared_latch_guard lock{s.config_latch};
-        if (value < s.threshold || s.threshold == level::off)
-            return;
-        event_format = s.format;
-    }
-    ensure_worker();
-    const auto queued = s.queued.fetch_add(1U, std::memory_order_acq_rel);
-    const auto configured_limit = s.queue_limit.load(std::memory_order_acquire);
-    const auto limit = configured_limit < s.queue.capacity()
-        ? configured_limit
-        : s.queue.capacity();
-    if (queued >= limit)
-    {
-        s.queued.fetch_sub(1U, std::memory_order_release);
-        s.dropped.fetch_add(1U, std::memory_order_relaxed);
-        return;
-    }
-    const auto observed_at = std::chrono::system_clock::now();
-    if (!s.queue.try_enqueue({value, event_format, true, observed_at, timestamp(), thread_id(),
-            std::format("{}:{}", filename(location.file_name()), location.line()),
-            std::string(message), std::string(correlation.trace_id),
-            std::string(correlation.span_id)}))
-    {
-        s.queued.fetch_sub(1U, std::memory_order_release);
-        s.dropped.fetch_add(1U, std::memory_order_relaxed);
-        return;
-    }
-    s.work_epoch.fetch_add(1U, std::memory_order_release);
-    s.work_epoch.notify_one();
+    enqueue_log(value, true, location.file_name(),
+        static_cast<std::uint32_t>(location.line()), message,
+        correlation.trace_id, correlation.span_id);
 }
 
 } // namespace logger::detail
@@ -436,8 +510,8 @@ void init(const std::string& name, level value, output_format format)
     auto& s = detail::state();
     concurrent_containers::exclusive_latch_guard lock{s.config_latch};
     s.name = name;
-    s.threshold = value;
-    s.format = format;
+    s.threshold.store(value, std::memory_order_release);
+    s.format.store(format, std::memory_order_release);
     s.console = true;
     s.ansi = format == output_format::text && detail::can_enable_ansi();
     if (s.file.is_open())
@@ -459,14 +533,14 @@ void set_level(level value)
 {
     auto& s = detail::state();
     concurrent_containers::exclusive_latch_guard lock{s.config_latch};
-    s.threshold = value;
+    s.threshold.store(value, std::memory_order_release);
 }
 
 void set_format(output_format value)
 {
     auto& s = detail::state();
     concurrent_containers::exclusive_latch_guard lock{s.config_latch};
-    s.format = value;
+    s.format.store(value, std::memory_order_release);
     s.ansi = value == output_format::text && detail::can_enable_ansi();
 }
 
@@ -529,6 +603,7 @@ auto add_observer(observer callback) -> observer_id
     try
     {
         s.observers.emplace_back(identifier, std::move(callback));
+        s.has_observers.store(true, std::memory_order_release);
         return identifier;
     }
     catch (...)
@@ -547,6 +622,7 @@ void remove_observer(observer_id identifier) noexcept
         {
             return item.first == identifier;
         });
+    s.has_observers.store(!s.observers.empty(), std::memory_order_release);
 }
 
 void flush()
