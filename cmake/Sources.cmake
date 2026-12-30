@@ -259,6 +259,7 @@ set(MODULE_INTERFACE_FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/protocol/http/client/client_pool.cppm"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/protocol/http/client/cookie.cppm"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/protocol/http/client/http_client.cppm"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/protocol/http/client/response_semantics.cppm"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/protocol/http/extension/application_result.cppm"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/protocol/http/extension/multipart.cppm"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/protocol/http/extension/multipart_builder.cppm"

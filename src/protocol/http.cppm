@@ -15,6 +15,7 @@ export import :swagger;
 export import :swagger_ui;
 export import :server;
 export import :client;
+export import :client_response_semantics;
 export import :utils;
 export import :application_result;
 export import :cookie;

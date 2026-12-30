@@ -9,6 +9,7 @@ import cnetmod.protocol.http.semantics;
 import :request;
 import :response;
 import :client;
+import :client_response_semantics;
 import cnetmod.core.error;
 import cnetmod.coro.task;
 import cnetmod.coro.cancel;
@@ -18,15 +19,6 @@ import cnetmod.protocol.http.v2.header_compression;
 
 namespace cnetmod::http {
 namespace {
-
-enum class h2_response_phase : std::uint8_t
-{
-    informational,
-    headers_received,
-    trailers_received,
-    completed,
-    reset,
-};
 
 struct h2_stream_ctx
 {
@@ -38,15 +30,11 @@ struct h2_stream_ctx
     std::int64_t send_window = 65'535;
     std::uint32_t recv_window = 65'535;
     std::uint32_t recv_consumed = 0;
-    h2_response_phase phase = h2_response_phase::informational;
-    response resp{200, http_version::http_2};
-    std::string body_acc;
-    std::error_code error{};
+    detail::client_response_assembler response_state{http_version::http_2, false};
 
     [[nodiscard]] auto is_terminal() const noexcept -> bool
     {
-        return phase == h2_response_phase::completed ||
-               phase == h2_response_phase::reset;
+        return response_state.is_terminal();
     }
 };
 
@@ -199,82 +187,6 @@ void h2_append_window_update(std::vector<std::byte>& output,
     return std::move(*block);
 }
 
-[[nodiscard]] auto h2_apply_header_block(v2::header_compression& decoder,
-    std::span<const std::byte> block, bool end_stream, h2_stream_ctx& st)
-    -> std::expected<bool, std::error_code>
-{
-    const auto decoded = decoder.decode(block);
-    if (!decoded)
-        return std::unexpected(decoded.error());
-
-    if (st.phase == h2_response_phase::informational)
-    {
-        int status = 0;
-        bool has_status = false;
-        for (const auto& field : *decoded)
-        {
-            if (field.name == ":status")
-            {
-                if (has_status)
-                    return std::unexpected(make_error_code(std::errc::protocol_error));
-                const auto [end, ec] = std::from_chars(
-                    field.value.data(), field.value.data() + field.value.size(), status);
-                if (ec != std::errc{} || end != field.value.data() + field.value.size() ||
-                    status < 100 || status > 999)
-                    return std::unexpected(make_error_code(std::errc::protocol_error));
-                has_status = true;
-            }
-            else if (field.name.starts_with(':'))
-            {
-                return std::unexpected(make_error_code(std::errc::protocol_error));
-            }
-        }
-        if (!has_status)
-            return std::unexpected(make_error_code(std::errc::protocol_error));
-
-        // 1xx informational responses (e.g. 103 Early Hints) must not pollute
-        // final response headers or terminate the stream.
-        if (status >= 100 && status < 200 && status != 101)
-        {
-            if (end_stream)
-                return std::unexpected(make_error_code(std::errc::protocol_error));
-            return false;
-        }
-
-        st.resp.set_status(status);
-        for (const auto& field : *decoded)
-        {
-            if (!field.name.starts_with(':'))
-                st.resp.append_header(field.name, field.value);
-        }
-        st.phase = h2_response_phase::headers_received;
-    }
-    else if (st.phase == h2_response_phase::headers_received)
-    {
-        // Trailing HEADERS block (RFC 9113 §8.1): store strictly in trailers.
-        for (const auto& field : *decoded)
-        {
-            if (field.name.starts_with(':'))
-                return std::unexpected(make_error_code(std::errc::protocol_error));
-            st.resp.append_trailer(field.name, field.value);
-        }
-        st.phase = h2_response_phase::trailers_received;
-    }
-    else
-    {
-        return std::unexpected(make_error_code(std::errc::protocol_error));
-    }
-
-    if (end_stream)
-    {
-        if (!st.body_acc.empty())
-            st.resp.set_body_preserve_headers(std::move(st.body_acc));
-        st.phase = h2_response_phase::completed;
-        return true;
-    }
-    return false;
-}
-
 } // namespace
 
 // =============================================================================
@@ -394,6 +306,7 @@ struct client::h2_driver
         st.send_window = static_cast<std::int64_t>(conn.h2_peer_initial_window_size);
         st.recv_window = stream_target_window;
         st.is_streaming = streaming_body;
+        st.response_state.reset_for(http_version::http_2, req.method() == http_method::HEAD);
         if (has_body && !streaming_body)
         {
             st.upload_body = req.body();
@@ -576,23 +489,22 @@ struct client::h2_driver
             static_cast<std::size_t>(header->length)};
         std::size_t newly_finished = 0U;
 
+        cookie_jar* cookies = owner.options_.enable_cookies ? &owner.cookies_ : nullptr;
         auto dispatch_header_block = [&](std::uint32_t sid, std::span<const std::byte> blk,
                                          bool end_stream) -> std::expected<void, std::error_code>
         {
+            const auto decoded = conn.h2_decoder.decode(blk);
+            if (!decoded)
+                return std::unexpected(decoded.error());
             if (auto* st = find_stream(streams, index_map, sid); st != nullptr)
             {
                 const bool was_term = st->is_terminal();
-                auto done = h2_apply_header_block(conn.h2_decoder, blk, end_stream, *st);
+                auto done = st->response_state.on_header_block(*decoded, end_stream, cookies);
                 if (!done)
                     return std::unexpected(done.error());
                 if (!was_term && *done)
                     ++newly_finished;
-                return {};
             }
-            // Keep HPACK dynamic table synchronized for untracked streams.
-            auto ignored = conn.h2_decoder.decode(blk);
-            if (!ignored)
-                return std::unexpected(ignored.error());
             return {};
         };
 
@@ -693,22 +605,20 @@ struct client::h2_driver
                 co_return std::unexpected(fc.error());
             if (auto* st = find_stream(streams, index_map, header->stream_id); st != nullptr)
             {
-                if (st->phase != h2_response_phase::headers_received)
-                    co_return std::unexpected(make_error_code(std::errc::protocol_error));
                 const auto unpadded = h2_strip_data_padding(header->flags, payload);
                 if (!unpadded)
                     co_return std::unexpected(unpadded.error());
-                st->body_acc.append(reinterpret_cast<const char*>(unpadded->data()), unpadded->size());
                 const bool end_stream = (header->flags & 0x01U) != 0U;
+                const bool was_term = st->is_terminal();
+                const auto done = st->response_state.on_body_chunk(
+                    std::string_view{reinterpret_cast<const char*>(unpadded->data()), unpadded->size()},
+                    end_stream, cookies);
+                if (!done)
+                    co_return std::unexpected(done.error());
                 if (const auto sfc = account_stream_recv(*st, header->length, end_stream); !sfc)
                     co_return std::unexpected(sfc.error());
-                if (end_stream)
-                {
-                    if (!st->body_acc.empty())
-                        st->resp.set_body_preserve_headers(std::move(st->body_acc));
-                    st->phase = h2_response_phase::completed;
+                if (!was_term && *done)
                     ++newly_finished;
-                }
             }
         }
         else if (header->type == v2::frame_type::rst_stream)
@@ -717,8 +627,7 @@ struct client::h2_driver
                 st != nullptr && !st->is_terminal())
             {
                 st->upload_done = true;
-                st->phase = h2_response_phase::reset;
-                st->error = make_error_code(std::errc::connection_aborted);
+                st->response_state.mark_reset(make_error_code(std::errc::connection_aborted));
                 ++newly_finished;
             }
         }
@@ -729,8 +638,7 @@ struct client::h2_driver
                 if (!st.is_terminal())
                 {
                     st.upload_done = true;
-                    st.phase = h2_response_phase::reset;
-                    st.error = make_error_code(std::errc::connection_aborted);
+                    st.response_state.mark_reset(make_error_code(std::errc::connection_aborted));
                     ++newly_finished;
                 }
             }
@@ -788,8 +696,8 @@ auto client::send_http2(const request& req, cancel_token& token)
                 close();
                 co_return std::unexpected(make_error_code(errc::operation_aborted));
             }
-            if (stream.phase == h2_response_phase::reset)
-                co_return std::unexpected(stream.error);
+            if (stream.response_state.phase() == detail::client_response_phase::reset)
+                co_return std::unexpected(stream.response_state.error());
             auto next = co_await source->next(token);
             if (!next)
             {
@@ -813,8 +721,8 @@ auto client::send_http2(const request& req, cancel_token& token)
             {
                 while (state_->h2_conn_send_window <= 0 || stream.send_window <= 0)
                 {
-                    if (stream.phase == h2_response_phase::reset)
-                        co_return std::unexpected(stream.error);
+                    if (stream.response_state.phase() == detail::client_response_phase::reset)
+                        co_return std::unexpected(stream.response_state.error());
                     if (const auto stepped = co_await driver.step_frame(single_span, nullptr, &token); !stepped)
                         co_return std::unexpected(stepped.error());
                 }
@@ -851,9 +759,9 @@ auto client::send_http2(const request& req, cancel_token& token)
         if (const auto stepped = co_await driver.step_frame(single_span, nullptr, &token); !stepped)
             co_return std::unexpected(stepped.error());
     }
-    if (stream.phase == h2_response_phase::reset)
-        co_return std::unexpected(stream.error);
-    co_return std::move(stream.resp);
+    if (stream.response_state.phase() == detail::client_response_phase::reset)
+        co_return std::unexpected(stream.response_state.error());
+    co_return stream.response_state.take_response();
 }
 
 auto client::send_http2_batch(std::span<const request> requests)
@@ -904,11 +812,11 @@ auto client::send_http2_batch(std::span<const request> requests)
 
     for (std::size_t i = 0; i < streams.size(); ++i)
     {
-        if (streams[i].phase == h2_response_phase::completed)
-            results[i] = std::move(streams[i].resp);
+        if (streams[i].response_state.phase() == detail::client_response_phase::completed)
+            results[i] = streams[i].response_state.take_response();
         else
-            results[i] = std::unexpected(streams[i].error
-                ? streams[i].error
+            results[i] = std::unexpected(streams[i].response_state.error()
+                ? streams[i].response_state.error()
                 : make_error_code(std::errc::connection_aborted));
     }
     co_return results;

@@ -11,6 +11,7 @@ import :response;
 import :parser;
 import :cookie;
 import :client;
+import :client_response_semantics;
 import cnetmod.core.error;
 import cnetmod.core.log;
 import cnetmod.core.buffer;
@@ -1070,8 +1071,8 @@ auto client::send_http1_impl(const request& req, cancel_token& token)
         }
     }
 
-    else if (body_limit != 0 && req.method() != http_method::HEAD &&
-        resp.status_code() >= 200 && resp.status_code() != 204 && resp.status_code() != 304 &&
+    else if (body_limit != 0 &&
+        !detail::response_forbids_content(resp.status_code(), req.method() == http_method::HEAD) &&
         !(req.method() == http_method::CONNECT && resp.status_code() < 300))
     {
         if (!resp.get_header("Transfer-Encoding").empty())
@@ -1100,19 +1101,12 @@ auto client::send_http1_impl(const request& req, cancel_token& token)
         }
     }
 
-    resp.set_body_preserve_headers(std::move(body));
+    if (!detail::response_forbids_content(resp.status_code(), req.method() == http_method::HEAD))
+        resp.set_body_preserve_headers(std::move(body));
 
-    // Set-Cookie
+    // Set-Cookie (shared case-insensitive semantics)
     if (options_.enable_cookies)
-    {
-        for (const auto& [key, value] : resp.headers())
-        {
-            if (key == "Set-Cookie" || key == "set-cookie")
-            {
-                cookies_.add_from_header(value);
-            }
-        }
-    }
+        detail::apply_response_cookies(resp, &cookies_);
 
     // HTTP/1.0 closes by default unless the peer explicitly opts into
     // persistence.  Connection tokens are case-insensitive in every HTTP/1.x
@@ -1559,12 +1553,21 @@ auto client::send_http3(const request& req, cancel_token& token, std::uint16_t p
     if (!h3_response)
         co_return std::unexpected(h3_response.error());
 
-    response output{h3_response->status, http_version::http_3};
-    for (const auto& [name, value] : h3_response->headers)
-        output.append_header(name, value);
-    for (const auto& [name, value] : h3_response->trailers)
-        output.append_trailer(name, value);
-    output.set_body(h3_response->body);
+    detail::client_response_assembler assembler{
+        http_version::http_3, req.method() == http_method::HEAD};
+    if (const auto ok = assembler.on_final_headers(h3_response->status, h3_response->headers); !ok)
+        co_return std::unexpected(ok.error());
+    cookie_jar* cookies = options_.enable_cookies ? &cookies_ : nullptr;
+    if (const auto ok = assembler.on_body_chunk(
+            h3_response->body, h3_response->trailers.empty(), cookies); !ok)
+        co_return std::unexpected(ok.error());
+    if (!h3_response->trailers.empty())
+    {
+        if (const auto ok = assembler.on_trailers(h3_response->trailers); !ok)
+            co_return std::unexpected(ok.error());
+        assembler.finalize(cookies);
+    }
+    response output = assembler.take_response();
     // NewSessionTicket is post-handshake and may arrive while requests are
     // in flight. Refresh the optional cross-process cache after each
     // successful response; an unavailable ticket is intentionally ignored.
