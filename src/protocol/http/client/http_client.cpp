@@ -39,8 +39,8 @@ import cnetmod.protocol.quic;
 
 namespace cnetmod::http {
 
-#if defined(CNETMOD_HAS_SSL) && defined(CNETMOD_ENABLE_QUIC)
 namespace {
+#if defined(CNETMOD_HAS_SSL) && defined(CNETMOD_ENABLE_QUIC)
     auto as_http3_client(const std::shared_ptr<void>& value)
         -> std::shared_ptr<v3::http3_client>
     {
@@ -93,6 +93,7 @@ namespace {
         }
         return output;
     }
+#endif
 [[nodiscard]] auto has_chunked_transfer_encoding(std::string_view header) noexcept -> bool
 {
     std::size_t pos = 0;
@@ -248,7 +249,6 @@ namespace {
 }
 
 } // namespace
-#endif
 
 // =============================================================================
 // SSL Context Initialization

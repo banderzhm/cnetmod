@@ -812,6 +812,30 @@ void response::append_serialized_to(std::string& output) const
 void response::append_serialized_headers_to(std::string& output,
     std::size_t reserve_extra, header_order order) const
 {
+    const auto append_field = [&](std::string_view name, std::string_view value)
+    {
+        const auto emit = [&](std::string_view field_value)
+        {
+            output.append(name);
+            output.append(": ", 2U);
+            output.append(field_value);
+            output.append("\r\n", 2U);
+        };
+        if (!repeated_headers_.empty() && header_equal(name, "Set-Cookie"))
+        {
+            bool found = false;
+            for (const auto& [key, item] : repeated_headers_)
+            {
+                if (!header_equal(key, name))
+                    continue;
+                emit(item);
+                found = true;
+            }
+            if (found)
+                return;
+        }
+        emit(value);
+    };
     if (!borrowed_h1_headers_.empty() && order == header_order::storage &&
         version_ == http_version::http_1_1 && status_code_ == 200 &&
         status_msg_.empty())
@@ -849,10 +873,7 @@ void response::append_serialized_headers_to(std::string& output,
         }
         for (const auto& [name, value] : headers_)
         {
-            output.append(name);
-            output.append(": ", 2U);
-            output.append(value);
-            output.append("\r\n", 2U);
+            append_field(name, value);
         }
         output.append("\r\n", 2U);
         return;
@@ -916,7 +937,8 @@ void response::append_serialized_headers_to(std::string& output,
         for (; extension != headers_.end(); ++extension)
             visit(extension->first, extension->second);
     };
-    if (version_ == http_version::http_1_1 && status_msg_.empty() && status_code_ == 200)
+    if (repeated_headers_.empty() && version_ == http_version::http_1_1 &&
+        status_msg_.empty() && status_code_ == 200)
     {
         // Hot path: the status line and every header are copied straight
         // into storage sized exactly once, with no per-piece append calls.
@@ -1005,13 +1027,7 @@ void response::append_serialized_headers_to(std::string& output,
                                       : status_msg_;
         output += "\r\n";
     }
-    visit_ordered_headers([&](std::string_view name, std::string_view value)
-    {
-        output += name;
-        output += ": ";
-        output += value;
-        output += "\r\n";
-    });
+    visit_ordered_headers(append_field);
     output += "\r\n";
 }
 

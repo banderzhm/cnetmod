@@ -110,8 +110,7 @@ export struct client_options
      * @brief Optional HTTP/1.1 response-body budget enforced before accumulation.
      *
      * Zero preserves the existing policy. A nonzero budget also bounds chunk
-     * framing and closes failed response connections. HTTP/2 and HTTP/3 are not
-     * covered; bounded consumers must explicitly select http1_only.
+     * framing and closes failed response connections. When nonzero, the same per-response byte budget is also enforced in the shared HTTP/2 and HTTP/3 response assembler.
      */
     std::size_t http1_response_body_limit = 0;
 };

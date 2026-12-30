@@ -95,8 +95,8 @@ namespace tcp_transport_detail {
         {
             {
                 std::lock_guard guard{mutex_};
-                if (stopping_)
-                    return;
+                if (stopping_ || queue_.size() >= max_queue_size)
+                    throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
                 queue_.push_back(std::move(task_fn));
             }
             cv_.notify_one();
@@ -138,6 +138,7 @@ namespace tcp_transport_detail {
         {
         }
 
+        static constexpr std::size_t max_queue_size = 64U;
         std::mutex mutex_;
         std::condition_variable cv_;
         std::deque<std::function<void()>> queue_;

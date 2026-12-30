@@ -107,7 +107,11 @@ TEST(response_append_header)
     response resp;
     resp.set_header("Set-Cookie", "a=1");
     resp.append_header("Set-Cookie", "b=2");
-    ASSERT_EQ(resp.get_header("Set-Cookie"), std::string_view("a=1, b=2"));
+    ASSERT_EQ(resp.get_header("Set-Cookie"), std::string_view("a=1"));
+    const auto values = resp.get_headers("set-cookie");
+    ASSERT_EQ(values.size(), std::size_t{2});
+    ASSERT_EQ(values[0], std::string_view("a=1"));
+    ASSERT_EQ(values[1], std::string_view("b=2"));
 }
 
 TEST(response_remove_header)
@@ -540,6 +544,25 @@ TEST(response_explicit_header_order_preserves_fast_path)
         "HTTP/1.1 201 Created\r\na-custom: first\r\nCache-Control: no-cache\r\n"
         "Content-Type: text/plain\r\nDate: Wed, 21 Oct 2015 07:28:00 GMT\r\n"
         "X-Streamed: 1\r\n\r\n"});
+}
+
+TEST(response_repeated_cookie_serialization)
+{
+    response resp;
+    resp.set_header("Set-Cookie", "a=1");
+    resp.append_header("Set-Cookie", "b=2; Expires=Wed, 21 Oct 2037 07:28:00 GMT");
+    const std::string expected =
+        "Set-Cookie: a=1\r\nSet-Cookie: b=2; Expires=Wed, 21 Oct 2037 07:28:00 GMT\r\n";
+    for (const auto status : {200, 201})
+    {
+        resp.set_status(status);
+        for (const auto order : {response::header_order::storage, response::header_order::name})
+        {
+            const auto wire = resp.serialize(order);
+            ASSERT_TRUE(wire.find(expected) != std::string::npos);
+            ASSERT_TRUE(wire.find("Set-Cookie:", wire.find(expected) + expected.size()) == std::string::npos);
+        }
+    }
 }
 
 RUN_TESTS()
