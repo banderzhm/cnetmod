@@ -83,6 +83,8 @@ private:
     cache_config config_;
     std::unordered_map<cache_key, cache_entry> cache_;
     mutable concurrent_containers::atomic_rw_latch latch_;
+    std::mutex eviction_mutex_;
+    std::condition_variable eviction_cv_;
     std::jthread eviction_thread_;
     std::atomic<bool> stop_eviction_{false};
     void evict_one();

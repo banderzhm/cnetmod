@@ -317,6 +317,9 @@ private:
         std::int64_t h2_conn_send_window = 65'535;
         std::uint32_t h2_peer_initial_window_size = 65'535;
         std::uint32_t h2_peer_max_frame_size = 16'384;
+        std::uint32_t h2_peer_max_concurrent_streams = 100;
+        bool h2_goaway_received = false;
+        std::uint32_t h2_goaway_last_stream_id = 0x7fff'ffffU;
         std::vector<std::byte> h2_read_buffer;
 
 #ifdef CNETMOD_HAS_SSL

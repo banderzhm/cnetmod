@@ -62,11 +62,8 @@ export inline void apply_response_cookies(const response& resp, cookie_jar* cook
 {
     if (cookies == nullptr)
         return;
-    for (const auto& [key, value] : resp.headers())
-    {
-        if (iequals_ascii(key, "set-cookie"))
-            cookies->add_from_header(value);
-    }
+    for (const auto value : resp.get_headers("Set-Cookie"))
+        cookies->add_from_header(value);
 }
 
 export class client_response_assembler
@@ -79,13 +76,20 @@ public:
     {
     }
 
-    void reset_for(http_version version, bool is_head_request)
+    void reset_for(http_version version, bool is_head_request,
+        std::size_t max_body_bytes = 0U)
     {
         resp_ = response(200, version);
         body_acc_.clear();
         is_head_request_ = is_head_request;
+        max_body_bytes_ = max_body_bytes;
         phase_ = client_response_phase::informational;
         error_ = {};
+    }
+
+    void set_body_limit(std::size_t max_body_bytes) noexcept
+    {
+        max_body_bytes_ = max_body_bytes;
     }
 
     [[nodiscard]] auto phase() const noexcept -> client_response_phase { return phase_; }
@@ -186,6 +190,7 @@ public:
     }
 
     /// Consumes a pre-decoded final response status + headers (used by H3).
+    /// Accepts either map-like `[name, value]` entries or `header_field` structs.
     template <typename HeaderRange>
     [[nodiscard]] auto on_final_headers(int status, const HeaderRange& headers)
         -> std::expected<void, std::error_code>
@@ -195,10 +200,19 @@ public:
         if (status < 100 || status > 999)
             return std::unexpected(make_error_code(std::errc::protocol_error));
         resp_.set_status(status);
-        for (const auto& [name, value] : headers)
+        for (const auto& entry : headers)
         {
-            if (!std::string_view{name}.starts_with(':'))
-                resp_.append_header(name, value);
+            if constexpr (requires { entry.name; entry.value; })
+            {
+                if (!std::string_view{entry.name}.starts_with(':'))
+                    resp_.append_header(entry.name, entry.value);
+            }
+            else
+            {
+                const auto& [name, value] = entry;
+                if (!std::string_view{name}.starts_with(':'))
+                    resp_.append_header(name, value);
+            }
         }
         phase_ = client_response_phase::headers_received;
         return {};
@@ -232,6 +246,9 @@ public:
         {
             if (forbids_body())
                 return std::unexpected(make_error_code(std::errc::protocol_error));
+            if (max_body_bytes_ != 0U &&
+                (chunk.size() > max_body_bytes_ || body_acc_.size() > max_body_bytes_ - chunk.size()))
+                return std::unexpected(make_error_code(std::errc::message_size));
             body_acc_.append(chunk);
         }
         if (end_stream)
@@ -261,6 +278,7 @@ private:
     response resp_;
     std::string body_acc_;
     bool is_head_request_ = false;
+    std::size_t max_body_bytes_ = 0U;
     client_response_phase phase_ = client_response_phase::informational;
     std::error_code error_{};
 };

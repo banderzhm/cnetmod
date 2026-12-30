@@ -143,6 +143,7 @@ void h2_append_window_update(std::vector<std::byte>& output,
 
 [[nodiscard]] auto h2_build_request_headers(const request& req,
     std::string_view host, std::uint16_t port, bool is_ssl,
+    const cookie_jar* cookies, std::string_view default_user_agent,
     v2::header_compression& encoder)
     -> std::expected<std::vector<std::byte>, std::error_code>
 {
@@ -162,13 +163,18 @@ void h2_append_window_update(std::vector<std::byte>& output,
             target += parsed->query;
         }
     }
+    if (target.empty())
+        target = "/";
+    const std::string cookie_path = target;
     std::vector<v2::header_field> fields{
         {":method", std::string(method_to_string(req.method()))},
         {":scheme", is_ssl ? "https" : "http"},
         {":authority", std::move(authority)},
         {":path", std::move(target)},
     };
-    fields.reserve(fields.size() + req.headers().size());
+    fields.reserve(fields.size() + req.headers().size() + 2U);
+    bool has_cookie = false;
+    bool has_user_agent = false;
     for (const auto& [name, value] : req.headers())
     {
         std::string lowercase;
@@ -176,10 +182,24 @@ void h2_append_window_update(std::vector<std::byte>& output,
         for (const auto ch : name)
             lowercase.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
         if (lowercase == "host" || lowercase == "connection" || lowercase == "transfer-encoding" ||
-            lowercase == "upgrade" || lowercase == "keep-alive")
+            lowercase == "upgrade" || lowercase == "keep-alive" || lowercase == "proxy-connection")
             continue;
+        if (lowercase == "cookie")
+            has_cookie = true;
+        else if (lowercase == "user-agent")
+            has_user_agent = true;
         fields.push_back({std::move(lowercase), value,
             lowercase == "authorization" || lowercase == "cookie"});
+    }
+    if (!has_user_agent && !default_user_agent.empty())
+    {
+        fields.push_back({"user-agent", std::string(default_user_agent), false});
+    }
+    if (!has_cookie && cookies != nullptr)
+    {
+        auto generated_cookie = cookies->to_cookie_header(host, cookie_path, is_ssl);
+        if (!generated_cookie.empty())
+            fields.push_back({"cookie", std::move(generated_cookie), true});
     }
     auto block = encoder.encode(fields);
     if (!block)
@@ -244,6 +264,9 @@ struct client::h2_driver
             conn.h2_conn_send_window = 65'535;
             conn.h2_peer_initial_window_size = 65'535U;
             conn.h2_peer_max_frame_size = 16'384U;
+            conn.h2_peer_max_concurrent_streams = 100U;
+            conn.h2_goaway_received = false;
+            conn.h2_goaway_last_stream_id = 0x7fff'ffffU;
             conn.h2_initialized = true;
             return;
         }
@@ -261,13 +284,17 @@ struct client::h2_driver
     [[nodiscard]] auto open_stream(const request& req, h2_stream_ctx& st,
         bool streaming_body) -> std::expected<void, std::error_code>
     {
+        if (conn.h2_goaway_received)
+            return std::unexpected(make_error_code(std::errc::connection_aborted));
         const auto sid = conn.h2_next_stream_id;
         if (sid == 0U || sid > 0x7fff'fffdU)
             return std::unexpected(make_error_code(std::errc::resource_unavailable_try_again));
         conn.h2_next_stream_id += 2U;
 
         auto block = h2_build_request_headers(
-            req, conn.host, conn.port, conn.is_ssl, conn.h2_encoder);
+            req, conn.host, conn.port, conn.is_ssl,
+            owner.options_.enable_cookies ? &owner.cookies_ : nullptr,
+            owner.options_.user_agent, conn.h2_encoder);
         if (!block)
             return std::unexpected(block.error());
 
@@ -306,7 +333,8 @@ struct client::h2_driver
         st.send_window = static_cast<std::int64_t>(conn.h2_peer_initial_window_size);
         st.recv_window = stream_target_window;
         st.is_streaming = streaming_body;
-        st.response_state.reset_for(http_version::http_2, req.method() == http_method::HEAD);
+        st.response_state.reset_for(http_version::http_2, req.method() == http_method::HEAD,
+            owner.options_.http1_response_body_limit);
         if (has_body && !streaming_body)
         {
             st.upload_body = req.body();
@@ -531,11 +559,13 @@ struct client::h2_driver
                 v2::settings peer{};
                 peer.initial_window_size = conn.h2_peer_initial_window_size;
                 peer.max_frame_size = conn.h2_peer_max_frame_size;
+                peer.max_concurrent_streams = conn.h2_peer_max_concurrent_streams;
                 if (const auto err = v2::decode_settings(payload, peer); err)
                     co_return std::unexpected(err);
                 conn.h2_encoder.set_dynamic_table_limit(peer.header_table_size);
                 conn.h2_peer_max_frame_size = std::clamp<std::uint32_t>(
                     peer.max_frame_size, 16'384U, 16'777'215U);
+                conn.h2_peer_max_concurrent_streams = peer.max_concurrent_streams;
                 const std::int64_t delta =
                     static_cast<std::int64_t>(peer.initial_window_size) -
                     static_cast<std::int64_t>(conn.h2_peer_initial_window_size);
@@ -633,9 +663,23 @@ struct client::h2_driver
         }
         else if (header->type == v2::frame_type::goaway)
         {
+            // RFC 9113 §6.8: GOAWAY stops new streams and aborts only streams
+            // strictly greater than last_stream_id; already-accepted streams
+            // (stream_id <= last_stream_id) MUST continue to complete.
+            if (payload.size() < 8U)
+                co_return std::unexpected(make_error_code(std::errc::protocol_error));
+            const std::uint32_t last_stream_id =
+                (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(payload[0]) & 0x7fU) << 24U) |
+                (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(payload[1])) << 16U) |
+                (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(payload[2])) << 8U) |
+                static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(payload[3]));
+            conn.h2_goaway_received = true;
+            conn.h2_goaway_last_stream_id =
+                std::min(conn.h2_goaway_last_stream_id, last_stream_id);
             for (auto& st : streams)
             {
-                if (!st.is_terminal())
+                if (st.stream_id != 0U && !st.is_terminal() &&
+                    st.stream_id > conn.h2_goaway_last_stream_id)
                 {
                     st.upload_done = true;
                     st.response_state.mark_reset(make_error_code(std::errc::connection_aborted));
@@ -759,9 +803,18 @@ auto client::send_http2(const request& req, cancel_token& token)
         if (const auto stepped = co_await driver.step_frame(single_span, nullptr, &token); !stepped)
             co_return std::unexpected(stepped.error());
     }
+    const bool drained = state_ && state_->h2_goaway_received;
     if (stream.response_state.phase() == detail::client_response_phase::reset)
-        co_return std::unexpected(stream.response_state.error());
-    co_return stream.response_state.take_response();
+    {
+        const auto err = stream.response_state.error();
+        if (drained)
+            close();
+        co_return std::unexpected(err);
+    }
+    auto final_resp = stream.response_state.take_response();
+    if (drained)
+        close();
+    co_return final_resp;
 }
 
 auto client::send_http2_batch(std::span<const request> requests)
@@ -778,47 +831,144 @@ auto client::send_http2_batch(std::span<const request> requests)
     driver.ensure_preface_or_piggyback();
 
     std::vector<h2_stream_ctx> streams(requests.size());
+    std::vector<bool> committed(requests.size(), false);
     std::unordered_map<std::uint32_t, std::size_t> stream_indexes;
     stream_indexes.reserve(requests.size());
 
-    for (std::size_t i = 0; i < requests.size(); ++i)
-    {
-        if (const auto opened = driver.open_stream(requests[i], streams[i], false); !opened)
-            co_return results;
-        stream_indexes.emplace(streams[i].stream_id, i);
-    }
+    std::size_t next_to_open = 0U;
+    std::size_t active_streams = 0U;
+    std::size_t remaining_total = requests.size();
 
-    driver.queue_pending_uploads(streams);
-    if (const auto wr = co_await driver.flush_outbound(nullptr); !wr)
+    auto commit_terminal_streams = [&]()
     {
-        for (auto& r : results)
-            r = std::unexpected(wr.error());
-        co_return results;
-    }
-
-    std::size_t pending = requests.size();
-    while (pending != 0U)
-    {
-        const auto stepped = co_await driver.step_frame(streams, &stream_indexes, nullptr);
-        if (!stepped)
+        for (std::size_t i = 0; i < next_to_open; ++i)
         {
-            for (std::size_t i = 0; i < streams.size(); ++i)
-                if (!streams[i].is_terminal())
-                    results[i] = std::unexpected(stepped.error());
+            if (committed[i] || !streams[i].is_terminal())
+                continue;
+            committed[i] = true;
+            if (streams[i].response_state.phase() == detail::client_response_phase::completed)
+                results[i] = streams[i].response_state.take_response();
+            else
+                results[i] = std::unexpected(streams[i].response_state.error()
+                    ? streams[i].response_state.error()
+                    : make_error_code(std::errc::connection_aborted));
+            if (active_streams > 0U)
+                --active_streams;
+            if (remaining_total > 0U)
+                --remaining_total;
+        }
+    };
+
+    auto abort_unopened_streams = [&](std::error_code ec)
+    {
+        while (next_to_open < requests.size())
+        {
+            const std::size_t idx = next_to_open++;
+            committed[idx] = true;
+            results[idx] = std::unexpected(ec);
+            if (remaining_total > 0U)
+                --remaining_total;
+        }
+    };
+
+    auto open_available_streams = [&]() -> bool
+    {
+        bool opened_any = false;
+        while (next_to_open < requests.size())
+        {
+            if (state_->h2_goaway_received)
+            {
+                abort_unopened_streams(make_error_code(std::errc::connection_aborted));
+                break;
+            }
+            const std::uint32_t limit = state_->h2_peer_max_concurrent_streams;
+            if (limit == 0U)
+            {
+                if (active_streams == 0U)
+                    abort_unopened_streams(make_error_code(std::errc::resource_unavailable_try_again));
+                break;
+            }
+            if (active_streams >= limit)
+                break;
+            const std::size_t idx = next_to_open;
+            const auto opened = driver.open_stream(requests[idx], streams[idx], false);
+            if (!opened)
+            {
+                abort_unopened_streams(opened.error());
+                break;
+            }
+            stream_indexes.emplace(streams[idx].stream_id, idx);
+            ++next_to_open;
+            ++active_streams;
+            opened_any = true;
+        }
+        return opened_any;
+    };
+
+    open_available_streams();
+    if (next_to_open > 0U)
+    {
+        driver.queue_pending_uploads(std::span{streams.data(), next_to_open});
+        if (const auto wr = co_await driver.flush_outbound(nullptr); !wr)
+        {
+            for (std::size_t i = 0; i < requests.size(); ++i)
+                if (!committed[i])
+                    results[i] = std::unexpected(wr.error());
             co_return results;
         }
-        pending = (*stepped >= pending) ? 0U : (pending - *stepped);
     }
 
-    for (std::size_t i = 0; i < streams.size(); ++i)
+    while (remaining_total != 0U)
     {
-        if (streams[i].response_state.phase() == detail::client_response_phase::completed)
-            results[i] = streams[i].response_state.take_response();
-        else
-            results[i] = std::unexpected(streams[i].response_state.error()
-                ? streams[i].response_state.error()
-                : make_error_code(std::errc::connection_aborted));
+        if (active_streams == 0U)
+        {
+            if (!open_available_streams())
+            {
+                abort_unopened_streams(make_error_code(std::errc::resource_unavailable_try_again));
+                break;
+            }
+            driver.queue_pending_uploads(std::span{streams.data(), next_to_open});
+            if (const auto wr = co_await driver.flush_outbound(nullptr); !wr)
+            {
+                commit_terminal_streams();
+                for (std::size_t i = 0; i < requests.size(); ++i)
+                    if (!committed[i])
+                        results[i] = std::unexpected(wr.error());
+                co_return results;
+            }
+        }
+
+        const auto stepped = co_await driver.step_frame(
+            std::span{streams.data(), next_to_open}, &stream_indexes, nullptr);
+        if (!stepped)
+        {
+            commit_terminal_streams();
+            for (std::size_t i = 0; i < requests.size(); ++i)
+                if (!committed[i])
+                    results[i] = std::unexpected(stepped.error());
+            if (state_ && state_->h2_goaway_received)
+                close();
+            co_return results;
+        }
+
+        commit_terminal_streams();
+
+        if (open_available_streams())
+        {
+            driver.queue_pending_uploads(std::span{streams.data(), next_to_open});
+            if (const auto wr = co_await driver.flush_outbound(nullptr); !wr)
+            {
+                commit_terminal_streams();
+                for (std::size_t i = 0; i < requests.size(); ++i)
+                    if (!committed[i])
+                        results[i] = std::unexpected(wr.error());
+                co_return results;
+            }
+        }
     }
+
+    if (state_ && state_->h2_goaway_received)
+        close();
     co_return results;
 }
 

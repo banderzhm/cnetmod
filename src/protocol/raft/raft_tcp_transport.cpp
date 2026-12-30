@@ -79,6 +79,72 @@ namespace tcp_transport_detail {
         return diff == 0;
     }
 
+    /// Bounded single-worker background executor for blocking Raft snapshot
+    /// filesystem cleanup (A11): prevents unbounded detached thread creation
+    /// and drains in-flight work cleanly on shutdown.
+    class bounded_cleanup_executor
+    {
+    public:
+        static auto instance() -> bounded_cleanup_executor&
+        {
+            static bounded_cleanup_executor exec;
+            return exec;
+        }
+
+        void enqueue(std::function<void()> task_fn)
+        {
+            {
+                std::lock_guard guard{mutex_};
+                if (stopping_)
+                    return;
+                queue_.push_back(std::move(task_fn));
+            }
+            cv_.notify_one();
+        }
+
+        ~bounded_cleanup_executor()
+        {
+            {
+                std::lock_guard guard{mutex_};
+                stopping_ = true;
+            }
+            cv_.notify_all();
+            if (worker_.joinable())
+                worker_.join();
+        }
+
+    private:
+        bounded_cleanup_executor()
+            : worker_([this]()
+              {
+                  for (;;)
+                  {
+                      std::function<void()> job;
+                      {
+                          std::unique_lock guard{mutex_};
+                          cv_.wait(guard, [this]()
+                              {
+                                  return stopping_ || !queue_.empty();
+                              });
+                          if (queue_.empty() && stopping_)
+                              return;
+                          job = std::move(queue_.front());
+                          queue_.pop_front();
+                      }
+                      if (job)
+                          job();
+                  }
+              })
+        {
+        }
+
+        std::mutex mutex_;
+        std::condition_variable cv_;
+        std::deque<std::function<void()>> queue_;
+        bool stopping_ = false;
+        std::thread worker_;
+    };
+
     template <typename F> class thread_invoke_awaitable
     {
     public:
@@ -98,7 +164,7 @@ namespace tcp_transport_detail {
             auto st = state_;
             try
             {
-                std::thread([st = std::move(st)]() mutable
+                bounded_cleanup_executor::instance().enqueue([st = std::move(st)]() mutable
                     {
                         try
                         {
@@ -115,8 +181,7 @@ namespace tcp_transport_detail {
                                 {
                                     delete static_cast<std::shared_ptr<state>*>(p);
                                 });
-                    })
-                    .detach();
+                    });
             }
             catch (...)
             {

@@ -949,30 +949,12 @@ auto http3_client_session::send_request_streaming(const http3_request& request,
                         co_return std::unexpected(fields.error());
                     co_return std::unexpected(fields.error());
                 }
-                const bool trailer = headers_seen;
-                if (trailer && trailers_seen)
-                    co_return std::unexpected(std::make_error_code(std::errc::protocol_error));
-                for (auto& field : *fields)
-                {
-                    if (!trailer && field.name == ":status")
-                    {
-                        if (status_seen)
-                            co_return std::unexpected(std::make_error_code(std::errc::protocol_error));
-                        const auto [end, error] = std::from_chars(field.value.data(),
-                            field.value.data() + field.value.size(), response.status);
-                        if (error != std::errc{} || end != field.value.data() + field.value.size() ||
-                            response.status < 100 || response.status > 999)
-                            co_return std::unexpected(std::make_error_code(std::errc::protocol_error));
-                        status_seen = true;
-                    }
-                    else if (!field.name.starts_with(':'))
-                        (trailer ? response.trailers : response.headers).insert_or_assign(std::move(field.name), std::move(field.value));
-                    else
-                        co_return std::unexpected(std::make_error_code(std::errc::protocol_error));
-                }
-                if (trailer)
-                    trailers_seen = true;
-                headers_seen = true;
+                const auto applied = apply_http3_response_header_block(
+                    response, *fields, headers_seen, trailers_seen, status_seen);
+                if (!applied)
+                    co_return std::unexpected(applied.error());
+                if (!*applied)
+                    continue;
                 if (!handler_started)
                 {
                     if (!status_seen)

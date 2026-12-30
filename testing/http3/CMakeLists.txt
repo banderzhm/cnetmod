@@ -187,8 +187,10 @@ if(Python3_Interpreter_FOUND AND CNETMOD_HAS_QUIC)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/h3_acceptance.py"
                 "--server" "$<TARGET_FILE:h3_interop_server>"
                 "--client" "$<TARGET_FILE:h3_interop_client>"
-                "--port" "4433" ${H3_ACCEPTANCE_WTRANSPORT_ARGS}
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+                "--port" "4433"
+                "--results" "${CMAKE_CURRENT_BINARY_DIR}/h3-interop-results.json"
+                ${H3_ACCEPTANCE_WTRANSPORT_ARGS}
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(h3_interop_release_gate PROPERTIES
         TIMEOUT 120
         LABELS "http3;interop;release_gate"
@@ -199,8 +201,10 @@ if(Python3_Interpreter_FOUND AND CNETMOD_HAS_QUIC)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/h3_acceptance.py"
                     "--server" "$<TARGET_FILE:h3_interop_server>"
                     "--client" "$<TARGET_FILE:h3_interop_client>"
-                    "--server-workers" "2" "--port" "4434" ${H3_ACCEPTANCE_WTRANSPORT_ARGS}
-            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+                    "--server-workers" "2" "--port" "4434"
+                    "--results" "${CMAKE_CURRENT_BINARY_DIR}/h3-interop-multi-worker-results.json"
+                    ${H3_ACCEPTANCE_WTRANSPORT_ARGS}
+            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
         set_tests_properties(h3_interop_multi_worker_release_gate PROPERTIES
             TIMEOUT 120
             LABELS "http3;interop;release_gate;multi_worker"

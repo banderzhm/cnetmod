@@ -233,6 +233,14 @@ public:
     [[nodiscard]] auto status_code() const noexcept -> int;
     [[nodiscard]] auto version() const noexcept -> http_version;
     [[nodiscard]] auto headers() const -> const header_map&;
+    /// Return all independent values for `key` (ASCII case-insensitive) in wire
+    /// order. Preserves multiple Set-Cookie headers without comma-merging.
+    [[nodiscard]] auto get_headers(std::string_view key) const
+        -> std::vector<std::string_view>;
+    /// Return all response header fields in wire order, expanding repeated
+    /// headers (such as multiple Set-Cookie fields) as independent entries.
+    [[nodiscard]] auto header_fields() const
+        -> std::vector<std::pair<std::string, std::string>>;
     [[nodiscard]] auto trailers() const noexcept -> const header_map&;
     [[nodiscard]] auto body() const noexcept -> std::string_view;
 
@@ -429,6 +437,7 @@ private:
     std::string status_msg_;
     http_version version_ = http_version::http_1_1;
     header_map headers_;
+    std::vector<std::pair<std::string, std::string>> repeated_headers_;
     std::array<std::string, common_header_count> common_headers_{};
     std::uint16_t active_common_headers_{};
     bool has_extended_state_{false};

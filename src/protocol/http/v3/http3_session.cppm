@@ -129,6 +129,9 @@ export struct http3_response
     int status{status::ok};
     http_version version{http_version::http_3};
     header_map headers;
+    /// Ordered wire-level response headers preserving repeated fields such as
+    /// multiple Set-Cookie entries (RFC 9110 §5.3).
+    std::vector<header_field> header_fields;
     /// Optional complete immutable QPACK response header block. Build it once
     /// with qpack_static_response_headers::encode(). `status` must match and
     /// `headers` must stay empty when this fast path is used.

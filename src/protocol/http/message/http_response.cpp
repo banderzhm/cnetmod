@@ -99,6 +99,11 @@ auto response::set_header(std::string_view key, std::string_view value)
     -> response&
 {
     invalidate_prepared_h1();
+    if (!repeated_headers_.empty())
+    {
+        std::erase_if(repeated_headers_, [key](const auto& entry)
+            { return header_equal(entry.first, key); });
+    }
     if (const auto slot = common_header_slot(key))
         return set_common_header(*slot, value);
     if (header_equal(key, "Date"))
@@ -113,6 +118,11 @@ auto response::set_header_owned(std::string_view key, std::string value)
     -> response&
 {
     invalidate_prepared_h1();
+    if (!repeated_headers_.empty())
+    {
+        std::erase_if(repeated_headers_, [key](const auto& entry)
+            { return header_equal(entry.first, key); });
+    }
     if (const auto slot = common_header_slot(key))
         return set_common_header_owned(*slot, std::move(value));
     if (header_equal(key, "Date"))
@@ -161,8 +171,29 @@ auto response::append_header(std::string_view key, std::string_view value)
     auto it = headers_.find(key);
     if (it != headers_.end())
     {
-        it->second += ", ";
-        it->second += value;
+        // RFC 9110 §5.3: Set-Cookie MUST NOT be folded with ", " because
+        // Expires dates themselves contain commas. Preserve each occurrence
+        // independently in repeated_headers_.
+        if (header_equal(key, "Set-Cookie"))
+        {
+            if (std::ranges::none_of(repeated_headers_, [key](const auto& entry)
+                    { return header_equal(entry.first, key); }))
+            {
+                repeated_headers_.emplace_back(it->first, it->second);
+            }
+            repeated_headers_.emplace_back(std::string(key), std::string(value));
+        }
+        else
+        {
+            if (std::ranges::none_of(repeated_headers_, [key](const auto& entry)
+                    { return header_equal(entry.first, key); }))
+            {
+                repeated_headers_.emplace_back(it->first, it->second);
+            }
+            repeated_headers_.emplace_back(std::string(key), std::string(value));
+            it->second += ", ";
+            it->second += value;
+        }
     }
     else
     {
@@ -202,6 +233,11 @@ auto response::append_trailer(std::string_view key, std::string_view value)
 auto response::remove_header(std::string_view key) -> response&
 {
     invalidate_prepared_h1();
+    if (!repeated_headers_.empty())
+    {
+        std::erase_if(repeated_headers_, [key](const auto& entry)
+            { return header_equal(entry.first, key); });
+    }
     if (const auto slot = common_header_slot(key))
     {
         common_headers_[*slot].clear();
@@ -452,6 +488,8 @@ void response::reset_extended() noexcept
         status_msg_.clear();
     if (!headers_.empty())
         headers_.clear();
+    if (!repeated_headers_.empty())
+        repeated_headers_.clear();
     if (headers_snapshot_valid_ || !headers_snapshot_.empty())
         invalidate_headers_snapshot();
     if (!trailers_.empty())
@@ -519,6 +557,50 @@ auto response::headers() const -> const header_map&
 {
     materialize_headers();
     return headers_snapshot_;
+}
+
+auto response::get_headers(std::string_view key) const
+    -> std::vector<std::string_view>
+{
+    std::vector<std::string_view> out;
+    bool found_repeated = false;
+    for (const auto& [name, value] : repeated_headers_)
+    {
+        if (header_equal(name, key))
+        {
+            out.emplace_back(value);
+            found_repeated = true;
+        }
+    }
+    if (found_repeated)
+        return out;
+    const auto single = get_header(key);
+    if (!single.empty())
+        out.emplace_back(single);
+    return out;
+}
+
+auto response::header_fields() const
+    -> std::vector<std::pair<std::string, std::string>>
+{
+    std::vector<std::pair<std::string, std::string>> out;
+    const auto& all = headers();
+    out.reserve(all.size() + repeated_headers_.size());
+    for (const auto& [name, value] : all)
+    {
+        bool expanded = false;
+        for (const auto& [rname, rvalue] : repeated_headers_)
+        {
+            if (header_equal(rname, name))
+            {
+                out.emplace_back(rname, rvalue);
+                expanded = true;
+            }
+        }
+        if (!expanded)
+            out.emplace_back(name, value);
+    }
+    return out;
 }
 
 auto response::trailers() const noexcept -> const header_map&

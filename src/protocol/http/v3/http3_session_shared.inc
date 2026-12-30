@@ -249,6 +249,30 @@ namespace {
         return encode_http3_frame(frame);
     }
 
+    auto format_http3_authority(std::string_view scheme, std::string_view host,
+        std::uint16_t port) -> std::string
+    {
+        std::string authority;
+        const bool is_ipv6_literal =
+            host.find(':') != std::string_view::npos && !host.starts_with('[');
+        authority.reserve(host.size() + (is_ipv6_literal ? 8U : 6U));
+        if (is_ipv6_literal)
+            authority.push_back('[');
+        authority.append(host);
+        if (is_ipv6_literal)
+            authority.push_back(']');
+        const bool is_default_port =
+            port == 0U ||
+            (scheme == "https" && port == 443U) ||
+            (scheme == "http" && port == 80U);
+        if (!is_default_port)
+        {
+            authority.push_back(':');
+            authority += std::to_string(port);
+        }
+        return authority;
+    }
+
     auto headers_for(const http3_request& request) -> std::vector<header_field>
     {
         std::vector<header_field> headers;
@@ -262,19 +286,27 @@ namespace {
         if (!request.protocol.empty())
             headers.push_back({":protocol", request.protocol});
         headers.push_back({":scheme", request.scheme});
-        headers.push_back({":authority", request.host});
+        headers.push_back({":authority",
+            format_http3_authority(request.scheme, request.host, request.port)});
         headers.push_back({":path", request.path.empty() ? "/" : request.path});
         for (const auto& [name, value] : request.headers)
         {
-            if (!name.starts_with(':') && !std::ranges::equal(name, "transfer-encoding", {}, [](unsigned char character)
-                                              {
-                                                  return static_cast<char>(std::tolower(character));
-                                              },
-                                              [](unsigned char character)
-                                              {
-                                                  return static_cast<char>(std::tolower(character));
-                                              }))
-                headers.push_back({name, value});
+            if (name.starts_with(':'))
+                continue;
+            // RFC 9114 §4.2: field names MUST be converted to lowercase prior
+            // to QPACK encoding; connection-specific headers are prohibited.
+            std::string lower_name;
+            lower_name.reserve(name.size());
+            for (const unsigned char ch : name)
+            {
+                lower_name.push_back(
+                    (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : static_cast<char>(ch));
+            }
+            if (lower_name == "transfer-encoding" || lower_name == "connection" ||
+                lower_name == "keep-alive" || lower_name == "proxy-connection" ||
+                lower_name == "upgrade" || lower_name == "host")
+                continue;
+            headers.push_back({std::move(lower_name), value});
         }
         return headers;
     }
@@ -579,6 +611,75 @@ namespace {
         return fields;
     }
 
+    /// Shared HTTP/3 response header block state transition (RFC 9114 §4.1 /
+    /// RFC 9110 §15.2): isolates 1xx informational responses (100/102/103),
+    /// captures final status + ordered multi-value headers, and strictly
+    /// separates trailing HEADERS frames.
+    /// Returns true once final headers (or trailers) are applied, false if the
+    /// block was an informational 1xx response that should be skipped.
+    template <typename ResponseLike>
+    [[maybe_unused]] auto apply_http3_response_header_block(ResponseLike& response,
+        std::vector<header_field>& fields,
+        bool& final_headers_seen, bool& trailers_seen, bool& status_seen)
+        -> std::expected<bool, std::error_code>
+    {
+        if (trailers_seen)
+            return std::unexpected(std::make_error_code(std::errc::protocol_error));
+        if (!final_headers_seen)
+        {
+            int parsed_status = 0;
+            bool block_has_status = false;
+            for (const auto& field : fields)
+            {
+                if (field.name == ":status")
+                {
+                    if (block_has_status)
+                        return std::unexpected(std::make_error_code(std::errc::protocol_error));
+                    const auto [end, error] = std::from_chars(
+                        field.value.data(), field.value.data() + field.value.size(), parsed_status);
+                    if (error != std::errc{} || end != field.value.data() + field.value.size() ||
+                        parsed_status < 100 || parsed_status > 999)
+                        return std::unexpected(std::make_error_code(std::errc::protocol_error));
+                    block_has_status = true;
+                }
+                else if (field.name.starts_with(':'))
+                {
+                    return std::unexpected(std::make_error_code(std::errc::protocol_error));
+                }
+            }
+            if (!block_has_status)
+                return std::unexpected(std::make_error_code(std::errc::protocol_error));
+            // 1xx informational responses (except 101) do not terminate header
+            // reception and must not leak into final headers.
+            if (parsed_status >= 100 && parsed_status < 200 && parsed_status != 101)
+                return false;
+
+            response.status = parsed_status;
+            status_seen = true;
+            for (auto& field : fields)
+            {
+                if (!field.name.starts_with(':'))
+                {
+                    if constexpr (requires { response.header_fields; })
+                        response.header_fields.push_back(field);
+                    response.headers.insert_or_assign(std::move(field.name), std::move(field.value));
+                }
+            }
+            final_headers_seen = true;
+            return true;
+        }
+
+        // Trailing HEADERS block (after final headers).
+        for (auto& field : fields)
+        {
+            if (field.name.starts_with(':'))
+                return std::unexpected(std::make_error_code(std::errc::protocol_error));
+            response.trailers.insert_or_assign(std::move(field.name), std::move(field.value));
+        }
+        trailers_seen = true;
+        return true;
+    }
+
     [[maybe_unused]] auto response_from_frames(qpack_decoder& decoder, byte_view wire,
         stream_id id, std::deque<std::vector<header_field>>& completed_headers,
         cnetmod::flat_map<std::uint64_t, http3_request>* promised_pushes = nullptr,
@@ -602,32 +703,14 @@ namespace {
             offset += decoded->second;
             if (const auto* headers = std::get_if<headers_frame>(&decoded->first))
             {
-                if (trailers_seen)
-                    return std::unexpected(std::make_error_code(std::errc::protocol_error));
                 auto fields = decode_header_block(decoder,
                     headers->encoded_headers, id, completed_headers);
                 if (!fields)
                     return std::unexpected(fields.error());
-                const auto is_trailer = headers_seen;
-                for (auto& field : *fields)
-                {
-                    if (!is_trailer && field.name == ":status")
-                    {
-                        if (status_seen)
-                            return std::unexpected(std::make_error_code(std::errc::protocol_error));
-                        const auto [end, error] = std::from_chars(field.value.data(), field.value.data() + field.value.size(), response.status);
-                        if (error != std::errc{} || end != field.value.data() + field.value.size() || response.status < 100 || response.status > 999)
-                            return std::unexpected(std::make_error_code(std::errc::protocol_error));
-                        status_seen = true;
-                    }
-                    else if (!field.name.starts_with(':'))
-                        (is_trailer ? response.trailers : response.headers).insert_or_assign(std::move(field.name), std::move(field.value));
-                    else
-                        return std::unexpected(std::make_error_code(std::errc::protocol_error));
-                }
-                if (is_trailer)
-                    trailers_seen = true;
-                headers_seen = true;
+                const auto applied = apply_http3_response_header_block(
+                    response, *fields, headers_seen, trailers_seen, status_seen);
+                if (!applied)
+                    return std::unexpected(applied.error());
             }
             else if (const auto* data = std::get_if<data_frame>(&decoded->first))
             {

@@ -81,11 +81,19 @@ void query_cache::put(const cache_key& key, const result_set& data)
     concurrent_containers::exclusive_latch_guard lock{latch_};
     if (!config_.enabled)
         return;
+    const auto now = std::chrono::steady_clock::now();
+    if (auto it = cache_.find(key); it != cache_.end())
+    {
+        it->second.data = data;
+        it->second.created_at = now;
+        it->second.last_accessed = now;
+        it->second.access_count = 0;
+        return;
+    }
     if (cache_.size() >= config_.max_size)
         evict_one();
-    cache_entry entry{data, std::chrono::steady_clock::now(), {}, 0};
-    entry.last_accessed = entry.created_at;
-    cache_[key] = std::move(entry);
+    cache_entry entry{data, now, now, 0};
+    cache_.emplace(key, std::move(entry));
 }
 
 void query_cache::clear()
@@ -178,11 +186,19 @@ void second_level_cache::put(const cache_key& key, const result_set& data)
     concurrent_containers::exclusive_latch_guard lock{latch_};
     if (!config_.enabled)
         return;
+    const auto now = std::chrono::steady_clock::now();
+    if (auto it = cache_.find(key); it != cache_.end())
+    {
+        it->second.data = data;
+        it->second.created_at = now;
+        it->second.last_accessed = now;
+        it->second.access_count = 0;
+        return;
+    }
     if (cache_.size() >= config_.max_size)
         evict_one();
-    cache_entry entry{data, std::chrono::steady_clock::now(), {}, 0};
-    entry.last_accessed = entry.created_at;
-    cache_[key] = std::move(entry);
+    cache_entry entry{data, now, now, 0};
+    cache_.emplace(key, std::move(entry));
 }
 
 void second_level_cache::clear()
@@ -230,23 +246,41 @@ void second_level_cache::evict_one()
 
 void second_level_cache::start_eviction_thread()
 {
-    stop_eviction_ = false;
+    {
+        std::lock_guard guard{eviction_mutex_};
+        stop_eviction_ = false;
+    }
     eviction_thread_ = std::jthread([this](std::stop_token stop)
         {
+            std::unique_lock guard{eviction_mutex_};
             while (!stop.stop_requested() && !stop_eviction_)
             {
-                std::this_thread::sleep_for(config_.eviction_interval);
+                if (eviction_cv_.wait_for(guard, config_.eviction_interval,
+                        [this, &stop]()
+                        {
+                            return stop.stop_requested() || stop_eviction_.load();
+                        }))
+                {
+                    break;
+                }
+                guard.unlock();
                 evict_expired();
+                guard.lock();
             }
         });
 }
 
 void second_level_cache::stop_eviction_thread()
 {
-    stop_eviction_ = true;
+    {
+        std::lock_guard guard{eviction_mutex_};
+        stop_eviction_ = true;
+    }
+    eviction_cv_.notify_all();
     if (eviction_thread_.joinable())
     {
         eviction_thread_.request_stop();
+        eviction_cv_.notify_all();
         eviction_thread_.join();
     }
 }
