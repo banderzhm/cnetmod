@@ -33,12 +33,45 @@ def wait_ready(proc: subprocess.Popen[str], timeout: float = 10.0) -> None:
     raise TimeoutError("interop server did not become ready")
 
 
+def idle_deadline(port: int, message: bytes) -> None:
+    # grpcio cancels on its own deadline. A raw HTTP/2 peer lets the server
+    # prove that it terminates a suspended read without an incoming reset.
+    from h2.connection import H2Connection
+    from h2.events import DataReceived, StreamEnded, TrailersReceived
+
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as peer:
+        h2 = H2Connection()
+        h2.initiate_connection()
+        h2.send_headers(1, [(":method", "POST"), (":scheme", "http"),
+            (":authority", "localhost"), (":path", "/cnetmod.testing.grpc.EchoService/Chat"),
+            ("te", "trailers"), ("content-type", "application/grpc"), ("grpc-timeout", "200m")])
+        h2.send_data(1, len(message).to_bytes(5, "big") + message)
+        peer.sendall(h2.data_to_send())
+        start = time.monotonic()
+        received = False
+        status = None
+        while True:
+            packet = peer.recv(65535)
+            assert packet, "closed without trailers"
+            for event in h2.receive_data(packet):
+                if isinstance(event, DataReceived):
+                    received |= bool(event.data)
+                if isinstance(event, TrailersReceived):
+                    status = dict(event.headers).get(b"grpc-status")
+                if isinstance(event, StreamEnded):
+                    elapsed = time.monotonic() - start
+                    assert received and status == b"4" and 0.15 <= elapsed < 2, (received, status, elapsed)
+                    print(f"[ DEADLINE ] idle upload ended after {elapsed:.3f}s")
+                    return
+            peer.sendall(h2.data_to_send())
+
+
 def main() -> int:
     if len(sys.argv) != 3:
         print("usage: grpcio_cross_process_interop.py <grpc_interop_server.exe> <echo.proto>", file=sys.stderr)
         return 2
 
-    required = ("grpc", "grpc_tools", "grpc_health", "grpc_reflection")
+    required = ("grpc", "grpc_tools", "grpc_health", "grpc_reflection", "h2")
     if any(not has_module(name) for name in required):
         print("[  SKIPPED ] grpcio interop requires: pip install -r testing/grpc/requirements.txt")
         return 77
@@ -142,6 +175,7 @@ def main() -> int:
             # A handler error after the headers must be reported in trailers.
             raw_chat = channel.stream_stream("/cnetmod.testing.grpc.EchoService/Chat")
             good = echo_pb2.EchoRequest(name="ok", sequence=1).SerializeToString()
+            idle_deadline(port, good)
             prefix = "/cnetmod.testing.grpc.EchoService/"
             assert channel.stream_unary(prefix + "Collect")(iter([b"a", b"b"]), timeout=4) == b"ab"
             assert list(channel.unary_stream(prefix + "Watch")(good, timeout=4)) == [good] * 3

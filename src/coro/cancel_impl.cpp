@@ -23,7 +23,28 @@ void cancel_token::dispatch_cancel() noexcept
 {
     if (!is_cancelled() || cancel_dispatched_.exchange(true, std::memory_order_acq_rel))
         return;
+    std::stop_source children{std::nostopstate};
+    {
+        concurrent_containers::exclusive_latch_guard lock{callback_latch_};
+        children = children_;
+    }
     (void)dispatch_callback();
+    // A child may synchronously unregister or resume another operation.
+    children.request_stop();
+}
+
+auto cancel_token::child_stop_token() -> std::stop_token
+{
+    concurrent_containers::exclusive_latch_guard lock{callback_latch_};
+    if (is_cancelled())
+    {
+        std::stop_source stopped;
+        stopped.request_stop();
+        return stopped.get_token();
+    }
+    if (!children_.stop_possible())
+        children_ = std::stop_source{};
+    return children_.get_token();
 }
 
 void cancel_token::cancel_due_to_deadline() noexcept
@@ -52,6 +73,7 @@ void cancel_token::reset() noexcept
     callback_mode_ = false;
     callback_operation_ = nullptr;
     callback_notify_ = nullptr;
+    children_ = std::stop_source{std::nostopstate};
     cancel_dispatched_.store(false, std::memory_order_relaxed);
     cancelled_.store(false, std::memory_order_relaxed);
     reason_.store(cancellation_reason::none, std::memory_order_relaxed);

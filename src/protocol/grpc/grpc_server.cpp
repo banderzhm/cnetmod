@@ -11,6 +11,8 @@ import cnetmod.coro.task;
 import cnetmod.coro.generator;
 import cnetmod.protocol.grpc.streaming;
 import cnetmod.coro.cancel;
+import cnetmod.io.io_context;
+import cnetmod.executor.async_op;
 import cnetmod.protocol.http.semantics;
 import cnetmod.protocol.http.v2.session;
 import cnetmod.protocol.http.v2.header_compression;
@@ -300,6 +302,7 @@ namespace {
     // admission lease and generator together until trailers or cancellation.
     struct duplex_call
     {
+        io_context& io;
         std::shared_ptr<http::request_body_stream> input;
         call_context call;
         std::optional<governance::call_guard> guard;
@@ -313,6 +316,35 @@ namespace {
         stream_reader read = [this] { return receive(); };
         response_stream replies;
 
+        // Both children settle before the token or the request can be destroyed.
+        // Only arm a timer when the decoder actually needs to suspend.
+        auto timed_receive() -> task<std::optional<http::request_body_chunk>>
+        {
+            if (auto ready = input->try_receive()) co_return ready;
+            if (input->is_closed()) co_return std::nullopt;
+            cancel_token timer;
+            auto read_one = [&]() -> task<std::optional<http::request_body_chunk>> {
+                struct stop_timer { cancel_token& token; ~stop_timer() { token.cancel(); } };
+                stop_timer stop{timer};
+                co_return co_await input->receive();
+            };
+            auto expire = [&]() -> task<void> {
+                auto remaining = call.timeout - (std::chrono::steady_clock::now() - call.started);
+                if (remaining > std::chrono::steady_clock::duration::zero())
+                {
+                    auto waited = co_await async_timer_wait(io, remaining, timer);
+                    if (timer.is_cancelled()) co_return;
+                    if (!waited)
+                    {
+                        input->fail(waited.error());
+                        co_return;
+                    }
+                }
+                if (!timer.is_cancelled()) input->fail(std::make_error_code(std::errc::timed_out));
+            };
+            co_return co_await when_all(read_one(), expire());
+        }
+
         auto receive() -> task<std::expected<std::optional<byte_buffer>, status>>
         {
             while (terminal.ok())
@@ -324,7 +356,12 @@ namespace {
                 }
                 if (index < pending.size())
                     co_return std::optional<byte_buffer>{std::move(pending[index++])};
-                auto chunk = co_await input->receive();
+                auto chunk = co_await (call.timeout.count() > 0 ? timed_receive() : input->receive());
+                if (input->error() == std::errc::timed_out || call.deadline_exceeded())
+                {
+                    terminal = grpc_error(status_code::deadline_exceeded, "grpc deadline exceeded");
+                    break;
+                }
                 if (!chunk)
                 {
                     if (input->error())
@@ -615,7 +652,7 @@ auto service_router::make_http_handler() const -> http::handler_fn
             }
             const auto compression = select_response_compression(ctx, options_);
             auto state = std::shared_ptr<duplex_call>(new duplex_call{
-                .input = ctx.share_body_stream(), .call = std::move(call),
+                .io = ctx.io_ctx(), .input = ctx.share_body_stream(), .call = std::move(call),
                 .guard = std::move(governance_guard),
                 .decoder = message_stream_decoder(receive_options(*request_encoding, options_)),
                 .encoder = message_stream_encoder(compression),

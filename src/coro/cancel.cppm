@@ -54,6 +54,9 @@ public:
      */
     void dispatch_cancel() noexcept;
 
+    /// Independent RAII subscriptions for fan-out. Does not occupy the I/O callback slot.
+    [[nodiscard]] auto child_stop_token() -> std::stop_token;
+
     /// Request cancellation because the enclosing deadline elapsed.
     /// This is separate from `cancel()` so callers can map a deadline to a
     /// timeout response without losing an explicit caller cancellation.
@@ -107,6 +110,7 @@ public:
 private:
     auto dispatch_callback() noexcept -> bool;
     concurrent_containers::atomic_rw_latch callback_latch_;
+    std::stop_source children_{std::nostopstate};
     void* callback_operation_{};
     void (*callback_notify_)(void*) noexcept = nullptr;
     bool callback_mode_ = false;
