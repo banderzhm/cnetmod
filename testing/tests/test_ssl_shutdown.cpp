@@ -1,6 +1,7 @@
 #include "test_framework.hpp"
 
 import std;
+import cnetmod.core.log;
 import cnetmod.core.ssl;
 import cnetmod.core.net_init;
 import cnetmod.core.socket;

@@ -427,11 +427,11 @@ TEST(tls_kernel_tx_offload_preserves_payload_and_close_notify)
         const auto shutdown_result = co_await stream.async_shutdown();
         if (!shutdown_result.has_value())
         {
-            std::println(std::cerr,
+            logger::error{
                 "server async_shutdown failed: ec={} ({}), kernel_tls_active={}",
                 shutdown_result.error().value(),
                 shutdown_result.error().message(),
-                offload_active);
+                offload_active};
         }
         ASSERT_TRUE(shutdown_result.has_value());
         finish();
