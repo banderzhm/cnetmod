@@ -2,9 +2,15 @@
 
 import std;
 import cnetmod.core.log;
+import cnetmod.core.net_init;
+import cnetmod.core.socket;
+import cnetmod.core.address;
+import cnetmod.core.buffer;
 import cnetmod.io.io_context;
 import cnetmod.coro.task;
+import cnetmod.coro.spawn;
 import cnetmod.coro.cancel;
+import cnetmod.executor.async_op;
 import cnetmod.protocol.http;
 
 using namespace cnetmod;
@@ -269,6 +275,218 @@ auto test_alt_svc_cache_load() -> bool
 #endif
 }
 
+auto test_http1_client_protocol_semantics() -> bool
+{
+    logger::info{"Testing HTTP/1.1 client protocol semantics (HEAD, 103, Chunked+Trailer, Set-Cookie, redirects, timeout)"};
+    cnetmod::net_init network;
+    auto io = make_io_context();
+    auto listener = socket::create(address_family::ipv4, socket_type::stream);
+    if (!listener || !listener->bind({ipv4_address::loopback(), 0}) || !listener->listen())
+    {
+        logger::error{"Failed to bind loopback test listener"};
+        return false;
+    }
+    auto ep = listener->local_endpoint();
+    if (!ep)
+        return false;
+    const std::uint16_t port = ep->port();
+
+    bool ok = true;
+    int finished = 0;
+    auto done = [&]
+    {
+        if (++finished == 2)
+            io->stop();
+    };
+
+    auto read_http_request_target = [&](socket& peer) -> task<std::string>
+    {
+        std::string req;
+        char buf[2048];
+        while (req.find("\r\n\r\n") == std::string::npos)
+        {
+            auto r = co_await async_read(*io, peer, mutable_buffer{buf, sizeof(buf)});
+            if (!r || *r == 0)
+                co_return {};
+            req.append(buf, *r);
+        }
+        co_return req;
+    };
+
+    auto server = [&]() -> task<void>
+    {
+        auto send_raw = [&](socket& s, std::string_view data) -> task<bool>
+        {
+            auto w = co_await async_write_all(*io, s, const_buffer{data.data(), data.size()});
+            co_return w.has_value();
+        };
+
+        // 1. HEAD with Content-Length: 4 and NO body on wire
+        {
+            auto peer = co_await async_accept(*io, *listener);
+            if (!peer) { ok = false; done(); co_return; }
+            (void)co_await read_http_request_target(*peer);
+            (void)co_await send_raw(*peer,
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n");
+        }
+        // 2. 103 Early Hints followed by final 200 + two Set-Cookie headers
+        {
+            auto peer = co_await async_accept(*io, *listener);
+            if (!peer) { ok = false; done(); co_return; }
+            (void)co_await read_http_request_target(*peer);
+            (void)co_await send_raw(*peer,
+                "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n"
+                "HTTP/1.1 200 OK\r\n"
+                "Set-Cookie: a=1; Path=/\r\n"
+                "Set-Cookie: b=2; Expires=Wed, 21 Oct 2037 07:28:00 GMT; Path=/\r\n"
+                "Content-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+        // 3. Mixed-case Chunked + Trailer
+        {
+            auto peer = co_await async_accept(*io, *listener);
+            if (!peer) { ok = false; done(); co_return; }
+            (void)co_await read_http_request_target(*peer);
+            (void)co_await send_raw(*peer,
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\nConnection: close\r\n\r\n"
+                "4\r\ntest\r\n0\r\nX-Check: done\r\n\r\n");
+        }
+        // 4. Relative redirect ?v=2 -> /a/demo?v=2, then ../next -> /next
+        {
+            auto peer1 = co_await async_accept(*io, *listener);
+            if (!peer1) { ok = false; done(); co_return; }
+            (void)co_await read_http_request_target(*peer1);
+            (void)co_await send_raw(*peer1,
+                "HTTP/1.1 302 Found\r\nLocation: ?v=2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+
+            auto peer2 = co_await async_accept(*io, *listener);
+            if (!peer2) { ok = false; done(); co_return; }
+            const auto r2 = co_await read_http_request_target(*peer2);
+            if (r2.find("GET /a/demo?v=2 ") == std::string::npos)
+            {
+                logger::error{"Relative query redirect mismatch: {}", r2.substr(0, 64)};
+                ok = false;
+            }
+            (void)co_await send_raw(*peer2,
+                "HTTP/1.1 302 Found\r\nLocation: ../next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+
+            auto peer3 = co_await async_accept(*io, *listener);
+            if (!peer3) { ok = false; done(); co_return; }
+            const auto r3 = co_await read_http_request_target(*peer3);
+            if (r3.find("GET /next ") == std::string::npos)
+            {
+                logger::error{"Relative parent redirect mismatch: {}", r3.substr(0, 64)};
+                ok = false;
+            }
+            (void)co_await send_raw(*peer3,
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone");
+        }
+        // 5. Silent peer for request_timeout test
+        {
+            auto peer = co_await async_accept(*io, *listener);
+            if (peer)
+            {
+                (void)co_await read_http_request_target(*peer);
+                char drain[64];
+                (void)co_await async_read(*io, *peer, mutable_buffer{drain, sizeof(drain)});
+            }
+        }
+        done();
+    };
+
+    auto exercise = [&]() -> task<void>
+    {
+        const std::string base = "http://127.0.0.1:" + std::to_string(port);
+        client_options opts;
+        opts.version_pref = http_version_preference::http1_only;
+        opts.keep_alive = false;
+        opts.request_timeout = std::chrono::milliseconds{2000};
+        client cli(*io, opts);
+
+        // 1. HEAD with Content-Length: 4
+        {
+            request req(http_method::HEAD, base + "/head");
+            auto resp = co_await cli.send(req);
+            if (!resp || resp->status_code() != 200 || !resp->body().empty() ||
+                resp->get_header("Content-Length") != "4")
+            {
+                logger::error{"HEAD no-body / Content-Length preservation failed"};
+                ok = false;
+            }
+        }
+        // 2. 103 + 200 + dual Set-Cookie
+        {
+            auto resp = co_await cli.get(base + "/hints");
+            if (!resp || resp->status_code() != 200 || resp->body() != "ok" ||
+                !resp->get_header("Link").empty())
+            {
+                logger::error{"103 Early Hints isolation failed"};
+                ok = false;
+            }
+            else
+            {
+                const auto cookies = resp->get_headers("Set-Cookie");
+                if (cookies.size() != 2U || cookies[0].find("a=1") == std::string_view::npos ||
+                    cookies[1].find("b=2") == std::string_view::npos)
+                {
+                    logger::error{"Multi-value Set-Cookie preservation failed (count={})", cookies.size()};
+                    ok = false;
+                }
+            }
+        }
+        // 3. Mixed-case Chunked + Trailer
+        {
+            auto resp = co_await cli.get(base + "/chunked");
+            if (!resp || resp->status_code() != 200 || resp->body() != "test")
+            {
+                logger::error{"Mixed-case Chunked decode failed"};
+                ok = false;
+            }
+            else
+            {
+                const auto it = resp->trailers().find("X-Check");
+                if (it == resp->trailers().end() || it->second != "done")
+                {
+                    logger::error{"Chunked trailer X-Check missing"};
+                    ok = false;
+                }
+            }
+        }
+        // 4. Relative redirects (?v=2 and ../next)
+        {
+            auto resp = co_await cli.get(base + "/a/demo");
+            if (!resp || resp->status_code() != 200 || resp->body() != "done")
+            {
+                logger::error{"Relative URL redirect chain failed"};
+                ok = false;
+            }
+        }
+        // 5. request_timeout enforcement on ordinary send()
+        {
+            client_options timeout_opts;
+            timeout_opts.version_pref = http_version_preference::http1_only;
+            timeout_opts.request_timeout = std::chrono::milliseconds{100};
+            client timeout_cli(*io, timeout_opts);
+            const auto t0 = std::chrono::steady_clock::now();
+            auto resp = co_await timeout_cli.get(base + "/silent");
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (resp.has_value() || elapsed_ms > 1500)
+            {
+                logger::error{"request_timeout did not fire in time (elapsed={}ms)", elapsed_ms};
+                ok = false;
+            }
+        }
+        done();
+    };
+
+    spawn(*io, server());
+    spawn(*io, exercise());
+    io->run();
+    if (ok)
+        logger::info{"HTTP/1.1 client protocol semantics passed"};
+    return ok;
+}
+
 auto main() -> int
 {
     logger::info{"HTTP Client Tests"};
@@ -292,6 +510,7 @@ auto main() -> int
     run_test(test_response_building);
     run_test(test_client_options);
     run_test(test_alt_svc_cache_load);
+    run_test(test_http1_client_protocol_semantics);
 
     logger::info{"HTTP Client Tests: passed={}/{}", passed, total};
 
