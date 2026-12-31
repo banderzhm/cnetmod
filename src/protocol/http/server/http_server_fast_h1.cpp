@@ -62,6 +62,8 @@ struct server::h1_fast_conn
 
     struct delay_state
     {
+        uring_overlapped timer_op{};
+        __kernel_timespec ts{};
         std::string pending_reply;
         std::string queued_input;
         bool keep_alive{true};
@@ -221,8 +223,20 @@ struct server::h1_fast_conn
 
     void cancel_timer() noexcept
     {
-        // Userspace timer callback checks closing/handed_off and cleans up
-        // without submitting a kernel IORING_OP_ASYNC_CANCEL SQE.
+        if (!has_active_timer())
+            return;
+        auto* sqe = uring.prepare_sqe();
+        if (!sqe)
+        {
+            (void)uring.submit();
+            sqe = uring.prepare_sqe();
+        }
+        if (sqe)
+        {
+            ::io_uring_prep_cancel(sqe, &delay->timer_op, 0);
+            ::io_uring_sqe_set_data(sqe, nullptr);
+            (void)uring.flush();
+        }
     }
 
     void begin_close() noexcept
@@ -256,20 +270,35 @@ struct server::h1_fast_conn
         bool keep_alive) -> bool
     {
         if (!delay)
+        {
             delay = std::make_unique<delay_state>();
+            delay->timer_op.completion = &on_delay_timer;
+            delay->timer_op.completion_context = this;
+        }
         delay->pending_reply.assign(reply.data(), reply.size());
         delay->queued_input.clear();
         delay->keep_alive = keep_alive;
+        delay->ts.tv_sec = static_cast<long long>(delay_ns / 1000000000ULL);
+        delay->ts.tv_nsec = static_cast<long long>(delay_ns % 1000000000ULL);
+        auto* sqe = uring.prepare_sqe();
+        if (!sqe)
+        {
+            (void)uring.submit();
+            sqe = uring.prepare_sqe();
+        }
+        if (!sqe)
+            return false;
+        ::io_uring_prep_timeout(sqe, &delay->ts, 0, 0);
+        ::io_uring_sqe_set_data(sqe, &delay->timer_op);
         delay->timer_active = true;
-        uring.schedule_timer_callback(
-            io_uring_context::monotonic_now_ns() + delay_ns,
-            &on_delay_timer, this);
+        (void)uring.flush();
         return true;
     }
 
-    CNETMOD_HTTP_FAST_HOT static void on_delay_timer(void* ctx) noexcept
+    CNETMOD_HTTP_FAST_HOT static void on_delay_timer(uring_overlapped& op, int32_t /*result*/,
+        std::uint32_t /*flags*/)
     {
-        auto* self = static_cast<h1_fast_conn*>(ctx);
+        auto* self = static_cast<h1_fast_conn*>(op.completion_context);
         auto& d = *self->delay;
         d.timer_active = false;
 
@@ -478,6 +507,310 @@ struct server::h1_fast_conn
         self->begin_handoff({}, std::move(rem), std::move(upg));
     }
 
+    static constexpr std::size_t k_max_fast_accum = 65536U;
+
+    CNETMOD_HTTP_FAST_NOINLINE static void send_borrowed_gather(
+        h1_fast_conn* self, response& resp, std::string& tl_out,
+        std::uint16_t bid, bool bid_already_released, bool more,
+        bool keep_alive, bool clear_accum)
+    {
+        const auto borrowed = resp.borrowed_body();
+        tl_out.clear();
+        resp.append_serialized_headers_to(tl_out, 0U);
+        ::iovec iov[2]{
+            {tl_out.data(), tl_out.size()},
+            {const_cast<char*>(borrowed.data()), borrowed.size()},
+        };
+        ::msghdr msg{};
+        msg.msg_iov = iov;
+        msg.msg_iovlen = 2;
+        const std::size_t total_len = tl_out.size() + borrowed.size();
+        const int fd = static_cast<int>(self->client.native_handle());
+        std::size_t sent_now = 0U;
+        for (;;)
+        {
+            const ssize_t n = ::sendmsg(fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (n >= 0)
+            {
+                sent_now = static_cast<std::size_t>(n);
+                break;
+            }
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                break;
+            if (clear_accum && self->rx_accum)
+                self->rx_accum->clear();
+            if (!bid_already_released)
+                self->buffers.release(bid);
+            tl_out.clear();
+            self->begin_close();
+            return;
+        }
+        if (sent_now < total_len)
+        {
+            std::string rem;
+            rem.reserve(total_len - sent_now);
+            if (sent_now < tl_out.size())
+            {
+                rem.append(tl_out.data() + sent_now, tl_out.size() - sent_now);
+                rem.append(borrowed.data(), borrowed.size());
+            }
+            else
+            {
+                const auto off = sent_now - tl_out.size();
+                rem.append(borrowed.data() + off, borrowed.size() - off);
+            }
+            if (clear_accum && self->rx_accum)
+                self->rx_accum->clear();
+            if (!bid_already_released)
+                self->buffers.release(bid);
+            tl_out.clear();
+            self->begin_handoff({}, std::move(rem));
+            return;
+        }
+        if (clear_accum && self->rx_accum)
+            self->rx_accum->clear();
+        if (!bid_already_released)
+            self->buffers.release(bid);
+        tl_out.clear();
+        if (!keep_alive)
+        {
+            self->begin_close();
+            return;
+        }
+        if (!more && !self->arm_recv())
+            self->begin_handoff({});
+    }
+
+    CNETMOD_HTTP_FAST_NOINLINE static void start_rx_accum(
+        h1_fast_conn* self, const char* raw_data, std::size_t raw_len,
+        std::uint16_t bid, bool more)
+    {
+        if (raw_len > k_max_fast_accum)
+        {
+            std::string copy(raw_data, raw_len);
+            self->buffers.release(bid);
+            self->begin_handoff(std::move(copy));
+            return;
+        }
+        if (!self->rx_accum)
+        {
+            self->rx_accum = std::make_unique<std::string>();
+            self->rx_accum->reserve(16384U);
+        }
+        self->rx_accum->assign(raw_data, raw_len);
+        self->buffers.release(bid);
+        if (!more && !self->arm_recv())
+        {
+            std::string copy = std::move(*self->rx_accum);
+            self->rx_accum->clear();
+            self->begin_handoff(std::move(copy));
+        }
+    }
+
+    CNETMOD_HTTP_FAST_NOINLINE static void handle_accum_chunk(
+        h1_fast_conn* self, const char* raw_data, std::size_t raw_len,
+        std::uint16_t bid, bool more)
+    {
+        if (self->rx_accum->size() + raw_len > k_max_fast_accum)
+        {
+            std::string copy = std::move(*self->rx_accum);
+            self->rx_accum->clear();
+            copy.append(raw_data, raw_len);
+            self->buffers.release(bid);
+            self->begin_handoff(std::move(copy));
+            return;
+        }
+        self->rx_accum->append(raw_data, raw_len);
+        self->buffers.release(bid);
+
+        thread_local request_parser tl_parser;
+        thread_local response tl_resp(status::ok);
+        thread_local std::string tl_out;
+        tl_parser.reset();
+        const char* req_data = self->rx_accum->data();
+        const std::size_t req_len = self->rx_accum->size();
+        auto consumed = tl_parser.consume_borrowed(req_data, req_len);
+        if (!consumed)
+        {
+            self->rx_accum->clear();
+            self->begin_close();
+            return;
+        }
+        if (!tl_parser.ready())
+        {
+            if (!more && !self->arm_recv())
+            {
+                std::string copy = std::move(*self->rx_accum);
+                self->rx_accum->clear();
+                self->begin_handoff(std::move(copy));
+            }
+            return;
+        }
+        if (tl_parser.has_buffered_data())
+        {
+            std::string copy = std::move(*self->rx_accum);
+            self->rx_accum->clear();
+            self->begin_handoff(std::move(copy));
+            return;
+        }
+
+        auto uri = tl_parser.uri();
+        auto qpos = uri.find('?');
+        auto path = (qpos != std::string_view::npos) ? uri.substr(0, qpos) : uri;
+        const auto parsed_method = tl_parser.method_enum();
+        const router::route_entry* matched_route = nullptr;
+        route_params rp;
+        if (self->cached_route != nullptr &&
+            parsed_method.has_value() &&
+            static_cast<std::uint8_t>(*parsed_method) == self->cached_method &&
+            path.size() == self->cached_path_len &&
+            std::memcmp(path.data(), self->cached_path.data(), path.size()) == 0)
+        {
+            matched_route = self->cached_route;
+            rp.matched = self->cached_matched;
+            if (self->cached_param_key_len > 0U)
+            {
+                rp.inline_named[0] = {
+                    std::string_view{self->cached_param_key, self->cached_param_key_len},
+                    std::string_view{path.data() + self->cached_param_val_off,
+                        self->cached_param_val_len}};
+                rp.inline_count = 1U;
+            }
+        }
+        else
+        {
+            auto mr = parsed_method
+                ? self->owner.router_.match_borrowed(*parsed_method, path)
+                : self->owner.router_.match_borrowed(tl_parser.method(), path);
+            if (mr)
+            {
+                matched_route = mr->route;
+                rp = std::move(mr->params);
+                if (parsed_method.has_value() &&
+                    rp.inline_count == 0U && rp.named.empty() &&
+                    rp.wildcard.empty() && path.size() <= self->cached_path.size())
+                {
+                    self->cached_route = matched_route;
+                    self->cached_matched = rp.matched;
+                    self->cached_method = static_cast<std::uint8_t>(*parsed_method);
+                    self->cached_path_len = static_cast<std::uint8_t>(path.size());
+                    std::memcpy(self->cached_path.data(), path.data(), path.size());
+                    self->cached_param_key = nullptr;
+                    self->cached_param_key_len = 0U;
+                }
+            }
+        }
+
+        if (!matched_route || matched_route->request_stream ||
+            (!matched_route->prepared && !matched_route->sync_handler))
+        {
+            std::string copy = std::move(*self->rx_accum);
+            self->rx_accum->clear();
+            self->begin_handoff(std::move(copy));
+            return;
+        }
+
+        tl_resp.reset(status::ok, tl_parser.version());
+        if (self->owner.response_headers_.emit_server)
+            tl_resp.set_header("Server", "cnetmod");
+        if (self->owner.response_headers_.emit_date)
+            tl_resp.set_cached_date_header(self->owner.date_cache_.get());
+
+        if (matched_route->prepared)
+        {
+            tl_resp.set_prepared(*matched_route->prepared);
+        }
+        else
+        {
+            thread_local std::optional<request_context::connection_upgrade_state> tl_upgrade_out;
+            upgraded_stream_ops fast_stream_out{};
+            const auto inv = invoke_sync_route(
+                self, matched_route, tl_parser, tl_resp, rp,
+                fast_stream_out, tl_upgrade_out);
+            if (inv != sync_invoke_result::ok) [[unlikely]]
+            {
+                self->rx_accum->clear();
+                self->begin_close();
+                return;
+            }
+        }
+
+        if (tl_resp.body_source() || tl_resp.is_streamed() ||
+            (!tl_resp.has_content_length() && !tl_resp.body().empty() &&
+             tl_parser.version() == http_version::http_1_1))
+        {
+            std::string copy = std::move(*self->rx_accum);
+            self->rx_accum->clear();
+            self->begin_handoff(std::move(copy));
+            return;
+        }
+
+        const bool keep_alive = (tl_parser.version() == http_version::http_1_1) &&
+            (tl_parser.connection_header() != "close");
+        const auto delay_ns = tl_resp.response_delay_ns();
+        if (delay_ns == 0U && tl_resp.borrowed_body().size() >= 512U)
+        {
+            send_borrowed_gather(self, tl_resp, tl_out, 0U, true, more, keep_alive, true);
+            return;
+        }
+
+        tl_out.clear();
+        tl_resp.append_serialized_to(tl_out);
+        self->rx_accum->clear();
+        if (delay_ns > 0U)
+        {
+            if (self->arm_delay_timer(delay_ns, tl_out, keep_alive))
+            {
+                tl_out.clear();
+                if (!more)
+                    (void)self->arm_recv();
+                return;
+            }
+            std::string copy(req_data, req_len);
+            tl_out.clear();
+            self->begin_handoff(std::move(copy));
+            return;
+        }
+        if (!tl_out.empty())
+        {
+            const int fd = static_cast<int>(self->client.native_handle());
+            std::size_t sent_now = 0U;
+            for (;;)
+            {
+                const ssize_t n = ::send(fd, tl_out.data(), tl_out.size(),
+                    MSG_DONTWAIT | MSG_NOSIGNAL);
+                if (n >= 0)
+                {
+                    sent_now = static_cast<std::size_t>(n);
+                    break;
+                }
+                if (errno == EINTR)
+                    continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                    break;
+                self->begin_close();
+                return;
+            }
+            if (sent_now < tl_out.size())
+            {
+                std::string rem(tl_out.data() + sent_now, tl_out.size() - sent_now);
+                tl_out.clear();
+                self->begin_handoff({}, std::move(rem));
+                return;
+            }
+            tl_out.clear();
+        }
+        if (!keep_alive)
+        {
+            self->begin_close();
+            return;
+        }
+        if (!more && !self->arm_recv())
+            self->begin_handoff({});
+    }
+
     CNETMOD_HTTP_FAST_HOT static void on_recv_completion(uring_overlapped& op, int32_t result,
         std::uint32_t flags)
     {
@@ -612,91 +945,32 @@ struct server::h1_fast_conn
             }
         }
 
-        constexpr std::size_t k_max_fast_accum = 65536U;
-        bool bid_released = false;
-        auto release_bid = [&]() noexcept
+        if (self->rx_accum && !self->rx_accum->empty()) [[unlikely]]
         {
-            if (!bid_released)
-            {
-                self->buffers.release(bid);
-                bid_released = true;
-            }
-        };
-
-        const char* req_data = raw_data;
-        std::size_t req_len = raw_len;
-        bool from_accum = false;
-        if (self->rx_accum && !self->rx_accum->empty())
-        {
-            if (self->rx_accum->size() + raw_len > k_max_fast_accum)
-            {
-                std::string copy = std::move(*self->rx_accum);
-                self->rx_accum->clear();
-                copy.append(raw_data, raw_len);
-                release_bid();
-                self->begin_handoff(std::move(copy));
-                return;
-            }
-            self->rx_accum->append(raw_data, raw_len);
-            release_bid();
-            req_data = self->rx_accum->data();
-            req_len = self->rx_accum->size();
-            from_accum = true;
+            handle_accum_chunk(self, raw_data, raw_len, bid, more);
+            return;
         }
 
         thread_local request_parser tl_parser;
         thread_local response tl_resp(status::ok);
         thread_local std::string tl_out;
         tl_parser.reset();
-        auto consumed = tl_parser.consume_borrowed(req_data, req_len);
-        if (!consumed)
+        auto consumed = tl_parser.consume_borrowed(raw_data, raw_len);
+        if (!consumed) [[unlikely]]
         {
-            if (self->rx_accum)
-                self->rx_accum->clear();
-            release_bid();
+            self->buffers.release(bid);
             self->begin_close();
             return;
         }
-        if (!tl_parser.ready())
+        if (!tl_parser.ready()) [[unlikely]]
         {
-            if (!from_accum && raw_len <= k_max_fast_accum)
-            {
-                if (!self->rx_accum)
-                {
-                    self->rx_accum = std::make_unique<std::string>();
-                    self->rx_accum->reserve(16384U);
-                }
-                self->rx_accum->assign(raw_data, raw_len);
-                release_bid();
-                if (!more && !self->arm_recv())
-                {
-                    std::string copy = std::move(*self->rx_accum);
-                    self->rx_accum->clear();
-                    self->begin_handoff(std::move(copy));
-                }
-                return;
-            }
-            if (from_accum)
-            {
-                if (!more && !self->arm_recv())
-                {
-                    std::string copy = std::move(*self->rx_accum);
-                    self->rx_accum->clear();
-                    self->begin_handoff(std::move(copy));
-                }
-                return;
-            }
-            std::string copy(req_data, req_len);
-            release_bid();
-            self->begin_handoff(std::move(copy));
+            start_rx_accum(self, raw_data, raw_len, bid, more);
             return;
         }
-        if (tl_parser.has_buffered_data())
+        if (tl_parser.has_buffered_data()) [[unlikely]]
         {
-            std::string copy(req_data, req_len);
-            if (from_accum)
-                self->rx_accum->clear();
-            release_bid();
+            std::string copy(raw_data, raw_len);
+            self->buffers.release(bid);
             self->begin_handoff(std::move(copy));
             return;
         }
@@ -778,10 +1052,8 @@ struct server::h1_fast_conn
         if (!matched_route || matched_route->request_stream ||
             (!matched_route->prepared && !matched_route->sync_handler))
         {
-            std::string copy(req_data, req_len);
-            if (from_accum)
-                self->rx_accum->clear();
-            release_bid();
+            std::string copy(raw_data, raw_len);
+            self->buffers.release(bid);
             self->begin_handoff(std::move(copy));
             return;
         }
@@ -805,21 +1077,13 @@ struct server::h1_fast_conn
                 fast_stream_out, tl_upgrade_out);
             if (inv != sync_invoke_result::ok) [[unlikely]]
             {
-                if (from_accum)
-                    self->rx_accum->clear();
-                if (inv == sync_invoke_result::fast_upgrade && !bid_released)
-                {
-                    bid_released = true;
+                if (inv == sync_invoke_result::fast_upgrade)
                     complete_fast_upgrade(self, tl_resp, tl_out, bid, more, fast_stream_out);
-                }
-                else if (inv == sync_invoke_result::coro_upgrade && !bid_released)
-                {
-                    bid_released = true;
+                else if (inv == sync_invoke_result::coro_upgrade)
                     complete_coro_upgrade(self, tl_resp, tl_out, bid, tl_upgrade_out);
-                }
                 else
                 {
-                    release_bid();
+                    self->buffers.release(bid);
                     self->begin_close();
                 }
                 return;
@@ -830,10 +1094,8 @@ struct server::h1_fast_conn
             (!tl_resp.has_content_length() && !tl_resp.body().empty() &&
              tl_parser.version() == http_version::http_1_1))
         {
-            std::string copy(req_data, req_len);
-            if (from_accum)
-                self->rx_accum->clear();
-            release_bid();
+            std::string copy(raw_data, raw_len);
+            self->buffers.release(bid);
             self->begin_handoff(std::move(copy));
             return;
         }
@@ -842,99 +1104,32 @@ struct server::h1_fast_conn
             (tl_parser.connection_header() != "close");
         const auto delay_ns = tl_resp.response_delay_ns();
 
-        // Zero-copy scatter-gather send for large borrowed bodies (e.g. 10 KiB
-        // POST /echo): avoids copying the body into tl_out before sending.
-        const auto borrowed = tl_resp.borrowed_body();
-        if (delay_ns == 0U && borrowed.size() >= 512U)
+        if (delay_ns == 0U && tl_resp.borrowed_body().size() >= 512U) [[unlikely]]
         {
-            tl_out.clear();
-            tl_resp.append_serialized_headers_to(tl_out, 0U);
-            ::iovec iov[2]{
-                {tl_out.data(), tl_out.size()},
-                {const_cast<char*>(borrowed.data()), borrowed.size()},
-            };
-            ::msghdr msg{};
-            msg.msg_iov = iov;
-            msg.msg_iovlen = 2;
-            const std::size_t total_len = tl_out.size() + borrowed.size();
-            const int fd = static_cast<int>(self->client.native_handle());
-            std::size_t sent_now = 0U;
-            for (;;)
-            {
-                const ssize_t n = ::sendmsg(fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
-                if (n >= 0)
-                {
-                    sent_now = static_cast<std::size_t>(n);
-                    break;
-                }
-                if (errno == EINTR)
-                    continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK)
-                    break;
-                if (from_accum)
-                    self->rx_accum->clear();
-                release_bid();
-                tl_out.clear();
-                self->begin_close();
-                return;
-            }
-            if (sent_now < total_len)
-            {
-                std::string rem;
-                rem.reserve(total_len - sent_now);
-                if (sent_now < tl_out.size())
-                {
-                    rem.append(tl_out.data() + sent_now, tl_out.size() - sent_now);
-                    rem.append(borrowed.data(), borrowed.size());
-                }
-                else
-                {
-                    const auto off = sent_now - tl_out.size();
-                    rem.append(borrowed.data() + off, borrowed.size() - off);
-                }
-                if (from_accum)
-                    self->rx_accum->clear();
-                release_bid();
-                tl_out.clear();
-                self->begin_handoff({}, std::move(rem));
-                return;
-            }
-            if (from_accum)
-                self->rx_accum->clear();
-            release_bid();
-            tl_out.clear();
-            if (!keep_alive)
-            {
-                self->begin_close();
-                return;
-            }
-            if (!more && !self->arm_recv())
-                self->begin_handoff({});
+            send_borrowed_gather(self, tl_resp, tl_out, bid, false, more, keep_alive, false);
             return;
         }
 
         tl_out.clear();
         tl_resp.append_serialized_to(tl_out);
-        if (from_accum)
-            self->rx_accum->clear();
 
         if (delay_ns > 0U)
         {
             if (self->arm_delay_timer(delay_ns, tl_out, keep_alive))
             {
-                release_bid();
+                self->buffers.release(bid);
                 tl_out.clear();
                 if (!more)
                     (void)self->arm_recv();
                 return;
             }
-            std::string copy(req_data, req_len);
-            release_bid();
+            std::string copy(raw_data, raw_len);
+            self->buffers.release(bid);
             tl_out.clear();
             self->begin_handoff(std::move(copy));
             return;
         }
-        release_bid();
+        self->buffers.release(bid);
 
         if (!tl_out.empty())
         {
