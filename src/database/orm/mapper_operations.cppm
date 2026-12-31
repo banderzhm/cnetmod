@@ -151,7 +151,11 @@ namespace detail {
                 co_return rejected;
             }
             if (statement->args.empty())
+            {
+                interceptor_chain::observation scope;
+                if (interceptors_) interceptors_->observe(*statement, scope);
                 co_return adapt(co_await client_->query(statement->query));
+            }
             co_return co_await execute_prepared(std::move(*statement));
         }
 
@@ -166,7 +170,11 @@ namespace detail {
                 co_return rejected;
             }
             if (statement->args.empty())
+            {
+                interceptor_chain::observation scope;
+                if (interceptors_) interceptors_->observe(*statement, scope);
                 co_return adapt(co_await client_->execute(statement->query));
+            }
             co_return co_await execute_prepared(std::move(*statement));
         }
 
@@ -1924,6 +1932,8 @@ namespace detail {
 
         auto execute_prepared(parameterized_query statement) -> task<query_result>
         {
+            interceptor_chain::observation scope;
+            if (interceptors_) interceptors_->observe(statement, scope);
             co_return adapt(co_await client_->execute(std::move(statement)));
         }
 

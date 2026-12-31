@@ -69,6 +69,7 @@ export struct automatic_interceptor_options
     std::string mapped_table;
     /// Overrides the default logical-delete representation for this model.
     std::optional<logical_delete_config> logical_delete_policy;
+    interceptor_chain::observer observe_statement;
 };
 
 /**
@@ -87,7 +88,7 @@ auto make_automatic_interceptor_chain(
     if (options.data_permission)
         options.data_permission =
             std::make_shared<const data_permission_scope>(*options.data_permission);
-    auto chain = std::make_shared<interceptor_chain>();
+    auto chain = std::make_shared<interceptor_chain>(std::move(options.observe_statement));
     if (options.multi_tenant)
     {
         auto added = chain->add("multi_tenant", 100, [options](sql_operation operation, intercepted_statement statement) -> std::expected<intercepted_statement, std::string>

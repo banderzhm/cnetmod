@@ -15,12 +15,24 @@ struct interceptor_chain::implementation
     };
 
     std::vector<entry> entries;
+    observer start;
     bool is_frozen{};
 };
 
 interceptor_chain::interceptor_chain()
     : implementation_(std::make_unique<implementation>())
 {
+}
+
+interceptor_chain::interceptor_chain(observer start) : interceptor_chain()
+{
+    implementation_->start = std::move(start);
+}
+
+void interceptor_chain::observe(const parameterized_query& statement, observation& scope) const noexcept
+{
+    if (implementation_ && implementation_->start)
+        try { scope.finish = implementation_->start(statement); } catch (...) {}
 }
 
 interceptor_chain::~interceptor_chain() = default;

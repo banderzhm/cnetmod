@@ -1255,6 +1255,7 @@ static auto prepare_configuration_reload(application_configuration& active,
             }
         }
     }
+    result.framework_restart_required = result.restart_required;
     return result;
 }
 

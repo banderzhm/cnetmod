@@ -262,6 +262,8 @@ export struct configuration_reload_result
     /// Application sections whose content differs from the active snapshot.
     /// The options registry classifies and publishes them.
     std::vector<std::string> changed_sections;
+    /// Restart classification of built-in settings alone, before module policies.
+    bool framework_restart_required = false;
 };
 
 /**

@@ -61,7 +61,24 @@ using sql_interceptor_function = std::function<
 class interceptor_chain
 {
 public:
+    /// Called after policy rewriting. The optional completion runs once when
+    /// the database operation exits. Observers must own any retained inputs.
+    using observer = std::function<std::function<void()>(const parameterized_query&)>;
+
+    struct observation
+    {
+        std::function<void()> finish;
+        observation() = default;
+        observation(const observation&) = delete;
+        ~observation() noexcept
+        {
+            if (finish) try { finish(); } catch (...) {}
+        }
+    };
+
     interceptor_chain();
+    explicit interceptor_chain(observer start);
+    void observe(const parameterized_query& statement, observation& scope) const noexcept;
     ~interceptor_chain();
 
     interceptor_chain(interceptor_chain&&) noexcept;
