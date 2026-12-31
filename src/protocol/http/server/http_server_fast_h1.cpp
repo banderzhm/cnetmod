@@ -70,6 +70,18 @@ struct server::h1_fast_conn
         bool timer_active{false};
     };
 
+    struct rx_accum_state
+    {
+        std::string buf;
+        std::size_t expected_len{0U};
+
+        void reset() noexcept
+        {
+            buf.clear();
+            expected_len = 0U;
+        }
+    };
+
     server& owner;
     io_uring_context& uring;
     io_uring_buffer_ring& buffers;
@@ -83,7 +95,7 @@ struct server::h1_fast_conn
     upgraded_stream_ops upgraded_stream{};
     std::unique_ptr<handoff_state> handoff;
     std::unique_ptr<delay_state> delay;
-    std::unique_ptr<std::string> rx_accum;
+    std::unique_ptr<rx_accum_state> rx_accum;
     std::array<char, 16> cached_path{};
     std::uint8_t cached_path_len{};
     std::uint8_t cached_method{0xffU};
@@ -298,7 +310,7 @@ struct server::h1_fast_conn
 #ifdef IOSQE_CQE_SKIP_SUCCESS
     struct small_send_ring
     {
-        static constexpr std::size_t k_slots = 512U;
+        static constexpr std::size_t k_slots = 256U;
         static constexpr std::size_t k_slot_bytes = 128U;
         alignas(64) std::array<std::array<char, k_slot_bytes>, k_slots> bufs{};
         std::size_t next{0U};
@@ -563,6 +575,43 @@ struct server::h1_fast_conn
         const auto borrowed = resp.borrowed_body();
         tl_out.clear();
         resp.append_serialized_headers_to(tl_out, 0U);
+        const std::size_t total_len = tl_out.size() + borrowed.size();
+#ifdef IOSQE_CQE_SKIP_SUCCESS
+        // Batch medium/large keep-alive borrowed replies (e.g. 10 KiB POST /echo)
+        // through io_uring IORING_OP_SEND + IOSQE_CQE_SKIP_SUCCESS so the send
+        // rides on the next io_uring_submit_and_wait with zero ::sendmsg syscall.
+        static constexpr std::size_t k_large_slots = 16U;
+        static constexpr std::size_t k_large_slot_bytes = 16384U;
+        if (keep_alive && total_len <= k_large_slot_bytes)
+        {
+            if (auto* sqe = self->uring.prepare_sqe())
+            {
+                struct large_send_ring
+                {
+                    alignas(64) std::array<std::array<char, k_large_slot_bytes>, k_large_slots> bufs{};
+                    std::size_t next{0U};
+                };
+                thread_local large_send_ring tl_large_ring;
+                char* dst = tl_large_ring.bufs[tl_large_ring.next++ & (k_large_slots - 1U)].data();
+                std::memcpy(dst, tl_out.data(), tl_out.size());
+                std::memcpy(dst + tl_out.size(), borrowed.data(), borrowed.size());
+                if (clear_accum && self->rx_accum)
+                    self->rx_accum->reset();
+                if (!bid_already_released)
+                    self->buffers.release(bid);
+                tl_out.clear();
+                ::io_uring_prep_send(
+                    sqe, static_cast<int>(self->client.native_handle()),
+                    dst, total_len, MSG_NOSIGNAL);
+                sqe->flags |= IOSQE_CQE_SKIP_SUCCESS;
+                ::io_uring_sqe_set_data(sqe, nullptr);
+                (void)self->uring.flush();
+                if (!more && !self->arm_recv())
+                    self->begin_handoff({});
+                return;
+            }
+        }
+#endif
         ::iovec iov[2]{
             {tl_out.data(), tl_out.size()},
             {const_cast<char*>(borrowed.data()), borrowed.size()},
@@ -570,7 +619,6 @@ struct server::h1_fast_conn
         ::msghdr msg{};
         msg.msg_iov = iov;
         msg.msg_iovlen = 2;
-        const std::size_t total_len = tl_out.size() + borrowed.size();
         const int fd = static_cast<int>(self->client.native_handle());
         std::size_t sent_now = 0U;
         for (;;)
@@ -586,7 +634,7 @@ struct server::h1_fast_conn
             if (errno == EAGAIN || errno == EWOULDBLOCK)
                 break;
             if (clear_accum && self->rx_accum)
-                self->rx_accum->clear();
+                self->rx_accum->reset();
             if (!bid_already_released)
                 self->buffers.release(bid);
             tl_out.clear();
@@ -608,7 +656,7 @@ struct server::h1_fast_conn
                 rem.append(borrowed.data() + off, borrowed.size() - off);
             }
             if (clear_accum && self->rx_accum)
-                self->rx_accum->clear();
+                self->rx_accum->reset();
             if (!bid_already_released)
                 self->buffers.release(bid);
             tl_out.clear();
@@ -616,7 +664,7 @@ struct server::h1_fast_conn
             return;
         }
         if (clear_accum && self->rx_accum)
-            self->rx_accum->clear();
+            self->rx_accum->reset();
         if (!bid_already_released)
             self->buffers.release(bid);
         tl_out.clear();
@@ -627,6 +675,53 @@ struct server::h1_fast_conn
         }
         if (!more && !self->arm_recv())
             self->begin_handoff({});
+    }
+
+    static auto probe_expected_request_len(std::string_view data) noexcept -> std::size_t
+    {
+        const auto hdr_end = data.find("\r\n\r\n");
+        if (hdr_end == std::string_view::npos)
+            return 0U;
+        const auto headers = data.substr(0, hdr_end + 2U);
+        std::size_t pos = headers.find("\r\n");
+        while (pos != std::string_view::npos && pos + 2U < headers.size())
+        {
+            const auto line_start = pos + 2U;
+            const auto line_end = headers.find("\r\n", line_start);
+            if (line_end == std::string_view::npos)
+                break;
+            const auto line = headers.substr(line_start, line_end - line_start);
+            if (line.size() > 15U && line[14] == ':')
+            {
+                constexpr std::string_view k_cl = "content-length";
+                bool match = true;
+                for (std::size_t i = 0; i < 14U; ++i)
+                {
+                    char c = line[i];
+                    if (c >= 'A' && c <= 'Z')
+                        c = static_cast<char>(c - 'A' + 'a');
+                    if (c != k_cl[i])
+                    {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match)
+                {
+                    auto val = line.substr(15U);
+                    while (!val.empty() && (val.front() == ' ' || val.front() == '\t'))
+                        val.remove_prefix(1U);
+                    std::size_t cl = 0U;
+                    const auto [end, ec] = std::from_chars(
+                        val.data(), val.data() + val.size(), cl);
+                    if (ec == std::errc{} && cl <= k_max_fast_accum)
+                        return hdr_end + 4U + cl;
+                    return 0U;
+                }
+            }
+            pos = line_end;
+        }
+        return 0U;
     }
 
     CNETMOD_HTTP_FAST_NOINLINE static void start_rx_accum(
@@ -642,15 +737,17 @@ struct server::h1_fast_conn
         }
         if (!self->rx_accum)
         {
-            self->rx_accum = std::make_unique<std::string>();
-            self->rx_accum->reserve(16384U);
+            self->rx_accum = std::make_unique<rx_accum_state>();
+            self->rx_accum->buf.reserve(16384U);
         }
-        self->rx_accum->assign(raw_data, raw_len);
+        self->rx_accum->buf.assign(raw_data, raw_len);
+        self->rx_accum->expected_len =
+            probe_expected_request_len(std::string_view{raw_data, raw_len});
         self->buffers.release(bid);
         if (!more && !self->arm_recv())
         {
-            std::string copy = std::move(*self->rx_accum);
-            self->rx_accum->clear();
+            std::string copy = std::move(self->rx_accum->buf);
+            self->rx_accum->reset();
             self->begin_handoff(std::move(copy));
         }
     }
@@ -659,28 +756,42 @@ struct server::h1_fast_conn
         h1_fast_conn* self, const char* raw_data, std::size_t raw_len,
         std::uint16_t bid, bool more)
     {
-        if (self->rx_accum->size() + raw_len > k_max_fast_accum)
+        auto& acc = *self->rx_accum;
+        if (acc.buf.size() + raw_len > k_max_fast_accum)
         {
-            std::string copy = std::move(*self->rx_accum);
-            self->rx_accum->clear();
+            std::string copy = std::move(acc.buf);
+            acc.reset();
             copy.append(raw_data, raw_len);
             self->buffers.release(bid);
             self->begin_handoff(std::move(copy));
             return;
         }
-        self->rx_accum->append(raw_data, raw_len);
+        acc.buf.append(raw_data, raw_len);
         self->buffers.release(bid);
+
+        if (acc.expected_len == 0U)
+            acc.expected_len = probe_expected_request_len(acc.buf);
+        if (acc.expected_len > 0U && acc.buf.size() < acc.expected_len)
+        {
+            if (!more && !self->arm_recv())
+            {
+                std::string copy = std::move(acc.buf);
+                acc.reset();
+                self->begin_handoff(std::move(copy));
+            }
+            return;
+        }
 
         thread_local request_parser tl_parser;
         thread_local response tl_resp(status::ok);
         thread_local std::string tl_out;
         tl_parser.reset();
-        const char* req_data = self->rx_accum->data();
-        const std::size_t req_len = self->rx_accum->size();
+        const char* req_data = acc.buf.data();
+        const std::size_t req_len = acc.buf.size();
         auto consumed = tl_parser.consume_borrowed(req_data, req_len);
         if (!consumed)
         {
-            self->rx_accum->clear();
+            acc.reset();
             self->begin_close();
             return;
         }
@@ -688,16 +799,16 @@ struct server::h1_fast_conn
         {
             if (!more && !self->arm_recv())
             {
-                std::string copy = std::move(*self->rx_accum);
-                self->rx_accum->clear();
+                std::string copy = std::move(acc.buf);
+                acc.reset();
                 self->begin_handoff(std::move(copy));
             }
             return;
         }
         if (tl_parser.has_buffered_data())
         {
-            std::string copy = std::move(*self->rx_accum);
-            self->rx_accum->clear();
+            std::string copy = std::move(acc.buf);
+            acc.reset();
             self->begin_handoff(std::move(copy));
             return;
         }
@@ -752,8 +863,8 @@ struct server::h1_fast_conn
         if (!matched_route || matched_route->request_stream ||
             (!matched_route->prepared && !matched_route->sync_handler))
         {
-            std::string copy = std::move(*self->rx_accum);
-            self->rx_accum->clear();
+            std::string copy = std::move(acc.buf);
+            acc.reset();
             self->begin_handoff(std::move(copy));
             return;
         }
@@ -777,7 +888,7 @@ struct server::h1_fast_conn
                 fast_stream_out, tl_upgrade_out);
             if (inv != sync_invoke_result::ok) [[unlikely]]
             {
-                self->rx_accum->clear();
+                acc.reset();
                 self->begin_close();
                 return;
             }
@@ -787,8 +898,8 @@ struct server::h1_fast_conn
             (!tl_resp.has_content_length() && !tl_resp.body().empty() &&
              tl_parser.version() == http_version::http_1_1))
         {
-            std::string copy = std::move(*self->rx_accum);
-            self->rx_accum->clear();
+            std::string copy = std::move(acc.buf);
+            acc.reset();
             self->begin_handoff(std::move(copy));
             return;
         }
@@ -804,7 +915,7 @@ struct server::h1_fast_conn
 
         tl_out.clear();
         tl_resp.append_serialized_to(tl_out);
-        self->rx_accum->clear();
+        acc.reset();
         if (delay_ns > 0U)
         {
             if (self->arm_delay_timer(delay_ns, tl_out, keep_alive))
@@ -864,7 +975,7 @@ struct server::h1_fast_conn
         const bool more = (flags & IORING_CQE_F_MORE) != 0;
         self->recv_active = more;
 
-        if (self->closing.load(std::memory_order_acquire))
+        if (self->closing.load(std::memory_order_acquire)) [[unlikely]]
         {
             if (result > 0 && (flags & IORING_CQE_F_BUFFER) != 0)
                 self->buffers.release(static_cast<std::uint16_t>(flags >> IORING_CQE_BUFFER_SHIFT));
@@ -872,7 +983,7 @@ struct server::h1_fast_conn
                 delete self;
             return;
         }
-        if (self->handed_off)
+        if (self->handed_off) [[unlikely]]
         {
             if (result > 0 && (flags & IORING_CQE_F_BUFFER) != 0)
             {
@@ -889,7 +1000,7 @@ struct server::h1_fast_conn
             return;
         }
 
-        if (result <= 0 || (flags & IORING_CQE_F_BUFFER) == 0)
+        if (result <= 0 || (flags & IORING_CQE_F_BUFFER) == 0) [[unlikely]]
         {
             if (result == -ENOBUFS)
             {
@@ -923,7 +1034,7 @@ struct server::h1_fast_conn
 
         // If a delayed response timer is still pending (pipelined client),
         // queue incoming bytes until the timer fires and sends the prior reply.
-        if (self->has_active_timer())
+        if (self->has_active_timer()) [[unlikely]]
         {
             self->delay->queued_input.append(raw_data, raw_len);
             self->buffers.release(bid);
@@ -932,7 +1043,7 @@ struct server::h1_fast_conn
             return;
         }
 
-        if (self->upgraded_stream.vtable)
+        if (self->upgraded_stream.vtable) [[unlikely]]
         {
             const auto* vt = self->upgraded_stream.vtable;
             const auto next = vt->on_data(
@@ -973,11 +1084,11 @@ struct server::h1_fast_conn
             return;
         }
 
-        if (self->first_packet)
+        if (self->first_packet) [[unlikely]]
         {
             self->first_packet = false;
             constexpr std::string_view h2_magic = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-            if (raw_data[0] == 'P')
+            if (raw_data[0] == 'P') [[unlikely]]
             {
                 const auto sv = std::string_view{raw_data, raw_len};
                 if ((raw_len < h2_magic.size() && h2_magic.starts_with(sv)) ||
@@ -991,7 +1102,7 @@ struct server::h1_fast_conn
             }
         }
 
-        if (self->rx_accum && !self->rx_accum->empty()) [[unlikely]]
+        if (self->rx_accum && !self->rx_accum->buf.empty()) [[unlikely]]
         {
             handle_accum_chunk(self, raw_data, raw_len, bid, more);
             return;
@@ -1138,7 +1249,7 @@ struct server::h1_fast_conn
 
         if (tl_resp.body_source() || tl_resp.is_streamed() ||
             (!tl_resp.has_content_length() && !tl_resp.body().empty() &&
-             tl_parser.version() == http_version::http_1_1))
+             tl_parser.version() == http_version::http_1_1)) [[unlikely]]
         {
             std::string copy(raw_data, raw_len);
             self->buffers.release(bid);
@@ -1159,7 +1270,7 @@ struct server::h1_fast_conn
         tl_out.clear();
         tl_resp.append_serialized_to(tl_out);
 
-        if (delay_ns > 0U)
+        if (delay_ns > 0U) [[unlikely]]
         {
             if (self->arm_delay_timer(delay_ns, tl_out, keep_alive))
             {
@@ -1177,14 +1288,14 @@ struct server::h1_fast_conn
         }
         self->buffers.release(bid);
 
-        if (!tl_out.empty())
+        if (!tl_out.empty()) [[likely]]
         {
 #ifdef IOSQE_CQE_SKIP_SUCCESS
             if (keep_alive &&
-                self->try_queue_small_send(tl_out.data(), tl_out.size()))
+                self->try_queue_small_send(tl_out.data(), tl_out.size())) [[likely]]
             {
                 tl_out.clear();
-                if (!more && !self->arm_recv())
+                if (!more && !self->arm_recv()) [[unlikely]]
                     self->begin_handoff({});
                 return;
             }

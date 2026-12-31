@@ -48,7 +48,9 @@ public:
 private:
     io_uring_context* context_{};
     ::io_uring_buf_ring* ring_{};
-    std::vector<std::vector<std::byte>> blocks_;
+    std::byte* slab_{};
+    std::size_t block_size_{};
+    unsigned block_count_{};
     std::uint16_t group_id_{};
     unsigned mask_{};
 };
