@@ -295,6 +295,41 @@ struct server::h1_fast_conn
         return true;
     }
 
+#ifdef IOSQE_CQE_SKIP_SUCCESS
+    struct small_send_ring
+    {
+        static constexpr std::size_t k_slots = 512U;
+        static constexpr std::size_t k_slot_bytes = 128U;
+        alignas(64) std::array<std::array<char, k_slot_bytes>, k_slots> bufs{};
+        std::size_t next{0U};
+
+        auto copy_into_slot(const char* data, std::size_t len) noexcept -> char*
+        {
+            auto& slot = bufs[next++ & (k_slots - 1U)];
+            std::memcpy(slot.data(), data, len);
+            return slot.data();
+        }
+    };
+
+    CNETMOD_HTTP_FAST_HOT auto try_queue_small_send(
+        const char* data, std::size_t len) noexcept -> bool
+    {
+        if (len > small_send_ring::k_slot_bytes)
+            return false;
+        auto* sqe = uring.prepare_sqe();
+        if (!sqe)
+            return false;
+        thread_local small_send_ring tl_send_ring;
+        char* slot = tl_send_ring.copy_into_slot(data, len);
+        ::io_uring_prep_send(
+            sqe, static_cast<int>(client.native_handle()), slot, len, MSG_NOSIGNAL);
+        sqe->flags |= IOSQE_CQE_SKIP_SUCCESS;
+        ::io_uring_sqe_set_data(sqe, nullptr);
+        (void)uring.flush();
+        return true;
+    }
+#endif
+
     CNETMOD_HTTP_FAST_HOT static void on_delay_timer(uring_overlapped& op, int32_t /*result*/,
         std::uint32_t /*flags*/)
     {
@@ -314,6 +349,17 @@ struct server::h1_fast_conn
                 self->finish_handoff();
             return;
         }
+
+#ifdef IOSQE_CQE_SKIP_SUCCESS
+        if (d.keep_alive && d.queued_input.empty() && !d.pending_reply.empty() &&
+            self->try_queue_small_send(d.pending_reply.data(), d.pending_reply.size()))
+        {
+            d.pending_reply.clear();
+            if (!self->recv_active && !self->arm_recv())
+                self->begin_handoff({});
+            return;
+        }
+#endif
 
         const int fd = static_cast<int>(self->client.native_handle());
         std::size_t sent_now = 0U;
@@ -1133,6 +1179,16 @@ struct server::h1_fast_conn
 
         if (!tl_out.empty())
         {
+#ifdef IOSQE_CQE_SKIP_SUCCESS
+            if (keep_alive &&
+                self->try_queue_small_send(tl_out.data(), tl_out.size()))
+            {
+                tl_out.clear();
+                if (!more && !self->arm_recv())
+                    self->begin_handoff({});
+                return;
+            }
+#endif
             const int fd = static_cast<int>(self->client.native_handle());
             std::size_t sent_now = 0U;
             for (;;)
