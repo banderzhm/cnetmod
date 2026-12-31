@@ -18,6 +18,42 @@ using pipeline_reply = std::expected<reply, std::error_code>;
 
 class redis_template;
 
+using stream_fields = std::vector<std::pair<std::string, std::string>>;
+struct xadd_options
+{
+    std::optional<std::size_t> maxlen{};
+    bool approximate{true};
+    std::string id{"*"};
+};
+
+struct xreadgroup_options
+{
+    std::size_t count{100};
+    /// Zero polls immediately. A positive duration adds BLOCK to the request.
+    std::chrono::milliseconds block{};
+};
+
+struct stream_entry
+{
+    std::string id;
+    stream_fields fields;
+};
+
+struct stream_claim
+{
+    std::string next;
+    std::vector<stream_entry> entries;
+    std::vector<std::string> deleted_ids;
+};
+
+/// A static Lua program with a checked number of KEYS and ARGV.
+template<std::size_t Keys, std::size_t Args>
+struct integer_script
+{
+    std::string_view source;
+    constexpr integer_script(const char* text) : source{text} {}
+};
+
 /**
  * @brief Controls one bounded Redis distributed-lock acquisition.
  */
@@ -411,6 +447,59 @@ public:
         cancel_token& cancellation)
         -> task<std::expected<std::int64_t, std::error_code>>;
 
+    // Single-stream operations use logical keys and preserve binary field values.
+    // XGROUP CREATE returns false only when the group already exists.
+    [[nodiscard]] auto xgroup_create(std::string_view key, std::string_view group,
+        std::string_view start = "0") -> task<std::expected<bool, std::error_code>>;
+    [[nodiscard]] auto xadd(std::string_view key, stream_fields fields,
+        xadd_options options = {})
+        -> task<std::expected<std::string, std::error_code>>;
+    template<class Limit> requires std::convertible_to<Limit, std::optional<std::size_t>>
+    [[nodiscard]] auto xadd(std::string_view key, stream_fields fields, Limit maxlen)
+        -> task<std::expected<std::string, std::error_code>>
+    {
+        return xadd(key, std::move(fields), xadd_options{.maxlen = maxlen});
+    }
+    [[nodiscard]] auto xreadgroup(std::string_view key, std::string_view group,
+        std::string_view consumer, xreadgroup_options options = {})
+        -> task<std::expected<std::vector<stream_entry>, std::error_code>>;
+    [[nodiscard]] auto xreadgroup(std::string_view key, std::string_view group,
+        std::string_view consumer, xreadgroup_options options, cancel_token& cancellation)
+        -> task<std::expected<std::vector<stream_entry>, std::error_code>>;
+    template<std::integral Count>
+    [[nodiscard]] auto xreadgroup(std::string_view key, std::string_view group,
+        std::string_view consumer, Count count)
+        -> task<std::expected<std::vector<stream_entry>, std::error_code>>
+    {
+        return xreadgroup(key, group, consumer,
+            xreadgroup_options{.count = count > 0 ? static_cast<std::size_t>(count) : 0U});
+    }
+    [[nodiscard]] auto xautoclaim(std::string_view key, std::string_view group,
+        std::string_view consumer, std::chrono::milliseconds idle, std::string_view cursor,
+        std::size_t count) -> task<std::expected<stream_claim, std::error_code>>;
+    /// Returns the number actually acknowledged, excluding duplicates and missing IDs.
+    [[nodiscard]] auto xack(std::string_view key, std::string_view group, std::vector<std::string> ids)
+        -> task<std::expected<std::size_t, std::error_code>>;
+    [[nodiscard]] auto xack(std::string_view key, std::string_view group, std::string_view id)
+        -> task<std::expected<bool, std::error_code>>;
+
+    // Caller-owned tokens for adapters with an existing lease protocol.
+    // Use try_lock()/lock() when a generated token and fencing are required.
+    [[nodiscard]] auto acquire_lease(std::string_view key, std::string_view token,
+        std::chrono::milliseconds ttl) -> task<std::expected<bool, std::error_code>>;
+    [[nodiscard]] auto renew_lease(std::string_view key, std::string_view token,
+        std::chrono::milliseconds ttl) -> task<std::expected<bool, std::error_code>>;
+    [[nodiscard]] auto release_lease(std::string_view key, std::string_view token)
+        -> task<std::expected<bool, std::error_code>>;
+
+    template<std::size_t K, std::size_t A>
+    [[nodiscard]] auto run(integer_script<K, A> script, std::array<std::string, K> keys,
+        std::array<std::string, A> arguments)
+        -> task<std::expected<std::int64_t, std::error_code>>
+    {
+        co_return co_await eval_integer(script.source, keys, arguments);
+    }
+
     /// Decodes a Redis string using the caller's value codec.
     template <typename T, typename Codec>
     [[nodiscard]] auto get_as(std::string_view key)
@@ -458,6 +547,9 @@ public:
 
 private:
     friend class distributed_lock;
+    auto execute_impl(pipeline_builder& builder, cancel_token& cancellation, std::string_view accepted_error,
+        std::chrono::milliseconds block = {})
+        -> task<std::expected<std::vector<pipeline_reply>, std::error_code>>;
     connection_pool* pool_{};
     sharded_connection_pool* sharded_pool_{};
     template_options options_;
@@ -473,7 +565,8 @@ private:
     [[nodiscard]] auto effective_ttl(ttl_seconds ttl) const noexcept
         -> ttl_seconds;
     [[nodiscard]] auto execute_one(std::vector<std::string> arguments,
-        cancel_token& cancellation)
+        cancel_token& cancellation, std::chrono::milliseconds block = {},
+        std::string_view accepted_error = {})
         -> task<std::expected<reply, std::error_code>>;
     [[nodiscard]] auto renew_lock(std::string_view physical_key,
         std::string_view owner_token, std::chrono::milliseconds lease,
