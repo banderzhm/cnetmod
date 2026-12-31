@@ -343,8 +343,11 @@ public:
                 for (;;)
                 {
                     const auto observed = state_.epoch_.load(std::memory_order_acquire);
-                    state_.readers_[reader_].value.store(observed, std::memory_order_release);
-                    if (observed == state_.epoch_.load(std::memory_order_acquire))
+                    // seq_cst on both the reader epoch announcement and the epoch
+                    // recheck prevents StoreLoad reordering against retire() /
+                    // safe_to_reclaim() (x86-64 TSO, ARM64 RCpc, RISC-V RVWMO).
+                    state_.readers_[reader_].value.store(observed, std::memory_order_seq_cst);
+                    if (observed == state_.epoch_.load(std::memory_order_seq_cst))
                         break;
                 }
             }
@@ -411,7 +414,7 @@ public:
         {
             if (record == nullptr)
                 return;
-            record->retired_epoch = epoch_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+            record->retired_epoch = epoch_.fetch_add(1U, std::memory_order_seq_cst) + 1U;
             retired_count_.fetch_add(1U, std::memory_order_relaxed);
             push_retired(record);
         }
@@ -420,7 +423,7 @@ public:
         {
             for (const auto& reader : readers_)
             {
-                const auto active = reader.value.load(std::memory_order_acquire);
+                const auto active = reader.value.load(std::memory_order_seq_cst);
                 if (active != 0U && active <= retired_epoch)
                     return false;
             }
