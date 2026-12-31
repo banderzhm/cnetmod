@@ -1122,6 +1122,58 @@ static void iocp_cancel_fn(cancel_token& token) noexcept
         static_cast<LPOVERLAPPED>(token.overlapped_));
 }
 
+#ifdef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+// Bound the lifetime of per-sleep kernel handles. Cancellable deadlines and
+// longer waits stay on the timer queue, including its cancellation protocol.
+struct iocp_short_sleep
+{
+    iocp_context& context;
+    std::chrono::steady_clock::duration delay;
+    iocp_overlapped ov{};
+    HANDLE timer{};
+    PTP_WAIT wait{};
+
+    ~iocp_short_sleep()
+    {
+        if (wait)
+            ::CloseThreadpoolWait(wait);
+        if (timer)
+            ::CloseHandle(timer);
+    }
+
+    auto await_ready() const noexcept -> bool { return false; }
+
+    auto await_suspend(std::coroutine_handle<> continuation) noexcept -> bool
+    {
+        timer = ::CreateWaitableTimerExW(nullptr, nullptr,
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE);
+        if (!timer)
+            return false;
+
+        using ticks = std::chrono::duration<LONGLONG, std::ratio<1, 10000000>>;
+        LARGE_INTEGER due{};
+        due.QuadPart = -std::chrono::ceil<ticks>(delay).count();
+        if (!::SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+            return false;
+
+        ov.coroutine = continuation;
+        wait = ::CreateThreadpoolWait(
+            [](PTP_CALLBACK_INSTANCE, PVOID data, PTP_WAIT, TP_WAIT_RESULT) noexcept
+            {
+                auto& self = *static_cast<iocp_short_sleep*>(data);
+                // One shot. Posting can release the frame, so access nothing afterwards.
+                self.context.post_completion(&self.ov);
+            }, this, nullptr);
+        if (!wait)
+            return false;
+        ::SetThreadpoolWait(wait, timer, nullptr);
+        return true;
+    }
+
+    auto await_resume() const noexcept -> bool { return wait != nullptr; }
+};
+#endif
+
 // Timer-queue callbacks can run as soon as CreateTimerQueueTimer returns.
 // Publish the coroutine before creating the timer, otherwise a 1ms timer can
 // post an IOCP completion before a continuation has been registered.
@@ -1979,6 +2031,17 @@ auto async_timer_wait(io_context& ctx,
     -> task<std::expected<void, std::error_code>>
 {
     auto& iocp = static_cast<iocp_context&>(ctx);
+
+#ifdef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+    // A short relative sleep can otherwise round up to two Windows ticks.
+    // Older systems or resource pressure fall through to the existing queue.
+    if (duration >= std::chrono::milliseconds{1} && duration <= std::chrono::milliseconds{100})
+    {
+        iocp_short_sleep sleep{iocp, duration};
+        if (co_await sleep)
+            co_return std::expected<void, std::error_code>{};
+    }
+#endif
 
     timer_queue_state timer_state{};
     timer_state.context = &iocp;

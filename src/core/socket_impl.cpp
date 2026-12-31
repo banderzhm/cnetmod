@@ -295,6 +295,15 @@ auto socket::listen(int backlog) -> std::expected<void, std::error_code>
     if (backlog <= 0)
         return std::unexpected(
             std::make_error_code(std::errc::invalid_argument));
+#if defined(CNETMOD_PLATFORM_WINDOWS) && defined(SOMAXCONN_HINT)
+    // Winsock may silently cap ordinary backlog values. Request the explicit
+    // TCP queue size where supported and retain the normal provider fallback.
+    if (backlog >= 200 && backlog <= 65535)
+    {
+        if (::listen(handle_, SOMAXCONN_HINT(backlog)) == 0)
+            return {};
+    }
+#endif
     if (::listen(handle_, backlog) != 0)
         return std::unexpected(make_error_code(from_native_error(last_error())));
     return {};
