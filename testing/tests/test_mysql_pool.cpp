@@ -15,5 +15,6 @@ import cnetmod.protocol.mysql;
 
 #include "mysql_pool_reset_cases.inc"
 #include "mysql_packet_write_cases.inc"
+#include "mysql_streaming_pipeline_cases.inc"
 
 RUN_TESTS()

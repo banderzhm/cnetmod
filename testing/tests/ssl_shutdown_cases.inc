@@ -425,10 +425,15 @@ TEST(tls_kernel_tx_offload_preserves_payload_and_close_notify)
                          cnetmod::const_buffer{payload.data(), payload.size()}))
                 .has_value());
         const auto shutdown_result = co_await stream.async_shutdown();
-        ASSERT_TRUE(shutdown_result.has_value())
-            << "server async_shutdown failed: ec=" << shutdown_result.error().value()
-            << " (" << shutdown_result.error().message()
-            << "), kernel_tls_active=" << offload_active;
+        if (!shutdown_result.has_value())
+        {
+            std::println(std::cerr,
+                "server async_shutdown failed: ec={} ({}), kernel_tls_active={}",
+                shutdown_result.error().value(),
+                shutdown_result.error().message(),
+                offload_active);
+        }
+        ASSERT_TRUE(shutdown_result.has_value());
         finish();
     };
     auto exercise = [&]() -> cnetmod::task<void>
