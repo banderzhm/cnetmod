@@ -30,6 +30,16 @@ import cnetmod.core.ssl;
 
 namespace cnetmod::mysql {
 
+export using raw_row_view = std::span<const std::optional<std::string_view>>;
+
+export struct raw_row_sink
+{
+    void (*callback)(void*, raw_row_view) = nullptr;
+    void* user_data = nullptr;
+
+    explicit operator bool() const noexcept { return callback != nullptr; }
+};
+
 // =============================================================================
 // mysql::client — Async MySQL client
 // =============================================================================
@@ -63,6 +73,60 @@ public:
     /// boundary so the current connection character set and escaping mode are
     /// used before sending a COM_QUERY request.
     auto execute(cnetmod::database::parameterized_query parameters) -> task<result_set>;
+
+    /// Zero-copy streaming row delivery directly from each MySQL row packet
+    /// without materializing `result_set::rows` or `field_value` allocations.
+    auto execute_raw(std::string_view sql, raw_row_sink sink) -> task<result_set>;
+    auto execute_raw(cnetmod::database::parameterized_query parameters,
+        raw_row_sink sink) -> task<result_set>;
+
+    template <typename Fn>
+    auto execute_each(std::string_view sql, Fn& on_row) -> task<result_set>
+    {
+        raw_row_sink sink{
+            [](void* p, raw_row_view row) { (*static_cast<Fn*>(p))(row); },
+            &on_row};
+        return execute_raw(sql, sink);
+    }
+
+    template <typename Fn>
+    requires (!std::is_lvalue_reference_v<Fn>)
+    auto execute_each(std::string_view sql, Fn&& on_row) -> task<result_set>
+    {
+        auto fn = std::forward<Fn>(on_row);
+        raw_row_sink sink{
+            [](void* p, raw_row_view row) { (*static_cast<decltype(&fn)>(p))(row); },
+            &fn};
+        co_return co_await execute_raw(sql, sink);
+    }
+
+    template <typename Fn>
+    auto execute_each(cnetmod::database::parameterized_query parameters, Fn& on_row)
+        -> task<result_set>
+    {
+        raw_row_sink sink{
+            [](void* p, raw_row_view row) { (*static_cast<Fn*>(p))(row); },
+            &on_row};
+        return execute_raw(std::move(parameters), sink);
+    }
+
+    template <typename Fn>
+    requires (!std::is_lvalue_reference_v<Fn>)
+    auto execute_each(cnetmod::database::parameterized_query parameters, Fn&& on_row)
+        -> task<result_set>
+    {
+        auto fn = std::forward<Fn>(on_row);
+        raw_row_sink sink{
+            [](void* p, raw_row_view row) { (*static_cast<decltype(&fn)>(p))(row); },
+            &fn};
+        co_return co_await execute_raw(std::move(parameters), sink);
+    }
+
+    /// Pipelined multi-query batch execution: coalesces all COM_QUERY packets
+    /// into a single transport write and streams each result set in wire order.
+    auto execute_batch(std::span<const std::string> sqls,
+        std::span<const raw_row_sink> sinks = {})
+        -> task<std::vector<result_set>>;
 
     /// Get current connection's format options
     auto current_format_opts() const noexcept -> const format_options&;
@@ -293,9 +357,10 @@ private:
     auto read_resultset_head_impl(execution_state& st,
         [[maybe_unused]] bool binary) -> task<void>;
 
-    // ── Result set reading (text / binary)─────────────────────
+    // ── Result set reading (text / binary / zero-copy streaming)───
 
     auto read_result_set(bool binary) -> task<result_set>;
+    auto read_result_set_raw(raw_row_sink sink) -> task<result_set>;
 
     // ── Members ────────────────────────────────────────────────
 

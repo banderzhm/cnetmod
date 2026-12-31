@@ -247,10 +247,146 @@ auto connection_pool::try_get_connection()
         make_error_code(std::errc::resource_unavailable_try_again));
 }
 
+auto connection_pool::execute(std::string_view sql) -> task<result_set>
+{
+    return execute_raw(std::string{sql}, {});
+}
+
+auto connection_pool::execute_raw(std::string sql, raw_row_sink sink)
+    -> task<result_set>
+{
+    const auto max_batch = std::max<std::size_t>(1U, params_.max_pipeline_batch);
+
+    // If all pool connections up to max_size are already busy running pipelines
+    // on this io_context, enqueue onto the coalescing queue instead of
+    // contending on async_get_connection().
+    if (max_batch > 1U && idle_count() == 0U &&
+        size() >= params_.max_size && active_pipeline_runners_ > 0U)
+    {
+        result_set result;
+        pipeline_entry entry{std::move(sql), sink, &result, {}};
+        struct enqueue_awaiter
+        {
+            connection_pool& pool;
+            pipeline_entry& entry;
+            auto await_ready() const noexcept -> bool { return false; }
+            void await_suspend(std::coroutine_handle<> h) noexcept
+            {
+                entry.handle = h;
+                pool.pipeline_queue_.push_back(&entry);
+            }
+            void await_resume() const noexcept {}
+        };
+        co_await enqueue_awaiter{*this, entry};
+        co_return result;
+    }
+
+    auto lease = co_await async_get_connection();
+    if (!lease)
+    {
+        result_set err;
+        err.error_msg = "MySQL pool acquire failed: " + lease.error().message();
+        co_return err;
+    }
+
+    struct runner_guard
+    {
+        std::size_t& count;
+        ~runner_guard() noexcept { --count; }
+    };
+    ++active_pipeline_runners_;
+    runner_guard guard{active_pipeline_runners_};
+
+    result_set my_result;
+    std::vector<pipeline_entry*> peers;
+    std::vector<std::string> batch_sqls;
+    std::vector<raw_row_sink> batch_sinks;
+
+    auto drain_peers = [&](std::size_t limit)
+    {
+        peers.clear();
+        while (!pipeline_queue_.empty() && peers.size() < limit)
+        {
+            peers.push_back(pipeline_queue_.front());
+            pipeline_queue_.pop_front();
+        }
+    };
+
+    drain_peers(max_batch > 1U ? max_batch - 1U : 0U);
+    if (peers.empty())
+    {
+        my_result = sink ? co_await lease->get().execute_raw(sql, sink)
+                         : co_await lease->get().query(sql);
+    }
+    else
+    {
+        batch_sqls.clear();
+        batch_sinks.clear();
+        batch_sqls.reserve(1U + peers.size());
+        batch_sinks.reserve(1U + peers.size());
+        batch_sqls.push_back(std::move(sql));
+        batch_sinks.push_back(sink);
+        for (auto* p : peers)
+        {
+            batch_sqls.push_back(std::move(p->sql));
+            batch_sinks.push_back(p->sink);
+        }
+        auto results = co_await lease->get().execute_batch(batch_sqls, batch_sinks);
+        my_result = !results.empty() ? std::move(results[0]) : result_set{};
+        for (std::size_t i = 0; i < peers.size(); ++i)
+        {
+            if (i + 1U < results.size())
+                *peers[i]->result = std::move(results[i + 1U]);
+            else
+                peers[i]->result->error_msg = "MySQL pipeline result missing";
+            ctx_.post(peers[i]->handle);
+        }
+    }
+
+    // Drain any queued pipeline batches while this connection stays warm.
+    while (lease->get().is_open() && !pipeline_queue_.empty())
+    {
+        drain_peers(max_batch);
+        if (peers.empty())
+            break;
+        batch_sqls.clear();
+        batch_sinks.clear();
+        batch_sqls.reserve(peers.size());
+        batch_sinks.reserve(peers.size());
+        for (auto* p : peers)
+        {
+            batch_sqls.push_back(std::move(p->sql));
+            batch_sinks.push_back(p->sink);
+        }
+        auto results = co_await lease->get().execute_batch(batch_sqls, batch_sinks);
+        for (std::size_t i = 0; i < peers.size(); ++i)
+        {
+            if (i < results.size())
+                *peers[i]->result = std::move(results[i]);
+            else
+                peers[i]->result->error_msg = "MySQL pipeline result missing";
+            ctx_.post(peers[i]->handle);
+        }
+    }
+
+    if (lease->get().is_open())
+        lease->return_without_reset();
+
+    co_return my_result;
+}
+
 auto connection_pool::cancel() -> task<void>
 {
     request_stop();
     running_ = false;
+    while (!pipeline_queue_.empty())
+    {
+        auto* p = pipeline_queue_.front();
+        pipeline_queue_.pop_front();
+        if (p->result)
+            p->result->error_msg = "MySQL pool canceled";
+        ctx_.post(p->handle);
+    }
     co_await mtx_.lock();
     async_lock_guard guard(mtx_, std::adopt_lock);
     while (waiters_head_)

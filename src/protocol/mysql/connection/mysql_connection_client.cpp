@@ -270,6 +270,39 @@ auto client::execute(with_params_t wp) -> task<result_set>
 auto client::execute(cnetmod::database::parameterized_query parameters)
     -> task<result_set>
 {
+    return execute_raw(std::move(parameters), {});
+}
+
+auto client::execute_raw(std::string_view sql, raw_row_sink sink)
+    -> task<result_set>
+{
+    if (!sink)
+        co_return co_await query(sql);
+
+    result_set err_rs;
+    if (!connected_)
+    {
+        err_rs.error_msg = "not connected";
+        co_return err_rs;
+    }
+
+    seq_ = 0;
+    auto pkt = detail::build_query_command(sql);
+    auto wr = co_await write_packet(pkt, seq_++);
+    if (!wr)
+    {
+        err_rs.error_msg = last_io_ec_ ? std::format("failed to send query: {}",
+                                             last_io_ec_.message())
+                                       : "failed to send query";
+        co_return err_rs;
+    }
+
+    co_return co_await read_result_set_raw(sink);
+}
+
+auto client::execute_raw(cnetmod::database::parameterized_query parameters,
+    raw_row_sink sink) -> task<result_set>
+{
     result_set error;
     if (!connected_)
     {
@@ -284,7 +317,94 @@ auto client::execute(cnetmod::database::parameterized_query parameters)
         error.diag.assign_client(error.error_msg);
         co_return error;
     }
-    co_return co_await query(*sql);
+
+    co_return co_await execute_raw(*sql, sink);
+}
+
+auto client::execute_batch(std::span<const std::string> sqls,
+    std::span<const raw_row_sink> sinks) -> task<std::vector<result_set>>
+{
+    std::vector<result_set> results(sqls.size());
+    if (sqls.empty())
+        co_return results;
+
+    if (!connected_)
+    {
+        for (auto& rs : results)
+            rs.error_msg = "not connected";
+        co_return results;
+    }
+
+    // Coalesce all COM_QUERY packets into one contiguous buffer (each command
+    // starts at MySQL sequence number 0) and send in a single transport write.
+    std::size_t total_bytes = 0U;
+    for (const auto& sql : sqls)
+        total_bytes += sql.size() + 5U + ((sql.size() + 1U) / max_packet_payload) * 4U;
+
+    small_write_buffer_.clear();
+    small_write_buffer_.reserve(total_bytes);
+
+    for (const auto& sql : sqls)
+    {
+        auto cmd = detail::build_query_command(sql);
+        std::uint8_t seqnum = 0;
+        std::size_t offset = 0;
+        while (offset < cmd.size() || offset == 0)
+        {
+            const std::size_t chunk = std::min(cmd.size() - offset, max_packet_payload);
+            const std::size_t hdr_pos = small_write_buffer_.size();
+            small_write_buffer_.resize(hdr_pos + 4U + chunk);
+            detail::write_u24_le(small_write_buffer_.data() + hdr_pos,
+                static_cast<std::uint32_t>(chunk));
+            small_write_buffer_[hdr_pos + 3U] = seqnum++;
+            if (chunk > 0)
+            {
+                std::memcpy(small_write_buffer_.data() + hdr_pos + 4U,
+                    cmd.data() + offset, chunk);
+            }
+            offset += chunk;
+            if (chunk == max_packet_payload && offset == cmd.size())
+            {
+                const std::size_t term_pos = small_write_buffer_.size();
+                small_write_buffer_.resize(term_pos + 4U);
+                detail::write_u24_le(small_write_buffer_.data() + term_pos, 0U);
+                small_write_buffer_[term_pos + 3U] = seqnum++;
+                break;
+            }
+        }
+    }
+
+    std::size_t written = 0U;
+    while (written < small_write_buffer_.size())
+    {
+        auto wr = co_await do_write(const_buffer{
+            small_write_buffer_.data() + written,
+            small_write_buffer_.size() - written});
+        if (!wr || *wr == 0U)
+        {
+            const std::string msg = last_io_ec_
+                ? std::format("failed to send pipelined batch: {}", last_io_ec_.message())
+                : "failed to send pipelined batch";
+            for (auto& rs : results)
+                rs.error_msg = msg;
+            co_return results;
+        }
+        written += *wr;
+    }
+
+    for (std::size_t i = 0; i < sqls.size(); ++i)
+    {
+        if (!connected_)
+        {
+            results[i].error_msg = "connection closed during pipeline batch";
+            continue;
+        }
+        const raw_row_sink sink = (i < sinks.size()) ? sinks[i] : raw_row_sink{};
+        results[i] = sink ? co_await read_result_set_raw(sink)
+                          : co_await read_result_set(false);
+    }
+
+    co_return results;
 }
 
 auto client::current_format_opts() const noexcept -> const format_options&
@@ -1177,6 +1297,130 @@ auto client::read_result_set(bool binary) -> task<result_set>
             rs.rows.push_back(
                 detail::parse_text_row(row_pkt.data(), row_pkt.size(), rs.columns));
         }
+    }
+
+    co_return rs;
+}
+
+auto client::read_result_set_raw(raw_row_sink sink) -> task<result_set>
+{
+    if (!sink)
+        co_return co_await read_result_set(false);
+
+    result_set err_rs;
+    auto resp = co_await read_packet();
+    if (resp.empty())
+    {
+        err_rs.error_msg = last_io_ec_
+            ? std::format("connection closed: {}", last_io_ec_.message())
+            : "empty response";
+        co_return err_rs;
+    }
+
+    if (resp[0] == ERR_HEADER)
+    {
+        auto ep = detail::parse_err_packet(resp.data(), resp.size());
+        err_rs.error_code = ep.error_code;
+        err_rs.error_msg = ep.message;
+        err_rs.sql_state = ep.sql_state;
+        err_rs.diag.assign_server(ep.message);
+        co_return err_rs;
+    }
+
+    if (resp[0] == OK_HEADER)
+    {
+        auto ok = detail::parse_ok_packet(resp.data(), resp.size());
+        result_set rs;
+        rs.affected_rows = ok.affected_rows;
+        rs.last_insert_id = ok.last_insert_id;
+        rs.warning_count = ok.warnings;
+        rs.status_flags = ok.status_flags;
+        rs.info = ok.info;
+        co_return rs;
+    }
+
+    auto col_count_r = detail::read_lenenc(resp.data(), resp.size());
+    if (col_count_r.bytes_consumed == 0)
+    {
+        err_rs.error_msg = "bad column count";
+        co_return err_rs;
+    }
+    const auto num_cols = static_cast<std::size_t>(col_count_r.value);
+
+    // Consume column definition packets without allocating column_meta strings.
+    for (std::size_t i = 0; i < num_cols; ++i)
+    {
+        auto col_pkt = co_await read_packet();
+        if (col_pkt.empty())
+        {
+            err_rs.error_msg = "truncated column def";
+            co_return err_rs;
+        }
+    }
+
+    const bool has_deprecate_eof = (client_caps_ & CLIENT_DEPRECATE_EOF) != 0;
+    if (!has_deprecate_eof)
+    {
+        auto eof_pkt = co_await read_packet();
+        (void)eof_pkt;
+    }
+
+    result_set rs;
+    std::vector<std::optional<std::string_view>> cols(num_cols);
+
+    for (;;)
+    {
+        auto row_pkt = co_await read_packet();
+        if (row_pkt.empty())
+            break;
+
+        if (row_pkt[0] == EOF_HEADER && row_pkt.size() < 9)
+        {
+            auto ok = detail::parse_ok_packet(row_pkt.data(), row_pkt.size());
+            rs.affected_rows = ok.affected_rows;
+            rs.warning_count = ok.warnings;
+            break;
+        }
+        if (row_pkt[0] == ERR_HEADER)
+        {
+            auto ep = detail::parse_err_packet(row_pkt.data(), row_pkt.size());
+            rs.error_code = ep.error_code;
+            rs.error_msg = ep.message;
+            break;
+        }
+
+        // Zero-copy text row decoding directly into string_view spans.
+        std::size_t pos = 0U;
+        for (std::size_t c = 0; c < num_cols; ++c)
+        {
+            if (pos >= row_pkt.size())
+            {
+                cols[c].reset();
+                continue;
+            }
+            if (row_pkt[pos] == 0xFB)
+            {
+                cols[c].reset();
+                ++pos;
+                continue;
+            }
+            const auto len_r = detail::read_lenenc(
+                row_pkt.data() + pos, row_pkt.size() - pos);
+            if (len_r.bytes_consumed == 0U ||
+                pos + len_r.bytes_consumed + len_r.value > row_pkt.size())
+            {
+                cols[c].reset();
+                pos = row_pkt.size();
+                continue;
+            }
+            pos += len_r.bytes_consumed;
+            cols[c] = std::string_view{
+                reinterpret_cast<const char*>(row_pkt.data() + pos),
+                static_cast<std::size_t>(len_r.value)};
+            pos += static_cast<std::size_t>(len_r.value);
+        }
+
+        sink.callback(sink.user_data, raw_row_view{cols.data(), num_cols});
     }
 
     co_return rs;

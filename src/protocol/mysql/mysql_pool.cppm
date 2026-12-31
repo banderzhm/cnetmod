@@ -40,6 +40,9 @@ export struct pool_params
     std::chrono::steady_clock::duration ping_timeout = std::chrono::seconds(10);
     bool tls_verify = false;
     std::string tls_ca_file;
+    /// Maximum concurrent COM_QUERY requests coalesced into a single pipelined
+    /// TCP write per pooled connection. Set to 1 to disable coalescing.
+    std::size_t max_pipeline_batch = 16;
 };
 
 enum class conn_state : std::uint8_t
@@ -126,6 +129,35 @@ public:
         -> task<std::expected<pooled_connection, std::error_code>>;
     auto try_get_connection()
         -> std::expected<pooled_connection, std::error_code>;
+
+    /// Execute a query through the pool with automatic COM_QUERY pipelining:
+    /// concurrent queries on the same io_context coalesce into a single TCP
+    /// write per pooled connection instead of serializing 1-by-1.
+    auto execute(std::string_view sql) -> task<result_set>;
+    /// Execute a query with automatic pipelining and zero-copy streaming row
+    /// delivery directly from the MySQL row packet buffer.
+    auto execute_raw(std::string sql, raw_row_sink sink) -> task<result_set>;
+
+    template <typename Fn>
+    auto execute_each(std::string_view sql, Fn& on_row) -> task<result_set>
+    {
+        raw_row_sink sink{
+            [](void* p, raw_row_view row) { (*static_cast<Fn*>(p))(row); },
+            &on_row};
+        return execute_raw(std::string{sql}, sink);
+    }
+
+    template <typename Fn>
+    requires (!std::is_lvalue_reference_v<Fn>)
+    auto execute_each(std::string_view sql, Fn&& on_row) -> task<result_set>
+    {
+        auto fn = std::forward<Fn>(on_row);
+        raw_row_sink sink{
+            [](void* p, raw_row_view row) { (*static_cast<decltype(&fn)>(p))(row); },
+            &fn};
+        co_return co_await execute_raw(std::string{sql}, sink);
+    }
+
     auto cancel() -> task<void>;
     /**
      * @brief Permanently requests maintenance shutdown without blocking.
@@ -157,6 +189,16 @@ private:
     pool_waiter* waiters_tail_ = nullptr;
     std::size_t num_pending_requests_ = 0;
     std::atomic<std::size_t> waiters_count_{0};
+    struct pipeline_entry
+    {
+        std::string sql;
+        raw_row_sink sink{};
+        result_set* result = nullptr;
+        std::coroutine_handle<> handle{};
+    };
+    std::deque<pipeline_entry*> pipeline_queue_;
+    std::size_t active_pipeline_runners_ = 0;
+
     static constexpr std::size_t BITMAP_BITS = 64;
     static constexpr std::size_t MAX_BITMAPS = 8;
     std::atomic<uint64_t> idle_bitmap_[MAX_BITMAPS];
