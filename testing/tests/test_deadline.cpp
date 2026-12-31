@@ -191,4 +191,30 @@ TEST(happy_eyeballs_honors_pre_cancelled_token)
     ASSERT_EQ(result.error(), make_error_code(errc::operation_aborted));
 }
 
+#ifdef _WIN32
+TEST(iocp_short_sleeps_resume_once_on_the_owner)
+{
+    auto context = make_io_context();
+    constexpr unsigned count = 256;
+    unsigned finished = 0;
+    std::array<unsigned, count> visits{};
+    auto wait = [&](unsigned index) -> task<void>
+    {
+        auto result = co_await async_timer_wait(*context,
+            std::chrono::milliseconds{1 + index % 20});
+        ASSERT_TRUE(result.has_value());
+        ASSERT_TRUE(io_context::current() == context.get());
+        ++visits[index];
+        if (++finished == count)
+            context->stop();
+    };
+
+    for (unsigned index = 0; index < count; ++index)
+        spawn(*context, wait(index));
+    context->run();
+    for (auto visits_for_timer : visits)
+        ASSERT_EQ(visits_for_timer, 1U);
+}
+#endif
+
 RUN_TESTS()
