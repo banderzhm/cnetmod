@@ -475,6 +475,25 @@ TEST(redis_template_normalizes_values_collections_scans_pipeline_and_spans)
                          {"private-secret", "app:key"}}),
         {"$1\r\nx\r\n-WRONGTYPE hidden-detail\r\n:2\r\n+OK\r\n"}});
 
+    const auto create = command({"XGROUP", "CREATE", "app:q", "g", "0", "MKSTREAM"});
+    steps.push_back({create, {"-BUSYGROUP Consumer Group name already exists\r\n"}});
+    steps.push_back({create, {"+BUSYGROUP\r\n"}});
+    steps.push_back({create, {"-WRONGTYPE unexpected value\r\n"}});
+    steps.push_back({command({"XADD", "app:q", "MAXLEN", "=", "20", "1-0", "k", "v"}),
+        {"$3\r\n1-0\r\n"}});
+    steps.push_back({command({"XREADGROUP", "GROUP", "g", "c", "COUNT", "100", "STREAMS", "app:q", ">"}),
+        {"*-1\r\n"}});
+    steps.push_back({command({"XREADGROUP", "GROUP", "g", "c", "COUNT", "5", "BLOCK", "75",
+        "STREAMS", "app:q", ">"}), {"_\r\n"}});
+    steps.push_back({command({"XACK", "app:q", "g", "1-0", "2-0"}), {":1\r\n"}});
+    const auto read = command({"XREADGROUP", "GROUP", "g", "c", "COUNT", "1", "STREAMS", "app:q", ">"});
+    steps.push_back({read, {"*1\r\n*2\r\n$5\r\napp:q\r\n*1\r\n*2\r\n$3\r\n1-0\r\n",
+        "*2\r\n$1\r\nk\r\n$1\r\nv\r\n"}});
+    const auto claim = command({"XAUTOCLAIM", "app:q", "g", "c", "20", "0-0", "COUNT", "1"});
+    steps.push_back({claim, {"*2\r\n$3\r\n2-0\r\n*0\r\n"}});
+    steps.push_back({claim, {"*3\r\n$3\r\n0-0\r\n*0\r\n*1\r\n$3\r\n1-0\r\n"}});
+    steps.push_back({read, {"%1\r\n$5\r\napp:q\r\n*1\r\n*2\r\n$3\r\n1-0\r\n*1\r\n$1\r\nk\r\n"}});
+
     cnetmod::redis::connection_pool pool{*io,
         pool_parameters(endpoint->port())};
     std::vector<cnetmod::instrumentation::completed_span> spans;
@@ -559,8 +578,33 @@ TEST(redis_template_normalizes_values_collections_scans_pipeline_and_spans)
         std::vector<std::string> advanced{"private-secret", "app:key"};
         batch.raw_command(advanced);
         auto piped = co_await redis.execute(batch);
+        const auto existing = co_await redis.xgroup_create("q", "g");
+        const auto invalid_status = co_await redis.xgroup_create("q", "g");
+        const auto rejected = co_await redis.xgroup_create("q", "g");
+        const cnetmod::redis::xadd_options trim{.maxlen = 20, .approximate = false, .id = "1-0"};
+        const cnetmod::redis::stream_fields input{{"k", "v"}};
+        const auto added = co_await redis.xadd("q", input, trim);
+        const auto poll = co_await redis.xreadgroup("q", "g", "c");
+        const auto blocked = co_await redis.xreadgroup("q", "g", "c",
+            {.count = 5, .block = std::chrono::milliseconds{75}});
+        const std::vector<std::string> ids{"1-0", "2-0"};
+        const auto acked = co_await redis.xack("q", "g", ids);
+        const auto entries = co_await redis.xreadgroup("q", "g", "c", 1);
+        const auto idle = std::chrono::milliseconds{20};
+        const auto older = co_await redis.xautoclaim("q", "g", "c", idle, "0-0", 1);
+        const auto newer = co_await redis.xautoclaim("q", "g", "c", idle, "0-0", 1);
+        const auto malformed = co_await redis.xreadgroup("q", "g", "c", 1);
+        const cnetmod::redis::stream_fields fields{{"k", "v"}};
+        const bool streams_ok = existing && !*existing && !invalid_status && !rejected &&
+            rejected.error() == cnetmod::redis::make_error_code(cnetmod::redis::redis_errc::resp3_simple_error) &&
+            added && *added == "1-0" && poll && poll->empty() &&
+            blocked && blocked->empty() && acked && *acked == 1 && entries && entries->size() == 1 &&
+            entries->front().id == "1-0" && entries->front().fields == fields &&
+            older && older->next == "2-0" && older->deleted_ids.empty() &&
+            newer && newer->next == "0-0" && newer->deleted_ids == std::vector<std::string>{"1-0"} &&
+            !malformed;
 
-        exercise_ok = missing && !*missing && typed_saved &&
+        exercise_ok = streams_ok && missing && !*missing && typed_saved &&
             typed_loaded && *typed_loaded && **typed_loaded == 42 &&
             !invalid && invalid.error() == std::errc::invalid_argument && loaded && *loaded &&
             **loaded == large && touched && *touched && **touched == "active" &&
@@ -897,6 +941,20 @@ TEST(redis_template_scan_honors_precancelled_token_without_network_io)
     if (!result)
         ASSERT_EQ(result.error(),
             std::make_error_code(std::errc::operation_canceled));
+}
+
+TEST(redis_template_blocking_read_honors_precancelled_token)
+{
+    cnetmod::net_init network;
+    auto io = cnetmod::make_io_context();
+    cnetmod::redis::connection_pool pool{*io, {.initial_size = 0, .max_size = 1}};
+    cnetmod::redis::redis_template redis{pool};
+    cnetmod::cancel_token cancellation;
+    cancellation.cancel();
+    auto result = cnetmod::sync_wait(redis.xreadgroup("q", "g", "reader",
+        {.block = std::chrono::seconds{1}}, cancellation));
+    ASSERT_FALSE(result.has_value());
+    if (!result) ASSERT_EQ(result.error(), std::make_error_code(std::errc::operation_canceled));
 }
 
 RUN_TESTS()

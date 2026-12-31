@@ -95,7 +95,7 @@ namespace {
     }
 
     [[nodiscard]] auto split_replies(std::vector<resp3_node> nodes,
-        std::size_t expected)
+        std::size_t expected, std::string_view accepted_error)
         -> std::expected<std::vector<pipeline_reply>, std::error_code>
     {
         std::vector<pipeline_reply> result;
@@ -112,7 +112,12 @@ namespace {
             current.reserve(end - begin);
             for (auto index = begin; index < end; ++index)
                 current.push_back(std::move(nodes[index]));
-            if (auto error = server_error(current); error)
+            // A single command may handle a specific server error itself.
+            // Keep the original RESP node so it cannot be confused with success.
+            const bool accepted = !accepted_error.empty() && expected == 1 &&
+                current.size() == 1 && current.front().is_error() &&
+                current.front().value.starts_with(accepted_error);
+            if (auto error = server_error(current); error && !accepted)
                 result.emplace_back(std::unexpected(error));
             else
                 result.emplace_back(std::move(current));
@@ -599,12 +604,13 @@ auto redis_template::effective_ttl(ttl_seconds ttl) const noexcept
 }
 
 auto redis_template::execute_one(std::vector<std::string> arguments,
-    cancel_token& cancellation)
+    cancel_token& cancellation, std::chrono::milliseconds block,
+        std::string_view accepted_error)
     -> task<std::expected<reply, std::error_code>>
 {
     pipeline_builder builder;
     builder.raw_command(std::span<const std::string>{arguments});
-    auto result = co_await execute(builder, cancellation);
+    auto result = co_await execute_impl(builder, cancellation, accepted_error, block);
     if (!result)
         co_return std::unexpected(result.error());
     if (result->size() != 1U)
@@ -628,6 +634,14 @@ auto redis_template::execute(pipeline_builder& builder)
 
 auto redis_template::execute(pipeline_builder& builder,
     cancel_token& cancellation)
+    -> task<std::expected<std::vector<pipeline_reply>, std::error_code>>
+{
+    return execute_impl(builder, cancellation, {});
+}
+
+auto redis_template::execute_impl(pipeline_builder& builder,
+    cancel_token& cancellation, std::string_view accepted_error,
+        std::chrono::milliseconds block)
     -> task<std::expected<std::vector<pipeline_reply>, std::error_code>>
 {
     if (!builder.valid_ || builder.empty() ||
@@ -671,8 +685,10 @@ auto redis_template::execute(pipeline_builder& builder,
     }
     auto exchange = lease->get().exchange(builder.batch_, cancellation,
         options_.response_byte_limit);
-    auto exchanged = options_.operation_timeout > std::chrono::steady_clock::duration::zero()
-        ? co_await with_timeout(*timer_context(), options_.operation_timeout,
+    // The server's requested wait is separate from the wire I/O budget.
+    const auto budget = options_.operation_timeout;
+    auto exchanged = budget > std::chrono::steady_clock::duration::zero()
+        ? co_await with_timeout(*timer_context(), budget + block,
               std::move(exchange), cancellation)
         : co_await std::move(exchange);
     if (!exchanged)
@@ -680,7 +696,7 @@ auto redis_template::execute(pipeline_builder& builder,
         complete_scopes(scopes, nullptr, exchanged.error());
         co_return std::unexpected(exchanged.error());
     }
-    auto replies = split_replies(std::move(*exchanged), builder.size());
+    auto replies = split_replies(std::move(*exchanged), builder.size(), accepted_error);
     if (!replies)
     {
         lease->get().close();
@@ -689,6 +705,211 @@ auto redis_template::execute(pipeline_builder& builder,
     }
     complete_scopes(scopes, &*replies);
     co_return replies;
+}
+
+namespace {
+
+    // Walk the RESP tree by depth. A field value that looks like a stream ID
+    // must never be confused with the claim cursor or the deleted-ID list.
+    struct stream_decoder
+    {
+        std::span<resp3_node> nodes;
+        auto at(std::size_t depth) const -> bool
+        {
+            return !nodes.empty() && nodes.front().depth == depth;
+        }
+        auto take(resp3_type type, std::size_t depth) -> bool
+        {
+            if (!at(depth) || nodes.front().data_type != type) return false;
+            nodes = nodes.subspan(1);
+            return true;
+        }
+        auto text(std::string& out, std::size_t depth) -> bool
+        {
+            if (!at(depth) || (nodes.front().data_type != resp3_type::blob_string &&
+                    nodes.front().data_type != resp3_type::simple_string)) return false;
+            out = std::move(nodes.front().value);
+            nodes = nodes.subspan(1);
+            return true;
+        }
+        auto entries(std::vector<stream_entry>& result, std::size_t depth) -> bool
+        {
+            if (!take(resp3_type::array, depth)) return false;
+            while (at(depth + 1))
+            {
+                auto& item = result.emplace_back();
+                if (!take(resp3_type::array, depth + 1) || !text(item.id, depth + 2) ||
+                    item.id.empty() || !take(resp3_type::array, depth + 2)) return false;
+                while (at(depth + 3))
+                {
+                    auto& [name, value] = item.fields.emplace_back();
+                    if (!text(name, depth + 3) || !text(value, depth + 3)) return false;
+                }
+                if (item.fields.empty()) return false;
+            }
+            return true;
+        }
+    };
+
+} // namespace
+
+auto redis_template::xgroup_create(std::string_view key, std::string_view group,
+    std::string_view start) -> task<std::expected<bool, std::error_code>>
+{
+    if (key.empty() || group.empty() || start.empty()) co_return std::unexpected(invalid_argument());
+    cancel_token cancel;
+    auto response = co_await execute_one({"XGROUP", "CREATE", physical_key(key),
+        std::string{group}, std::string{start}, "MKSTREAM"}, cancel, {}, "BUSYGROUP ");
+    if (!response) co_return std::unexpected(response.error());
+    if (response->size() != 1) co_return std::unexpected(protocol_error());
+    if (response->front().is_error()) co_return false;
+    if (response->front().data_type != resp3_type::simple_string || response->front().value != "OK")
+        co_return std::unexpected(protocol_error());
+    co_return true;
+}
+
+auto redis_template::xadd(std::string_view key, stream_fields fields,
+    xadd_options options) -> task<std::expected<std::string, std::error_code>>
+{
+    if (key.empty() || fields.empty() || options.id.empty()) co_return std::unexpected(invalid_argument());
+    std::vector<std::string> cmd{"XADD", physical_key(key)};
+    if (options.maxlen)
+        cmd.insert(cmd.end(), {"MAXLEN", options.approximate ? "~" : "=", std::to_string(*options.maxlen)});
+    cmd.push_back(std::move(options.id));
+    for (auto& [field, value] : fields)
+    {
+        cmd.push_back(std::move(field));
+        cmd.push_back(std::move(value));
+    }
+    cancel_token cancel;
+    auto r = co_await execute_one(std::move(cmd), cancel);
+    if (!r) co_return std::unexpected(r.error());
+    std::string id;
+    if (r->size() != 1 || !stream_decoder{*r}.text(id, 0) || id.empty())
+        co_return std::unexpected(protocol_error());
+    co_return id;
+}
+
+auto redis_template::xreadgroup(std::string_view key, std::string_view group,
+    std::string_view consumer, xreadgroup_options options)
+    -> task<std::expected<std::vector<stream_entry>, std::error_code>>
+{
+    cancel_token cancel;
+    co_return co_await xreadgroup(key, group, consumer, options, cancel);
+}
+
+auto redis_template::xreadgroup(std::string_view key, std::string_view group,
+    std::string_view consumer, xreadgroup_options options, cancel_token& cancel)
+    -> task<std::expected<std::vector<stream_entry>, std::error_code>>
+{
+    if (key.empty() || group.empty() || consumer.empty() || !options.count ||
+        options.block.count() < 0 || options.block > std::chrono::hours{24} ||
+        options_.operation_timeout > std::chrono::steady_clock::duration::max() - options.block)
+        co_return std::unexpected(invalid_argument());
+    const auto physical = physical_key(key);
+    std::vector<std::string> cmd{"XREADGROUP", "GROUP", std::string{group},
+        std::string{consumer}, "COUNT", std::to_string(options.count)};
+    if (options.block.count() > 0)
+        cmd.insert(cmd.end(), {"BLOCK", std::to_string(options.block.count())});
+    cmd.insert(cmd.end(), {"STREAMS", physical, ">"});
+    auto r = co_await execute_one(std::move(cmd), cancel, options.block);
+    if (!r) co_return std::unexpected(r.error());
+    std::vector<stream_entry> result;
+    if (r->size() == 1 && r->front().is_null()) co_return result;
+    stream_decoder d{*r};
+    const bool map = d.take(resp3_type::map, 0);
+    if (!map && (!d.take(resp3_type::array, 0) || !d.take(resp3_type::array, 1)))
+        co_return std::unexpected(protocol_error());
+    std::string name;
+    if (!d.text(name, map ? 1 : 2) || name != physical ||
+        !d.entries(result, map ? 1 : 2) || !d.nodes.empty())
+        co_return std::unexpected(protocol_error());
+    co_return result;
+}
+
+auto redis_template::xautoclaim(std::string_view key, std::string_view group,
+    std::string_view consumer, std::chrono::milliseconds idle, std::string_view cursor,
+    std::size_t count) -> task<std::expected<stream_claim, std::error_code>>
+{
+    if (key.empty() || group.empty() || consumer.empty() || cursor.empty() || idle.count() < 0 || !count)
+        co_return std::unexpected(invalid_argument());
+    cancel_token cancel;
+    auto r = co_await execute_one({"XAUTOCLAIM", physical_key(key), std::string{group},
+        std::string{consumer}, std::to_string(idle.count()), std::string{cursor},
+        "COUNT", std::to_string(count)}, cancel);
+    if (!r) co_return std::unexpected(r.error());
+    stream_decoder d{*r};
+    stream_claim result;
+    if (!d.take(resp3_type::array, 0) || !d.text(result.next, 1) || result.next.empty() ||
+        !d.entries(result.entries, 1)) co_return std::unexpected(protocol_error());
+    if (d.take(resp3_type::array, 1))
+        while (d.at(2))
+            if (!d.text(result.deleted_ids.emplace_back(), 2)) co_return std::unexpected(protocol_error());
+    if (!d.nodes.empty()) co_return std::unexpected(protocol_error());
+    co_return result;
+}
+
+auto redis_template::xack(std::string_view key, std::string_view group, std::string_view id)
+    -> task<std::expected<bool, std::error_code>>
+{
+    std::vector<std::string> ids{std::string{id}};
+    auto n = co_await xack(key, group, std::move(ids));
+    if (!n) co_return std::unexpected(n.error());
+    co_return *n == 1;
+}
+
+auto redis_template::xack(std::string_view key, std::string_view group, std::vector<std::string> ids)
+    -> task<std::expected<std::size_t, std::error_code>>
+{
+    if (key.empty() || group.empty() || ids.empty())
+        co_return std::unexpected(invalid_argument());
+    std::vector<std::string> cmd{"XACK", physical_key(key), std::string{group}};
+    cmd.reserve(3 + ids.size());
+    for (auto& id : ids)
+    {
+        if (id.empty()) co_return std::unexpected(invalid_argument());
+        cmd.push_back(std::move(id));
+    }
+    cancel_token cancel;
+    auto r = co_await execute_one(std::move(cmd), cancel);
+    if (!r) co_return std::unexpected(r.error());
+    auto n = integer(*r);
+    if (!n || *n < 0 || std::cmp_greater(*n, ids.size()))
+        co_return std::unexpected(protocol_error());
+    co_return static_cast<std::size_t>(*n);
+}
+
+auto redis_template::acquire_lease(std::string_view key, std::string_view token,
+    std::chrono::milliseconds ttl) -> task<std::expected<bool, std::error_code>>
+{
+    if (key.empty() || token.empty() || ttl.count() <= 0) co_return std::unexpected(invalid_argument());
+    cancel_token cancel;
+    auto r = co_await execute_one({"SET", physical_key(key), std::string{token},
+        "NX", "PX", std::to_string(ttl.count())}, cancel);
+    if (!r) co_return std::unexpected(r.error());
+    auto value = optional_string(*r);
+    if (!value) co_return std::unexpected(value.error());
+    if (!*value) co_return false;
+    if (**value != "OK") co_return std::unexpected(protocol_error());
+    co_return true;
+}
+
+auto redis_template::renew_lease(std::string_view key, std::string_view token,
+    std::chrono::milliseconds ttl) -> task<std::expected<bool, std::error_code>>
+{
+    if (key.empty() || token.empty()) co_return std::unexpected(invalid_argument());
+    cancel_token cancel;
+    const auto physical = physical_key(key);
+    co_return co_await renew_lock(physical, token, ttl, cancel);
+}
+
+auto redis_template::release_lease(std::string_view key, std::string_view token)
+    -> task<std::expected<bool, std::error_code>>
+{
+    if (key.empty() || token.empty()) co_return std::unexpected(invalid_argument());
+    cancel_token cancel;
+    const auto physical = physical_key(key);
+    co_return co_await release_lock(physical, token, cancel);
 }
 
 auto redis_template::get(std::string_view key)
