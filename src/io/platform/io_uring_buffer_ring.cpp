@@ -7,7 +7,6 @@ module;
     #include <cstdlib>
     #include <liburing.h>
     #include <liburing/io_uring.h>
-    #include <sys/mman.h>
 #endif
 
 module cnetmod.io.platform.io_uring_buffer_ring;
@@ -48,20 +47,13 @@ io_uring_buffer_ring::io_uring_buffer_ring(io_uring_context& context,
 
     const std::size_t slab_bytes = block_size * static_cast<std::size_t>(block_count);
     void* slab_alloc = nullptr;
-    const std::size_t slab_align = (slab_bytes >= (2U * 1024U * 1024U))
-        ? (2U * 1024U * 1024U)
-        : 4096U;
-    if (::posix_memalign(&slab_alloc, slab_align, slab_bytes) != 0)
+    if (::posix_memalign(&slab_alloc, 4096U, slab_bytes) != 0)
     {
         std::free(ring_);
         ring_ = nullptr;
         throw std::bad_alloc{};
     }
     slab_ = static_cast<std::byte*>(slab_alloc);
-#ifdef MADV_HUGEPAGE
-    if (slab_bytes >= (2U * 1024U * 1024U))
-        (void)::madvise(slab_, slab_bytes, MADV_HUGEPAGE);
-#endif
 
     ::io_uring_buf_reg registration{};
     registration.ring_addr = reinterpret_cast<unsigned long>(ring_);

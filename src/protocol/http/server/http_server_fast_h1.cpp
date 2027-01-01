@@ -310,7 +310,7 @@ struct server::h1_fast_conn
 #ifdef IOSQE_CQE_SKIP_SUCCESS
     struct small_send_ring
     {
-        static constexpr std::size_t k_slots = 256U;
+        static constexpr std::size_t k_slots = 512U;
         static constexpr std::size_t k_slot_bytes = 128U;
         alignas(64) std::array<std::array<char, k_slot_bytes>, k_slots> bufs{};
         std::size_t next{0U};
@@ -576,42 +576,6 @@ struct server::h1_fast_conn
         tl_out.clear();
         resp.append_serialized_headers_to(tl_out, 0U);
         const std::size_t total_len = tl_out.size() + borrowed.size();
-#ifdef IOSQE_CQE_SKIP_SUCCESS
-        // Batch medium/large keep-alive borrowed replies (e.g. 10 KiB POST /echo)
-        // through io_uring IORING_OP_SEND + IOSQE_CQE_SKIP_SUCCESS so the send
-        // rides on the next io_uring_submit_and_wait with zero ::sendmsg syscall.
-        static constexpr std::size_t k_large_slots = 16U;
-        static constexpr std::size_t k_large_slot_bytes = 16384U;
-        if (keep_alive && total_len <= k_large_slot_bytes)
-        {
-            if (auto* sqe = self->uring.prepare_sqe())
-            {
-                struct large_send_ring
-                {
-                    alignas(64) std::array<std::array<char, k_large_slot_bytes>, k_large_slots> bufs{};
-                    std::size_t next{0U};
-                };
-                thread_local large_send_ring tl_large_ring;
-                char* dst = tl_large_ring.bufs[tl_large_ring.next++ & (k_large_slots - 1U)].data();
-                std::memcpy(dst, tl_out.data(), tl_out.size());
-                std::memcpy(dst + tl_out.size(), borrowed.data(), borrowed.size());
-                if (clear_accum && self->rx_accum)
-                    self->rx_accum->reset();
-                if (!bid_already_released)
-                    self->buffers.release(bid);
-                tl_out.clear();
-                ::io_uring_prep_send(
-                    sqe, static_cast<int>(self->client.native_handle()),
-                    dst, total_len, MSG_NOSIGNAL);
-                sqe->flags |= IOSQE_CQE_SKIP_SUCCESS;
-                ::io_uring_sqe_set_data(sqe, nullptr);
-                (void)self->uring.flush();
-                if (!more && !self->arm_recv())
-                    self->begin_handoff({});
-                return;
-            }
-        }
-#endif
         ::iovec iov[2]{
             {tl_out.data(), tl_out.size()},
             {const_cast<char*>(borrowed.data()), borrowed.size()},

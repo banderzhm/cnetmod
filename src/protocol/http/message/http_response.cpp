@@ -812,6 +812,42 @@ void response::append_serialized_to(std::string& output) const
 void response::append_serialized_headers_to(std::string& output,
     std::size_t reserve_extra, header_order order) const
 {
+    if (order == header_order::storage &&
+        version_ == http_version::http_1_1 &&
+        status_code_ == 200 &&
+        status_msg_.empty() &&
+        borrowed_h1_headers_.empty() &&
+        !has_cached_date_header_ &&
+        headers_.empty() &&
+        repeated_headers_.empty() &&
+        active_common_headers_ == 0x3U) [[likely]]
+    {
+        const auto& cl = common_headers_[0];
+        const auto& ct = common_headers_[1];
+        constexpr std::string_view k_p0 = "HTTP/1.1 200 OK\r\nContent-Length: ";
+        constexpr std::string_view k_p1 = "\r\nContent-Type: ";
+        constexpr std::string_view k_p2 = "\r\n\r\n";
+        const std::size_t hdr_len = k_p0.size() + cl.size() + k_p1.size() + ct.size() + k_p2.size();
+        const std::size_t old_len = output.size();
+        if (output.capacity() < old_len + hdr_len + reserve_extra) [[unlikely]]
+            output.reserve(old_len + hdr_len + reserve_extra);
+        output.resize_and_overwrite(old_len + hdr_len,
+            [&](char* dst, std::size_t) noexcept -> std::size_t
+            {
+                char* w = dst + old_len;
+                std::memcpy(w, k_p0.data(), k_p0.size());
+                w += k_p0.size();
+                std::memcpy(w, cl.data(), cl.size());
+                w += cl.size();
+                std::memcpy(w, k_p1.data(), k_p1.size());
+                w += k_p1.size();
+                std::memcpy(w, ct.data(), ct.size());
+                w += ct.size();
+                std::memcpy(w, k_p2.data(), k_p2.size());
+                return old_len + hdr_len;
+            });
+        return;
+    }
     const auto append_field = [&](std::string_view name, std::string_view value)
     {
         const auto emit = [&](std::string_view field_value)
